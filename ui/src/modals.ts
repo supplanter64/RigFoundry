@@ -22,18 +22,90 @@ import type {
   SceneSlotState,
 } from "./types";
 
-function openModalShell(title: string, bodyBuilder: (body: HTMLElement, close: () => void) => void, wide = true) {
+function openModalShell(
+  title: string,
+  bodyBuilder: (body: HTMLElement, close: () => void) => void,
+  wide = true,
+  sizeStorageKey?: string,
+) {
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `
-    <div class="modal-box" style="${wide ? "" : "width:min(540px,95vw)"}">
+    <div class="modal-box ${wide ? "resizable" : ""}" style="${wide ? "" : "width:min(540px,95vw)"}">
       <div class="modal-head">
         <h3>${escapeHtml(title)}</h3>
         <button type="button" class="btn" data-close>✕</button>
       </div>
       <div class="modal-body"></div>
+      ${wide ? `<div class="modal-resize-grip" data-resize-grip title="Drag to resize dialog (double-click to reset)"></div>` : ""}
     </div>
   `;
+  const box = backdrop.querySelector(".modal-box") as HTMLElement;
+
+  if (wide && sizeStorageKey) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(sizeStorageKey) || "null");
+      if (saved && typeof saved.w === "number" && typeof saved.h === "number") {
+        const w = Math.max(360, Math.min(saved.w, window.innerWidth * 0.96));
+        const h = Math.max(320, Math.min(saved.h, window.innerHeight * 0.92));
+        box.style.width = `${Math.round(w)}px`;
+        box.style.height = `${Math.round(h)}px`;
+      }
+    } catch {
+      // ignore invalid stored size
+    }
+  }
+
+  const grip = backdrop.querySelector<HTMLElement>("[data-resize-grip]");
+  if (grip) {
+    grip.addEventListener("dblclick", () => {
+      box.style.width = "";
+      box.style.height = "";
+      if (sizeStorageKey) {
+        try { localStorage.removeItem(sizeStorageKey); } catch {}
+      }
+    });
+    grip.addEventListener("pointerdown", (downEv) => {
+      if (downEv.button !== 0) return;
+      downEv.preventDefault();
+      downEv.stopPropagation();
+      const startX = downEv.clientX;
+      const startY = downEv.clientY;
+      const rect = box.getBoundingClientRect();
+      const startW = rect.width;
+      const startH = rect.height;
+
+      const onMove = (ev: PointerEvent) => {
+        // Because the modal is centered inside .modal-backdrop, 2x delta keeps the dragged
+        // bottom-right corner locked smoothly under the pointer.
+        const maxW = window.innerWidth * 0.96;
+        const maxH = window.innerHeight * 0.92;
+        const minW = Math.min(360, window.innerWidth * 0.94);
+        const minH = 320;
+        const nextW = Math.max(minW, Math.min(maxW, startW + (ev.clientX - startX) * 2));
+        const nextH = Math.max(minH, Math.min(maxH, startH + (ev.clientY - startY) * 2));
+        box.style.width = `${Math.round(nextW)}px`;
+        box.style.height = `${Math.round(nextH)}px`;
+      };
+
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        if (sizeStorageKey) {
+          const r = box.getBoundingClientRect();
+          try {
+            localStorage.setItem(sizeStorageKey, JSON.stringify({ w: Math.round(r.width), h: Math.round(r.height) }));
+          } catch {}
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    });
+  }
+
   const close = () => backdrop.remove();
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) close();
@@ -190,7 +262,7 @@ export async function openPluginPicker(slot: number, onLoaded: () => void, lane 
 
       listEl.innerHTML = filtered
         .map((p) => `
-          <button type="button" class="plugin-card" data-uid="${escapeHtml(p.uid)}" style="--cat:${blockAccentColor(p.uid, p.category)}">
+          <button type="button" class="plugin-card" data-uid="${escapeHtml(p.uid)}" title="${escapeHtml(`${p.name} (${p.manufacturer} · ${p.format.toUpperCase()})`)}" style="--cat:${blockAccentColor(p.uid, p.category)}">
             <span class="p-icon">${blockGlyphSvg(p.uid, p.category)}</span>
             <span class="p-meta">
               <div class="p-name">${escapeHtml(p.name)}</div>
@@ -246,7 +318,7 @@ export async function openPluginPicker(slot: number, onLoaded: () => void, lane 
     renderCats();
     renderList();
     window.setTimeout(() => qInput.focus(), 30);
-  });
+  }, true, "rigbuilder.modal.plugins");
 }
 
 // ---- 2. Audio & Engine Settings Modal ----
@@ -694,7 +766,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
 
     renderList();
     window.setTimeout(() => qEl.focus(), 30);
-  });
+  }, true, "rigbuilder.modal.captures");
 }
 
 // ---- 6. 3-Column Setlist Manager Modal (HeadRush Control style) ----

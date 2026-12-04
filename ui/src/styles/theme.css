@@ -380,9 +380,31 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   display: grid; place-items: center; padding: 16px;
 }
 .modal-box {
+  position: relative;
   background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
-  padding: 18px; width: min(860px, 96vw); max-height: 88dvh;
+  padding: 18px; width: min(1080px, 95vw); max-width: 96vw; max-height: 92dvh;
+  min-width: min(360px, 94vw); min-height: 260px;
   display: flex; flex-direction: column; gap: 12px; box-shadow: 0 24px 60px rgba(0,0,0,.65);
+}
+.modal-box.resizable {
+  height: min(760px, 88dvh);
+}
+.modal-resize-grip {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+  border-radius: 4px;
+  opacity: 0.6;
+  background:
+    linear-gradient(135deg, transparent 45%, var(--muted) 45%, var(--muted) 55%, transparent 55%),
+    linear-gradient(135deg, transparent 70%, var(--muted) 70%, var(--muted) 80%, transparent 80%);
+}
+.modal-resize-grip:hover {
+  opacity: 1;
 }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .modal-head h3 { margin: 0; font-size: 17px; }
@@ -423,10 +445,16 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 }
 
 /* ---- Plugin Picker ---- */
-.plugin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
+.plugin-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+  gap: 8px;
+  align-content: start;
+}
 .plugin-card {
-  display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 9px;
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 9px;
   background: var(--panel-2); border: 1px solid var(--line); cursor: pointer; text-align: left; color: var(--text);
+  min-width: 0;
 }
 .plugin-card:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel-2)); }
 .plugin-card .p-icon {
@@ -435,8 +463,12 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 }
 .plugin-card .p-icon svg { width: 18px; height: 18px; }
 .plugin-card .p-meta { min-width: 0; flex: 1; }
-.plugin-card .p-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.plugin-card .p-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plugin-card .p-name {
+  font-size: 13px; font-weight: 600; line-height: 1.28;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; word-break: break-word;
+}
+.plugin-card .p-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 .pill {
   font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--panel); color: var(--muted);
