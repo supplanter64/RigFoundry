@@ -78,15 +78,53 @@ fn test_engine_rig_lifecycle_and_scenes() {
     engine.delete_global_eq_preset(&preset.id).unwrap();
     assert!(!engine.full_state().config.global_eq_presets.iter().any(|p| p.id == preset.id));
 
-    // Bulk knob mapping & clear all custom names
+    // Bulk knob mapping, custom choice/toggle overrides (per-slot & global per-plugin), and clear
     let bulk = std::collections::HashMap::from([
         (0, "Delay Mix".to_string()),
         (1, "Reverb Time".to_string()),
     ]);
-    engine.set_slot_param_labels_bulk(0, bulk, Some(vec![0, 1])).unwrap();
+    let ovs = std::collections::HashMap::from([(
+        0,
+        rig_core::ParamOverride {
+            kind: "choice".into(),
+            value_strings: vec!["Clean".into(), "Crunch".into(), "Lead".into()],
+            value_norms: vec![],
+        },
+    )]);
+    engine
+        .set_slot_param_mapping(0, bulk, Some(vec![0, 1]), Some(ovs.clone()), false)
+        .unwrap();
     assert_eq!(engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.len(), 2);
-    engine.set_slot_param_labels_bulk(0, std::collections::HashMap::new(), None).unwrap();
-    assert!(engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.is_empty());
+    let rt0 = engine.full_state().slot_runtimes[0].clone().unwrap();
+    let p0 = rt0.params.iter().find(|p| p.index == 0).unwrap();
+    assert_eq!(p0.kind, "choice");
+    assert_eq!(p0.value_strings, vec!["Clean", "Crunch", "Lead"]);
+    assert_eq!(p0.value_norms, vec![0.0, 0.5, 1.0]);
+
+    // Global per-plugin override persists in config and overrides default param kind
+    let global_ovs = std::collections::HashMap::from([(
+        0,
+        rig_core::ParamOverride {
+            kind: "toggle".into(),
+            value_strings: vec!["Bypass".into(), "Active".into()],
+            value_norms: vec![],
+        },
+    )]);
+    engine
+        .set_slot_param_mapping(0, std::collections::HashMap::new(), None, Some(global_ovs), true)
+        .unwrap();
+    let st_glob = engine.full_state();
+    assert!(st_glob.rig.slots[0].as_ref().unwrap().param_labels.is_empty());
+    let p0_glob = st_glob.slot_runtimes[0].as_ref().unwrap().params.iter().find(|p| p.index == 0).unwrap();
+    assert_eq!(p0_glob.kind, "toggle");
+    assert_eq!(p0_glob.value_strings, vec!["Bypass", "Active"]);
+    // Clear global override back to auto
+    engine
+        .set_slot_param_mapping(0, std::collections::HashMap::new(), None, Some(std::collections::HashMap::new()), true)
+        .unwrap();
+    let st_auto = engine.full_state();
+    let p0_auto = st_auto.slot_runtimes[0].as_ref().unwrap().params.iter().find(|p| p.index == 0).unwrap();
+    assert_eq!(p0_auto.kind, "continuous");
 
     // 1..=10 footswitches and 0..=2 expression pedals clamp, persist, and sweep targets live
     let bank10 = rig_core::FootswitchAssignment::default_bank(10);

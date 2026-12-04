@@ -721,13 +721,24 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 }
 .knob-map-row {
   display: grid;
-  grid-template-columns: 26px 40px minmax(120px, 1fr) minmax(160px, 1.35fr) 30px;
+  grid-template-columns: 26px 40px minmax(110px, 1fr) minmax(130px, 1.2fr) 138px 30px;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   padding: 6px 8px;
   background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 8px;
+}
+.km-type {
+  padding: 5px 6px; font-size: 11px; width: 100%; min-width: 0;
+}
+.km-opts-row {
+  grid-column: 1 / -1;
+  display: flex; align-items: center; gap: 8px;
+  padding-top: 4px;
+}
+.km-opts-input {
+  flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px;
 }
 .knob-map-row.renamed {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
@@ -862,7 +873,8 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   .knob-map-row {
     grid-template-columns: 24px 32px 1fr 28px;
   }
-  .knob-map-row .km-input {
+  .knob-map-row .km-input,
+  .knob-map-row .km-type {
     grid-column: 1 / -1;
   }
 }

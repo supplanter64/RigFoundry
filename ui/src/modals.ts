@@ -18,6 +18,7 @@ import type {
   FootswitchAssignment,
   FullStateDto,
   GlobalEqConfig,
+  ParamOverride,
   GlobalEqPreset,
   ParameterDescriptor,
   PluginCategory,
@@ -2463,17 +2464,92 @@ export function openDiWavModal(state: FullStateDto) {
   );
 }
 
-// ---- 8. Bulk Plugin Knob-Mapping Editor Modal ----
+function formatChoiceSpec(ov?: ParamOverride, fallbackStrings?: string[], fallbackNorms?: number[]): string {
+  const strings = ov?.value_strings?.length ? ov.value_strings : fallbackStrings || [];
+  const norms = ov?.value_norms?.length === strings.length
+    ? ov.value_norms
+    : fallbackNorms?.length === strings.length
+      ? fallbackNorms
+      : [];
+  if (strings.length === 0) return "";
+  const isEven =
+    norms.length === 0 ||
+    norms.every((v, i) => Math.abs(v - (strings.length > 1 ? i / (strings.length - 1) : 0)) < 1e-3);
+  if (isEven) return strings.join(", ");
+  return strings.map((s, i) => `${s}=${Number(norms[i].toFixed(4))}`).join(", ");
+}
+
+function parseNormExpr(tok: string): number | null {
+  const t = tok.trim();
+  if (!t) return null;
+  if (t.includes("/")) {
+    const [a, b] = t.split("/", 2).map((x) => parseFloat(x.trim()));
+    if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(b) > 1e-9) {
+      return Math.max(0, Math.min(1, a / b));
+    }
+    return null;
+  }
+  const v = parseFloat(t);
+  return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null;
+}
+
+function parseChoiceSpec(raw: string): { value_strings: string[]; value_norms: number[] } {
+  const parts = raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const strings: string[] = [];
+  const norms: number[] = [];
+  let allHaveNorm = parts.length > 0;
+  for (const part of parts) {
+    const eq = part.lastIndexOf("=");
+    if (eq > 0) {
+      const lbl = part.slice(0, eq).trim();
+      const val = parseNormExpr(part.slice(eq + 1));
+      if (lbl && val !== null) {
+        strings.push(lbl);
+        norms.push(val);
+        continue;
+      }
+    }
+    strings.push(part);
+    allHaveNorm = false;
+  }
+  return { value_strings: strings, value_norms: allHaveNorm ? norms : [] };
+}
+
+// ---- 8. Bulk Plugin Knob & Parameter Type Mapping Editor Modal ----
 export function openKnobMapModal(
   slot: number,
   block: SlotBlock,
   params: ParameterDescriptor[],
   onDone?: () => void,
+  globalOverrides?: Record<string, ParamOverride>,
 ) {
   const draftLabels: Record<number, string> = {};
   for (const [k, v] of Object.entries(block.param_labels || {})) {
     if (v.trim()) draftLabels[parseInt(k, 10)] = v;
   }
+
+  const slotOvs = block.param_overrides || {};
+  const globOvs = globalOverrides || {};
+  const hasSlotOvs = Object.keys(slotOvs).length > 0;
+  const hasGlobOvs = Object.keys(globOvs).length > 0;
+  let saveForPlugin = hasGlobOvs && !hasSlotOvs;
+
+  const draftKind: Record<number, "" | "continuous" | "toggle" | "choice"> = {};
+  const draftSpec: Record<number, string> = {};
+  for (const p of params) {
+    const ov = slotOvs[String(p.index)] || globOvs[String(p.index)];
+    if (ov && ov.kind) {
+      draftKind[p.index] = ov.kind;
+      draftSpec[p.index] = formatChoiceSpec(ov);
+    } else {
+      draftKind[p.index] = "";
+      draftSpec[p.index] = formatChoiceSpec(undefined, p.value_strings, p.value_norms);
+    }
+  }
+
   const draftPinned = new Set<number>(block.pinned_params || []);
   const macroRe = /\b(knob|switch|macro|assign|ctrl|control|button|pedal|exp|footswitch|slider)\b/i;
   const macroCount = params.filter((p) => macroRe.test(p.name)).length;
@@ -2483,14 +2559,16 @@ export function openKnobMapModal(
     params.length > 20 && macroCount >= 4 ? "macros" : "all";
 
   openModalShell(
-    `Map Plugin Knobs · ${block.name}`,
+    `Map Parameters & Types · ${block.name}`,
     (body, close) => {
       const render = () => {
-        const renamedCount = Object.values(draftLabels).filter((v) => v.trim().length > 0).length;
+        const customCount = params.filter(
+          (p) => !!(draftLabels[p.index] || "").trim() || !!(draftKind[p.index] || ""),
+        ).length;
         const q = query.trim().toLowerCase();
         const filtered = params.filter((p) => {
           if (tab === "pinned" && !draftPinned.has(p.index)) return false;
-          if (tab === "renamed" && !(draftLabels[p.index] || "").trim()) return false;
+          if (tab === "renamed" && !(draftLabels[p.index] || "").trim() && !draftKind[p.index]) return false;
           if (tab === "macros" && !macroRe.test(p.name)) return false;
           if (!q) return true;
           const custom = (draftLabels[p.index] || "").toLowerCase();
@@ -2504,17 +2582,17 @@ export function openKnobMapModal(
         body.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:10px;height:100%;min-height:0">
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <input type="search" class="input-field" id="kmSearch" value="${escapeHtml(query)}" placeholder="Search ${params.length} parameters or custom names…" style="flex:1;min-width:200px" />
+              <input type="search" class="input-field" id="kmSearch" value="${escapeHtml(query)}" placeholder="Search ${params.length} parameters or custom names…" style="flex:1;min-width:min(180px,100%)" />
               <div class="seg" id="kmTabs">
                 <button type="button" data-tab="all" class="${tab === "all" ? "active" : ""}">All (${params.length})</button>
                 ${macroCount > 0 ? `<button type="button" data-tab="macros" class="${tab === "macros" ? "active" : ""}">Macros (${macroCount})</button>` : ""}
                 <button type="button" data-tab="pinned" class="${tab === "pinned" ? "active" : ""}">★ Pinned (${draftPinned.size})</button>
-                <button type="button" data-tab="renamed" class="${tab === "renamed" ? "active" : ""}">Renamed (${renamedCount})</button>
+                <button type="button" data-tab="renamed" class="${tab === "renamed" ? "active" : ""}">Custom (${customCount})</button>
               </div>
             </div>
 
             <div class="label-xs" style="opacity:.8">
-              Type custom names (e.g. "Delay Mix", "Reverb Time") and press <strong>Enter</strong> or <strong>Tab</strong> to jump to the next knob. Leave blank to keep the plugin's original name.
+              Rename knobs, pin favorites, or override control types (<strong>Knob</strong>, <strong>Toggle</strong>, or <strong>Choice</strong> dropdown). For Choice lists, enter comma-separated names (optionally <code>Name=0.25</code> or <code>Name=1/24</code> for exact steps).
             </div>
 
             <div class="knob-map-list" id="kmList">
@@ -2525,14 +2603,40 @@ export function openKnobMapModal(
                       .map((p) => {
                         const custom = draftLabels[p.index] || "";
                         const pinned = draftPinned.has(p.index);
+                        const kOv = draftKind[p.index] || "";
+                        const spec = draftSpec[p.index] || "";
+                        const autoLbl =
+                          p.kind === "toggle" || p.is_toggle
+                            ? "Auto (Toggle)"
+                            : p.kind === "choice"
+                              ? `Auto (Choice · ${p.value_strings?.length || 0})`
+                              : "Auto (Knob)";
+                        const hasCustom = !!custom || !!kOv;
+                        const showOpts = kOv === "toggle" || kOv === "choice";
                         return `
-                          <div class="knob-map-row ${custom ? "renamed" : ""}" data-km-idx="${p.index}">
+                          <div class="knob-map-row ${hasCustom ? "renamed" : ""}" data-km-idx="${p.index}">
                             <button type="button" class="mini-act ${pinned ? "pinned" : ""}" data-km-pin="${p.index}" title="${pinned ? "Unpin" : "Pin to top"}">★</button>
                             <span class="km-idx">#${p.index + 1}</span>
                             <span class="km-orig" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
                             <input type="text" class="input-field km-input" data-km-input="${p.index}" maxlength="48"
                               value="${escapeHtml(custom)}" placeholder="${escapeHtml(p.name)}" />
-                            <button type="button" class="btn km-clear-row" data-km-clear="${p.index}" ${custom ? "" : "disabled"} title="Reset to original name">✕</button>
+                            <select class="select-field km-type" data-km-type="${p.index}" title="Control type override">
+                              <option value="" ${kOv === "" ? "selected" : ""}>${autoLbl}</option>
+                              <option value="continuous" ${kOv === "continuous" ? "selected" : ""}>Knob</option>
+                              <option value="toggle" ${kOv === "toggle" ? "selected" : ""}>Toggle</option>
+                              <option value="choice" ${kOv === "choice" ? "selected" : ""}>Choice</option>
+                            </select>
+                            <button type="button" class="btn km-clear-row" data-km-clear="${p.index}" ${hasCustom ? "" : "disabled"} title="Reset name & type to Auto">✕</button>
+                            ${
+                              showOpts
+                                ? `<div class="km-opts-row">
+                                     <span class="label-xs">${kOv === "toggle" ? "Labels" : "Options"}</span>
+                                     <input type="text" class="input-field km-opts-input" data-km-opts="${p.index}"
+                                       value="${escapeHtml(spec)}"
+                                       placeholder="${kOv === "toggle" ? "Off, On" : "e.g. Clean, Crunch, Lead  (or  Msec=0.25, Note=0.5, Dotted=0.75, Triplet=1)"}" />
+                                   </div>`
+                                : ""
+                            }
                           </div>
                         `;
                       })
@@ -2541,8 +2645,12 @@ export function openKnobMapModal(
             </div>
 
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--line)">
-              <button type="button" class="btn danger" id="kmClearAll" ${renamedCount === 0 ? "disabled" : ""}>Clear All Custom Names (${renamedCount})</button>
-              <div style="display:flex;gap:8px">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer">
+                <input type="checkbox" id="kmSaveGlobal" ${saveForPlugin ? "checked" : ""} />
+                Save type overrides for all rigs using <strong>${escapeHtml(block.name)}</strong>
+              </label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <button type="button" class="btn danger" id="kmClearAll" ${customCount === 0 ? "disabled" : ""}>Reset All (${customCount})</button>
                 <button type="button" class="btn" id="kmCancel">Cancel</button>
                 <button type="button" class="btn primary" id="kmSave">Save Mapping</button>
               </div>
@@ -2581,13 +2689,15 @@ export function openKnobMapModal(
 
         const inputs = Array.from(body.querySelectorAll<HTMLInputElement>("[data-km-input]"));
         const refreshCounts = () => {
-          const count = Object.values(draftLabels).filter((v) => v.trim().length > 0).length;
+          const count = params.filter(
+            (p) => !!(draftLabels[p.index] || "").trim() || !!(draftKind[p.index] || ""),
+          ).length;
           const renTab = body.querySelector<HTMLButtonElement>('#kmTabs [data-tab="renamed"]');
-          if (renTab) renTab.textContent = `Renamed (${count})`;
+          if (renTab) renTab.textContent = `Custom (${count})`;
           const clrAll = body.querySelector<HTMLButtonElement>("#kmClearAll");
           if (clrAll) {
             clrAll.disabled = count === 0;
-            clrAll.textContent = `Clear All Custom Names (${count})`;
+            clrAll.textContent = `Reset All (${count})`;
           }
         };
 
@@ -2597,10 +2707,11 @@ export function openKnobMapModal(
             const v = inp.value;
             if (v.trim()) draftLabels[idx] = v;
             else delete draftLabels[idx];
+            const hasCustom = !!v.trim() || !!(draftKind[idx] || "");
             const row = inp.closest(".knob-map-row");
-            row?.classList.toggle("renamed", !!v.trim());
+            row?.classList.toggle("renamed", hasCustom);
             const clrBtn = row?.querySelector<HTMLButtonElement>("[data-km-clear]");
-            if (clrBtn) clrBtn.disabled = !v.trim();
+            if (clrBtn) clrBtn.disabled = !hasCustom;
             refreshCounts();
           });
           inp.addEventListener("keydown", (ke) => {
@@ -2617,21 +2728,37 @@ export function openKnobMapModal(
           });
         });
 
+        body.querySelectorAll<HTMLSelectElement>("[data-km-type]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            const idx = parseInt(sel.dataset.kmType!, 10);
+            draftKind[idx] = sel.value as "" | "continuous" | "toggle" | "choice";
+            render();
+          });
+        });
+
+        body.querySelectorAll<HTMLInputElement>("[data-km-opts]").forEach((inp) => {
+          const idx = parseInt(inp.dataset.kmOpts!, 10);
+          inp.addEventListener("input", () => {
+            draftSpec[idx] = inp.value;
+          });
+        });
+
         body.querySelectorAll<HTMLButtonElement>("[data-km-clear]").forEach((btn) => {
           btn.addEventListener("click", () => {
             const idx = parseInt(btn.dataset.kmClear!, 10);
             delete draftLabels[idx];
-            const row = btn.closest(".knob-map-row");
-            row?.classList.remove("renamed");
-            const inp = row?.querySelector<HTMLInputElement>("[data-km-input]");
-            if (inp) inp.value = "";
-            btn.disabled = true;
-            refreshCounts();
+            draftKind[idx] = "";
+            render();
           });
+        });
+
+        body.querySelector<HTMLInputElement>("#kmSaveGlobal")?.addEventListener("change", (e) => {
+          saveForPlugin = (e.target as HTMLInputElement).checked;
         });
 
         body.querySelector("#kmClearAll")?.addEventListener("click", () => {
           for (const k of Object.keys(draftLabels)) delete draftLabels[Number(k)];
+          for (const p of params) draftKind[p.index] = "";
           render();
         });
 
@@ -2643,12 +2770,40 @@ export function openKnobMapModal(
             const t = v.trim();
             if (t) cleanLabels[k] = t;
           }
+          const cleanOverrides: Record<string, ParamOverride> = {};
+          for (const p of params) {
+            const k = draftKind[p.index];
+            if (!k) continue;
+            if (k === "continuous") {
+              cleanOverrides[String(p.index)] = { kind: "continuous" };
+            } else if (k === "toggle") {
+              const parsed = parseChoiceSpec(draftSpec[p.index] || "");
+              cleanOverrides[String(p.index)] = {
+                kind: "toggle",
+                value_strings: parsed.value_strings.length === 2 ? parsed.value_strings : ["Off", "On"],
+                value_norms: parsed.value_norms.length === 2 ? parsed.value_norms : [],
+              };
+            } else if (k === "choice") {
+              const parsed = parseChoiceSpec(draftSpec[p.index] || "");
+              if (parsed.value_strings.length < 2) {
+                showToast(`Choice parameter "${p.name}" needs at least 2 comma-separated options`, false);
+                return;
+              }
+              cleanOverrides[String(p.index)] = {
+                kind: "choice",
+                value_strings: parsed.value_strings,
+                value_norms: parsed.value_norms,
+              };
+            }
+          }
           await apiPost("/api/chain/slot/param-labels", {
             slot,
             param_labels: cleanLabels,
             pinned_params: Array.from(draftPinned),
+            param_overrides: cleanOverrides,
+            save_for_plugin: saveForPlugin,
           });
-          showToast(`Saved knob mapping for ${block.name}`, true);
+          showToast(`Saved parameter mapping for ${block.name}`, true);
           close();
           onDone?.();
         });

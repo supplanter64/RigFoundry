@@ -411,13 +411,23 @@ struct ParamLabelsBulkReq {
     param_labels: std::collections::HashMap<usize, String>,
     #[serde(default)]
     pinned_params: Option<Vec<usize>>,
+    #[serde(default)]
+    param_overrides: Option<std::collections::HashMap<usize, rig_core::ParamOverride>>,
+    #[serde(default)]
+    save_for_plugin: bool,
 }
 
 async fn set_slot_param_labels_bulk(
     State(eng): State<Arc<RigEngine>>,
     Json(req): Json<ParamLabelsBulkReq>,
 ) -> ApiResult {
-    eng.set_slot_param_labels_bulk(req.slot, req.param_labels, req.pinned_params)?;
+    eng.set_slot_param_mapping(
+        req.slot,
+        req.param_labels,
+        req.pinned_params,
+        req.param_overrides,
+        req.save_for_plugin,
+    )?;
     Ok(Json(json!({ "ok": true })))
 }
 

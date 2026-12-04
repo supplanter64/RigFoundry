@@ -8,7 +8,7 @@ use rig_audio::{
 use rig_core::{
     AppConfig, ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, GlobalEqPreset,
     HistoryEntry, InputConfig, MidiBinding, MidiTarget, MixConfig, OutputConfig,
-    ParameterDescriptor, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
+    ParameterDescriptor, ParamOverride, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
     RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame,
     MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
 };
@@ -394,6 +394,7 @@ impl RigEngine {
 
     pub fn full_state(&self) -> FullStateDto {
         let rig = self.active_rig.lock().clone();
+        let plugin_overrides = self.config.lock().plugin_param_overrides.clone();
         let procs = self.slot_processors.lock();
         let slot_runtimes: Vec<Option<SlotRuntimeDto>> = procs
             .iter()
@@ -401,9 +402,24 @@ impl RigEngine {
             .map(|(i, opt)| {
                 opt.as_ref().map(|arc| {
                     let g = arc.lock();
+                    let mut params = g.parameters();
+                    if let Some(Some(block)) = rig.slots.get(i) {
+                        let global_map = plugin_overrides.get(&block.plugin_uid);
+                        let slot_map = &block.param_overrides;
+                        if global_map.is_some() || !slot_map.is_empty() {
+                            for p in &mut params {
+                                if let Some(ov) = global_map.and_then(|m| m.get(&p.index)) {
+                                    ov.apply_to(p);
+                                }
+                                if let Some(ov) = slot_map.get(&p.index) {
+                                    ov.apply_to(p);
+                                }
+                            }
+                        }
+                    }
                     SlotRuntimeDto {
                         slot: i,
-                        params: g.parameters(),
+                        params,
                         presets: g.presets(),
                         has_gui: g.supports_native_gui(),
                     }
@@ -1230,6 +1246,7 @@ impl RigEngine {
             params: initial_params,
             pinned_params,
             param_labels: HashMap::new(),
+            param_overrides: HashMap::new(),
             state_b64,
             file_path: None,
             preset_name: None,
@@ -1699,33 +1716,100 @@ impl RigEngine {
         labels: HashMap<usize, String>,
         pinned_params: Option<Vec<usize>>,
     ) -> Result<()> {
-        let mut rig = self.active_rig.lock();
-        if slot >= rig.slots.len() {
-            return Err(anyhow!("Slot out of range"));
-        }
-        let cleaned: HashMap<usize, String> = labels
+        self.set_slot_param_mapping(slot, labels, pinned_params, None, false)
+    }
+
+    pub fn set_slot_param_mapping(
+        &self,
+        slot: usize,
+        labels: HashMap<usize, String>,
+        pinned_params: Option<Vec<usize>>,
+        param_overrides: Option<HashMap<usize, ParamOverride>>,
+        save_for_plugin: bool,
+    ) -> Result<()> {
+        let cleaned_labels: HashMap<usize, String> = labels
             .into_iter()
             .filter_map(|(idx, s)| {
                 let t: String = s.trim().chars().take(48).collect();
                 if t.is_empty() { None } else { Some((idx, t)) }
             })
             .collect();
-        let action_label = if let Some(b) = rig.slots[slot].as_mut() {
-            let cleared = cleaned.is_empty();
-            b.param_labels = cleaned;
+
+        let cleaned_overrides: Option<HashMap<usize, ParamOverride>> = param_overrides.map(|map| {
+            map.into_iter()
+                .filter_map(|(idx, mut ov)| {
+                    ov.kind = ov.kind.trim().to_ascii_lowercase();
+                    if ov.kind != "continuous" && ov.kind != "toggle" && ov.kind != "choice" {
+                        return None;
+                    }
+                    ov.value_strings = ov
+                        .value_strings
+                        .into_iter()
+                        .map(|s| s.trim().chars().take(48).collect::<String>())
+                        .filter(|s| !s.is_empty())
+                        .take(64)
+                        .collect();
+                    if ov.kind == "choice" && ov.value_strings.len() < 2 {
+                        return None;
+                    }
+                    if ov.kind == "toggle" && ov.value_strings.len() != 2 {
+                        ov.value_strings = vec!["Off".into(), "On".into()];
+                    }
+                    if ov.value_norms.len() != ov.value_strings.len() {
+                        ov.value_norms.clear();
+                    } else {
+                        for n in &mut ov.value_norms {
+                            *n = n.clamp(0.0, 1.0);
+                        }
+                    }
+                    Some((idx, ov))
+                })
+                .collect()
+        });
+
+        let (snap, action_label, plugin_uid_for_global) = {
+            let mut rig = self.active_rig.lock();
+            if slot >= rig.slots.len() {
+                return Err(anyhow!("Slot out of range"));
+            }
+            let Some(b) = rig.slots[slot].as_mut() else {
+                return Err(anyhow!("Slot {} is empty", slot + 1));
+            };
+            let cleared = cleaned_labels.is_empty()
+                && cleaned_overrides.as_ref().map(|m| m.is_empty()).unwrap_or(true);
+            b.param_labels = cleaned_labels;
             if let Some(pinned) = pinned_params {
                 b.pinned_params = pinned;
             }
-            if cleared {
-                "Clear Custom Knob Names".to_string()
+            let global_uid = if let Some(ref ovs) = cleaned_overrides {
+                if save_for_plugin {
+                    b.param_overrides.clear();
+                    Some(b.plugin_uid.clone())
+                } else {
+                    b.param_overrides = ovs.clone();
+                    None
+                }
             } else {
-                "Update Knob Mapping".to_string()
-            }
-        } else {
-            return Err(anyhow!("Slot {} is empty", slot + 1));
+                None
+            };
+            let action = if cleared {
+                "Clear Custom Knob Mapping".to_string()
+            } else {
+                "Update Parameter Mapping".to_string()
+            };
+            (rig.clone(), action, global_uid)
         };
-        let snap = rig.clone();
-        drop(rig);
+
+        if let (Some(uid), Some(ovs)) = (plugin_uid_for_global, cleaned_overrides) {
+            let mut cfg = self.config.lock();
+            if ovs.is_empty() {
+                cfg.plugin_param_overrides.remove(&uid);
+            } else {
+                cfg.plugin_param_overrides.insert(uid, ovs);
+            }
+            let _ = self.storage.save_config(&cfg);
+        }
+
         self.history.lock().push(action_label, None, snap);
         self.emit_state_changed();
         Ok(())

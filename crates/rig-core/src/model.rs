@@ -260,6 +260,64 @@ impl Default for SlotStrip {
     }
 }
 
+/// User-defined or curated control-type override for a plugin parameter.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ParamOverride {
+    /// "continuous", "toggle", or "choice" (empty = auto / plugin default).
+    #[serde(default)]
+    pub kind: String,
+    /// Discrete labels for "toggle" (2 labels: [off, on]) or "choice" (2+ labels).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_strings: Vec<String>,
+    /// Optional explicit normalized values (0..1) corresponding to `value_strings`.
+    /// When empty, evenly spaced values `i / (len - 1)` are used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_norms: Vec<f32>,
+}
+
+impl ParamOverride {
+    pub fn is_empty(&self) -> bool {
+        self.kind.trim().is_empty()
+    }
+
+    pub fn apply_to(&self, p: &mut ParameterDescriptor) {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "toggle" => {
+                p.kind = "toggle".into();
+                p.is_toggle = true;
+                p.value_strings = if self.value_strings.len() >= 2 {
+                    self.value_strings[..2].to_vec()
+                } else {
+                    vec!["Off".into(), "On".into()]
+                };
+                p.value_norms = if self.value_norms.len() == 2 {
+                    self.value_norms.clone()
+                } else {
+                    vec![0.0, 1.0]
+                };
+            }
+            "choice" if self.value_strings.len() >= 2 => {
+                let n = self.value_strings.len();
+                p.kind = "choice".into();
+                p.is_toggle = false;
+                p.value_strings = self.value_strings.clone();
+                p.value_norms = if self.value_norms.len() == n {
+                    self.value_norms.clone()
+                } else {
+                    (0..n).map(|k| k as f32 / (n - 1) as f32).collect()
+                };
+            }
+            "continuous" => {
+                p.kind = "continuous".into();
+                p.is_toggle = false;
+                p.value_strings.clear();
+                p.value_norms.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Reference to the plugin or built-in DSP block loaded in a slot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotBlock {
@@ -285,6 +343,9 @@ pub struct SlotBlock {
     /// Optional user-defined custom labels for plugin parameters (param index -> custom name).
     #[serde(default)]
     pub param_labels: HashMap<usize, String>,
+    /// Optional per-rig parameter control type overrides (toggle / choice / continuous).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub param_overrides: HashMap<usize, ParamOverride>,
     /// Base64-encoded opaque plugin binary state chunk (AU plist / VST3 stream).
     #[serde(default)]
     pub state_b64: Option<String>,
@@ -663,6 +724,9 @@ pub struct AppConfig {
     pub favorite_plugins: Vec<String>,
     #[serde(default)]
     pub recent_plugins: Vec<String>,
+    /// Optional global per-plugin parameter control type overrides (plugin UID -> param index -> override).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub plugin_param_overrides: HashMap<String, HashMap<usize, ParamOverride>>,
 }
 
 impl Default for AppConfig {
@@ -685,6 +749,7 @@ impl Default for AppConfig {
             test_wav_path: None,
             favorite_plugins: Vec::new(),
             recent_plugins: Vec::new(),
+            plugin_param_overrides: HashMap::new(),
         }
     }
 }
@@ -748,6 +813,7 @@ mod tests {
             params: HashMap::from([(0, 0.5)]),
             pinned_params: vec![0],
             param_labels: HashMap::from([(0, "Boost Level".into())]),
+            param_overrides: HashMap::new(),
             state_b64: None,
             file_path: None,
             preset_name: None,

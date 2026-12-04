@@ -124,6 +124,7 @@ pub struct HostedPlugin {
     out_channels: usize,
     extra_in_zeros: Vec<f32>,
     extra_out_sinks: Vec<Vec<f32>>,
+    plugin_name: String,
     cached_params: Vec<ParameterDescriptor>,
     inner: HostedInner,
 }
@@ -207,8 +208,77 @@ fn is_boolean_pair(a: &str, b: &str) -> bool {
     )
 }
 
+fn apply_known_plugin_fallbacks(plugin_name: &str, params: &mut [ParameterDescriptor]) {
+    let lower = plugin_name.to_ascii_lowercase();
+    if lower.contains("valhallasupermassive") {
+        // ValhallaSupermassive AU exposes all 18 params as bare Generic 0..1 floats without
+        // ParameterValueStrings or custom display strings. Apply curated discrete metadata
+        // only when the plugin itself did not already report choices.
+        const MODES: [&str; 21] = [
+            "Gemini",
+            "Hydra",
+            "Centaurus",
+            "Sagittarius",
+            "Great Annihilator",
+            "Andromeda",
+            "Lyra",
+            "Capricorn",
+            "Triangulum",
+            "Large Magellanic Cloud",
+            "Cirrus Major",
+            "Cirrus Minor",
+            "Cassiopeia",
+            "Orion",
+            "Aquarius",
+            "Pisces",
+            "Scorpio",
+            "Libra",
+            "Leo",
+            "Virgo",
+            "Pleiades",
+        ];
+        for p in params.iter_mut() {
+            if p.kind != "continuous" || !p.value_strings.is_empty() {
+                continue;
+            }
+            if p.name.eq_ignore_ascii_case("Mode") {
+                p.kind = "choice".into();
+                p.is_toggle = false;
+                p.value_strings = MODES.iter().map(|s| (*s).to_string()).collect();
+                p.value_norms = (1..=MODES.len()).map(|k| k as f32 / 24.0).collect();
+                if let Some((idx, _)) = p
+                    .value_norms
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| ((*a - p.value).abs()).total_cmp(&((*b - p.value).abs())))
+                {
+                    p.display_value = Some(p.value_strings[idx].clone());
+                }
+            } else if p.name.eq_ignore_ascii_case("DelaySync") {
+                p.kind = "choice".into();
+                p.is_toggle = false;
+                p.value_strings = vec![
+                    "Msec".into(),
+                    "Note".into(),
+                    "Dotted".into(),
+                    "Triplet".into(),
+                ];
+                p.value_norms = vec![0.25, 0.50, 0.75, 1.00];
+                if let Some((idx, _)) = p
+                    .value_norms
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| ((*a - p.value).abs()).total_cmp(&((*b - p.value).abs())))
+                {
+                    p.display_value = Some(p.value_strings[idx].clone());
+                }
+            }
+        }
+    }
+}
+
 impl HostedPlugin {
-    fn build_params(inner: &HostedInner) -> Vec<ParameterDescriptor> {
+    fn build_params(inner: &HostedInner, plugin_name: &str) -> Vec<ParameterDescriptor> {
         let p = inner.as_dyn();
         let count = p.parameter_count().min(512);
         let mut out = Vec::with_capacity(count);
@@ -323,6 +393,7 @@ impl HostedPlugin {
                 });
             }
         }
+        apply_known_plugin_fallbacks(plugin_name, &mut out);
         out
     }
     pub fn hide_native_gui(&self) {
@@ -487,7 +558,7 @@ impl AudioProcessor for HostedPlugin {
             .as_dyn_mut()
             .load_preset(preset_number)
             .map_err(|e| anyhow!("Preset load failed: {}", e))?;
-        self.cached_params = Self::build_params(&self.inner);
+        self.cached_params = Self::build_params(&self.inner, &self.plugin_name);
         Ok(())
     }
 
@@ -510,7 +581,7 @@ impl AudioProcessor for HostedPlugin {
             .as_dyn_mut()
             .set_state(&bytes)
             .map_err(|e| anyhow!("set_state failed: {}", e))?;
-        self.cached_params = Self::build_params(&self.inner);
+        self.cached_params = Self::build_params(&self.inner, &self.plugin_name);
         Ok(())
     }
 
@@ -719,7 +790,7 @@ impl PluginHost {
         let extra_out_sinks = (0..out_channels.saturating_sub(2).min(14))
             .map(|_| vec![0.0_f32; buf_cap])
             .collect();
-        let cached_params = HostedPlugin::build_params(&inner);
+        let cached_params = HostedPlugin::build_params(&inner, &desc.name);
         let hosted = HostedPlugin {
             #[cfg(target_vendor = "apple")]
             au_gui: Arc::new(Mutex::new(None)),
@@ -731,6 +802,7 @@ impl PluginHost {
             out_channels,
             extra_in_zeros,
             extra_out_sinks,
+            plugin_name: desc.name.clone(),
             cached_params,
             inner,
         };

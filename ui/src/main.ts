@@ -1039,7 +1039,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   });
 
   el.querySelector("#mapKnobsBtn")?.addEventListener("click", () => {
-    openKnobMapModal(slot, block, allParams, () => refresh());
+    openKnobMapModal(slot, block, allParams, () => refresh(), s.config.plugin_param_overrides?.[block.plugin_uid]);
   });
 
   el.querySelector("#clearKnobNamesBtn")?.addEventListener("click", () => {

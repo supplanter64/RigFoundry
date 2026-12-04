@@ -66,6 +66,12 @@ export interface SlotStrip {
   mid_q: number;
 }
 
+export interface ParamOverride {
+  kind: "" | "continuous" | "toggle" | "choice";
+  value_strings?: string[];
+  value_norms?: number[];
+}
+
 export interface SlotBlock {
   plugin_uid: string;
   name: string;
@@ -78,6 +84,7 @@ export interface SlotBlock {
   params: Record<string, number>;
   pinned_params: number[];
   param_labels?: Record<string, string>;
+  param_overrides?: Record<string, ParamOverride>;
   state_b64?: string | null;
   file_path?: string | null;
   preset_name?: string | null;
@@ -249,6 +256,7 @@ export interface AppConfig {
   test_wav_path?: string | null;
   favorite_plugins?: string[];
   recent_plugins?: string[];
+  plugin_param_overrides?: Record<string, Record<string, ParamOverride>>;
 }
 
 export interface LanInfoDto {
