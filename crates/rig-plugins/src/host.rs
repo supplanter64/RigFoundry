@@ -170,6 +170,43 @@ impl HostedInner {
     }
 }
 
+fn looks_numeric_display(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Plain numeric strings like "0.0", "-12.5 dB", "250 ms", "50%", "+3.2"
+    // Note: fractions like "1/8" or "1/4 dotted" are discrete note divisions, NOT plain continuous numbers!
+    if t.contains('/') {
+        return false;
+    }
+    let first = t.chars().next().unwrap();
+    first.is_ascii_digit() || ((first == '-' || first == '+' || first == '.') && t.chars().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false))
+}
+
+fn is_boolean_pair(a: &str, b: &str) -> bool {
+    let lo = a.trim().to_ascii_lowercase();
+    let hi = b.trim().to_ascii_lowercase();
+    matches!(
+        (lo.as_str(), hi.as_str()),
+        ("off", "on")
+            | ("on", "off")
+            | ("false", "true")
+            | ("true", "false")
+            | ("no", "yes")
+            | ("yes", "no")
+            | ("disabled", "enabled")
+            | ("enabled", "disabled")
+            | ("normal", "bypass")
+            | ("active", "bypass")
+            | ("bypass", "active")
+            | ("bypassed", "active")
+            | ("unmuted", "muted")
+            | ("free", "sync")
+            | ("ms", "sync")
+    )
+}
+
 impl HostedPlugin {
     fn build_params(inner: &HostedInner) -> Vec<ParameterDescriptor> {
         let p = inner.as_dyn();
@@ -178,7 +215,98 @@ impl HostedPlugin {
         for i in 0..count {
             if let Ok(info) = p.parameter_info(i) {
                 let val = p.get_parameter(i).unwrap_or(info.default);
-                let is_toggle = (info.max - info.min - 1.0).abs() < 1e-3 && info.unit.is_empty();
+                let (meta_kind, _steps, mut value_strings) = p.parameter_metadata(i);
+                let mut kind = match meta_kind {
+                    1 => "toggle".to_string(),
+                    2 if value_strings.len() >= 2 => "choice".to_string(),
+                    _ => "continuous".to_string(),
+                };
+                let mut value_norms: Vec<f32> = if kind == "choice" && value_strings.len() >= 2 {
+                    let denom = (value_strings.len() - 1) as f32;
+                    (0..value_strings.len()).map(|k| k as f32 / denom).collect()
+                } else {
+                    Vec::new()
+                };
+
+                // Some AU/JUCE plugins (e.g. ValhallaSupermassive MODE, DelaySync) expose discrete
+                // lists or toggles as Generic 0..1 without ParameterValueStrings, while providing
+                // exact named strings via kAudioUnitProperty_ParameterStringFromValue.
+                if kind == "continuous"
+                    && (info.unit.is_empty() || info.unit == "indexed")
+                    && (info.max - info.min - 1.0).abs() < 1e-3
+                {
+                    if let (Some(s0), Some(s1)) = (
+                        p.format_parameter_value(i, 0.0),
+                        p.format_parameter_value(i, 1.0),
+                    ) {
+                        if s0 != s1 && !looks_numeric_display(&s0) && !looks_numeric_display(&s1) {
+                            let s25 = p.format_parameter_value(i, 0.25);
+                            let s75 = p.format_parameter_value(i, 0.75);
+                            if is_boolean_pair(&s0, &s1)
+                                && s25.as_deref() == Some(s0.as_str())
+                                && s75.as_deref() == Some(s1.as_str())
+                            {
+                                kind = "toggle".to_string();
+                                value_strings = vec![s0, s1];
+                                value_norms = vec![0.0, 1.0];
+                            } else {
+                                // Sample 96 points across 0..=1 to discover distinct named choices & their centers
+                                const PROBES: usize = 96;
+                                let mut runs: Vec<(String, f32, f32)> = Vec::new();
+                                let mut valid = true;
+                                for k in 0..=PROBES {
+                                    let norm = k as f32 / PROBES as f32;
+                                    let Some(lbl) = p.format_parameter_value(i, norm) else {
+                                        valid = false;
+                                        break;
+                                    };
+                                    if let Some(last) = runs.last_mut() {
+                                        if last.0 == lbl {
+                                            last.2 = norm;
+                                            continue;
+                                        }
+                                    }
+                                    runs.push((lbl, norm, norm));
+                                    if runs.len() > 36 {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                if valid && runs.len() == 2 {
+                                    kind = "toggle".to_string();
+                                    value_strings = vec![runs[0].0.clone(), runs[1].0.clone()];
+                                    value_norms = vec![0.0, 1.0];
+                                } else if valid && runs.len() >= 3 && runs.len() <= 32 {
+                                    kind = "choice".to_string();
+                                    value_strings = runs.iter().map(|(l, _, _)| l.clone()).collect();
+                                    value_norms = runs
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(idx, (_, lo, hi))| {
+                                            if idx == 0 {
+                                                0.0
+                                            } else if idx + 1 == runs.len() {
+                                                1.0
+                                            } else {
+                                                (lo + hi) * 0.5
+                                            }
+                                        })
+                                        .collect();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let is_toggle = kind == "toggle";
+                let display_value = p.format_parameter_value(i, val);
+                // Strip internal rack marker units like "on/off" or "indexed" so continuous display stays clean
+                let clean_unit = if info.unit == "on/off" || info.unit == "indexed" {
+                    String::new()
+                } else {
+                    info.unit
+                };
+
                 out.push(ParameterDescriptor {
                     index: i,
                     name: info.name,
@@ -186,8 +314,12 @@ impl HostedPlugin {
                     max: info.max,
                     default_value: info.default,
                     value: val,
-                    unit: info.unit,
+                    unit: clean_unit,
                     is_toggle,
+                    kind,
+                    value_strings,
+                    value_norms,
+                    display_value,
                 });
             }
         }
@@ -320,9 +452,16 @@ impl AudioProcessor for HostedPlugin {
                 if let Ok(live) = p.get_parameter(d.index) {
                     cloned.value = live;
                 }
+                if let Some(disp) = p.format_parameter_value(d.index, cloned.value) {
+                    cloned.display_value = Some(disp);
+                }
                 cloned
             })
             .collect()
+    }
+
+    fn format_param_value(&self, index: usize, value: f32) -> Option<String> {
+        self.inner.as_dyn().format_parameter_value(index, value)
     }
 
     fn presets(&self) -> Vec<PluginPresetInfo> {

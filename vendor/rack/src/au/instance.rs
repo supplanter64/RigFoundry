@@ -258,6 +258,61 @@ impl PluginInstance for AudioUnitPlugin {
         }
     }
 
+    fn parameter_metadata(&self, index: usize) -> (u8, u32, Vec<String>) {
+        if !self.is_initialized() {
+            return (0, 0, Vec::new());
+        }
+        unsafe {
+            let mut kind: u8 = 0;
+            let mut step_count: u32 = 0;
+            let mut buf = vec![0i8; 8192];
+            let rc = ffi::rack_au_plugin_parameter_metadata(
+                self.inner.as_ptr(),
+                index as u32,
+                &mut kind,
+                &mut step_count,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+            if rc != ffi::RACK_AU_OK {
+                return (0, 0, Vec::new());
+            }
+            let raw = std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let strings = if raw.is_empty() {
+                Vec::new()
+            } else {
+                raw.split('\n').map(|s| s.to_string()).collect()
+            };
+            (kind, step_count, strings)
+        }
+    }
+
+    fn format_parameter_value(&self, index: usize, norm_value: f32) -> Option<String> {
+        if !self.is_initialized() {
+            return None;
+        }
+        unsafe {
+            let mut buf = vec![0i8; 256];
+            let rc = ffi::rack_au_plugin_parameter_format_value(
+                self.inner.as_ptr(),
+                index as u32,
+                norm_value,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+            if rc != ffi::RACK_AU_OK {
+                return None;
+            }
+            let s = std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if s.is_empty() { None } else { Some(s) }
+        }
+    }
+
     fn get_parameter(&self, index: usize) -> Result<f32> {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);

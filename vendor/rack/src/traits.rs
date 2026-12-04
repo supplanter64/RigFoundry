@@ -113,6 +113,16 @@ pub trait PluginInstance: Send {
     /// Get information about a parameter
     fn parameter_info(&self, index: usize) -> Result<ParameterInfo>;
 
+    /// Discrete metadata: (kind: 0=continuous | 1=toggle | 2=choice, step_count, value_strings)
+    fn parameter_metadata(&self, _index: usize) -> (u8, u32, Vec<String>) {
+        (0, 0, Vec::new())
+    }
+
+    /// Format a normalized parameter value (0.0..=1.0) via the plugin's own display formatter.
+    fn format_parameter_value(&self, _index: usize, _norm_value: f32) -> Option<String> {
+        None
+    }
+
     /// Get the current value of a parameter (normalized 0.0 to 1.0)
     fn get_parameter(&self, index: usize) -> Result<f32>;
 

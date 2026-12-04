@@ -1,7 +1,7 @@
 import { apiPost, connectWs, getState, showToast } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
-import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, parseLinear, parsePan, parsePercent, parseToggle, type KnobElement } from "./knobs";
+import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
 import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
@@ -127,7 +127,19 @@ function makeThrottle<T extends unknown[]>(fn: (...args: T) => void, intervalMs:
 }
 
 const sendParamNow = makeThrottle((slot: number, param_index: number, value: number) => {
-  apiPost("/api/chain/slot/param", { slot, param_index, value }).catch(() => {});
+  apiPost<{ ok: boolean; display_value?: string | null }>("/api/chain/slot/param", { slot, param_index, value })
+    .then((res) => {
+      if (!res || !isRichDisplayString(res.display_value)) return;
+      const disp = res.display_value!;
+      const rt = state?.slot_runtimes[slot];
+      const pd = rt?.params.find((p) => p.index === param_index);
+      if (pd) pd.display_value = disp;
+      const el = document.querySelector<KnobElement>(
+        `[data-param-slot="${slot}"][data-param-index="${param_index}"]`,
+      );
+      el?.setExternalDisplay?.(disp);
+    })
+    .catch(() => {});
 }, 25);
 
 function sendParamThrottled(slot: number, param_index: number, value: number) {
@@ -741,32 +753,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       const displayName = customName || p.name;
       const isPanParam = isMixBlock && (p.index === 1 || p.index === 3);
       const isHzUnit = (p.unit || "").toLowerCase().includes("hz");
-      const knob = createKnobControl({
-        label: displayName,
-        originalLabel: p.name,
-        norm: liveVal,
-        defaultNorm: p.default_value,
-        formatValue: (n) => {
-          if (isSplitBlock && p.index === 0) return splitModeLabels[Math.round(n * 3)] || "Y-Split";
-          if (isPanParam) {
-            const pan = Math.round((n * 2 - 1) * 100);
-            return pan === 0 ? "C" : pan < 0 ? `L${-pan}` : `R${pan}`;
-          }
-          if (p.is_toggle) return n >= 0.5 ? "On" : "Off";
-          const scaled = p.min + (p.max - p.min) * n;
-          const num = Math.abs(p.max - p.min) >= 50 ? Math.round(scaled).toString() : scaled.toFixed(1);
-          return p.unit ? `${num} ${p.unit}` : `${Math.round(n * 100)} %`;
-        },
-        parseValue: isPanParam
-          ? parsePan
-          : p.is_toggle
-            ? parseToggle
-            : p.unit
-              ? parseLinear(p.min, p.max, isHzUnit)
-              : parsePercent,
-        mode,
+      const commonTools = {
         pinned: pinnedSet.has(p.index),
-        onChange: (n) => sendParamThrottled(slot, p.index, n),
         onTogglePin: () => {
           const next = new Set(pinnedSet);
           if (next.has(p.index)) next.delete(p.index);
@@ -778,7 +766,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             target: { type: "slot_param", slot, param_index: p.index, min: 0.0, max: 1.0 },
           }).then(() => showToast(`MIDI Learn armed for ${displayName} — move pedal/CC…`, true));
         },
-        onRenameLabel: (nextLabel) => {
+        onRenameLabel: (nextLabel: string) => {
           const trimmed = nextLabel.trim();
           block.param_labels = { ...(block.param_labels || {}) };
           if (trimmed) block.param_labels[String(p.index)] = trimmed;
@@ -790,10 +778,69 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             label: trimmed || null,
           });
         },
-      });
-      knob.dataset.paramSlot = String(slot);
-      knob.dataset.paramIndex = String(p.index);
-      paramGrid.appendChild(knob);
+      };
+
+      const isToggleKind = p.kind === "toggle" || p.is_toggle;
+      const isChoiceKind = p.kind === "choice" && Array.isArray(p.value_strings) && p.value_strings.length >= 2;
+      const initDisp = isRichDisplayString(p.display_value) ? p.display_value! : null;
+
+      let ctrl: KnobElement;
+      if (isToggleKind) {
+        ctrl = createToggleControl({
+          label: displayName,
+          originalLabel: p.name,
+          norm: liveVal,
+          offLabel: p.value_strings?.[0] || "Off",
+          onLabel: p.value_strings?.[1] || "On",
+          mode,
+          onChange: (n) => sendParamThrottled(slot, p.index, n),
+          ...commonTools,
+        });
+      } else if (isChoiceKind) {
+        ctrl = createChoiceControl({
+          label: displayName,
+          originalLabel: p.name,
+          norm: liveVal,
+          options: p.value_strings!,
+          norms: p.value_norms,
+          mode,
+          onChange: (n) => sendParamThrottled(slot, p.index, n),
+          ...commonTools,
+        });
+      } else {
+        let lastRichDisp = initDisp;
+        ctrl = createKnobControl({
+          label: displayName,
+          originalLabel: p.name,
+          norm: liveVal,
+          defaultNorm: p.default_value,
+          formatValue: (n) => {
+            if (isSplitBlock && p.index === 0) return splitModeLabels[Math.round(n * 3)] || "Y-Split";
+            if (isPanParam) {
+              const pan = Math.round((n * 2 - 1) * 100);
+              return pan === 0 ? "C" : pan < 0 ? `L${-pan}` : `R${pan}`;
+            }
+            if (lastRichDisp && Math.abs(n - liveVal) < 1e-4) return lastRichDisp;
+            const scaled = p.min + (p.max - p.min) * n;
+            const num = Math.abs(p.max - p.min) >= 50 ? Math.round(scaled).toString() : scaled.toFixed(1);
+            return p.unit ? `${num} ${p.unit}` : `${Math.round(n * 100)} %`;
+          },
+          parseValue: isPanParam
+            ? parsePan
+            : p.unit
+              ? parseLinear(p.min, p.max, isHzUnit)
+              : parsePercent,
+          mode,
+          onChange: (n) => {
+            lastRichDisp = null;
+            sendParamThrottled(slot, p.index, n);
+          },
+          ...commonTools,
+        });
+      }
+      ctrl.dataset.paramSlot = String(slot);
+      ctrl.dataset.paramIndex = String(p.index);
+      paramGrid.appendChild(ctrl);
     }
   }
 

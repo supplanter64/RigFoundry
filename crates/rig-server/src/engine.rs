@@ -1502,6 +1502,13 @@ impl RigEngine {
         Ok(())
     }
 
+    /// Best-effort non-blocking plugin-formatted display string for a parameter value.
+    pub fn format_slot_param_value(&self, slot: usize, param_index: usize, value: f32) -> Option<String> {
+        let proc_arc = self.slot_processors.lock().get(slot).cloned().flatten()?;
+        let guard = proc_arc.try_lock()?;
+        guard.format_param_value(param_index, value.clamp(0.0, 1.0))
+    }
+
     pub fn set_slot_strip(&self, slot: usize, strip: SlotStrip) -> Result<()> {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));

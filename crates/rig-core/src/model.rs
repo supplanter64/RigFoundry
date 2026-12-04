@@ -88,6 +88,10 @@ pub struct PluginDescriptor {
     pub favorite: bool,
 }
 
+fn default_param_kind() -> String {
+    "continuous".into()
+}
+
 /// Metadata for a single exposed parameter of a plugin or built-in block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParameterDescriptor {
@@ -100,6 +104,37 @@ pub struct ParameterDescriptor {
     pub unit: String,
     #[serde(default)]
     pub is_toggle: bool,
+    /// "continuous", "toggle", or "choice"
+    #[serde(default = "default_param_kind")]
+    pub kind: String,
+    /// Discrete option labels for "choice" (or "toggle") parameters (e.g. reverb modes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_strings: Vec<String>,
+    /// Normalized 0..=1 target value for each option in `value_strings`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_norms: Vec<f32>,
+    /// Live plugin-formatted display string for the current value (e.g. "250.0 ms", "Gemini").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_value: Option<String>,
+}
+
+impl Default for ParameterDescriptor {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            name: String::new(),
+            min: 0.0,
+            max: 1.0,
+            default_value: 0.0,
+            value: 0.0,
+            unit: String::new(),
+            is_toggle: false,
+            kind: "continuous".into(),
+            value_strings: Vec::new(),
+            value_norms: Vec::new(),
+            display_value: None,
+        }
+    }
 }
 
 /// Factory preset info exposed by a loaded plugin.

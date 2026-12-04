@@ -41,6 +41,10 @@ export interface ParameterDescriptor {
   value: number;
   unit: string;
   is_toggle: boolean;
+  kind?: "continuous" | "toggle" | "choice" | string;
+  value_strings?: string[];
+  value_norms?: number[];
+  display_value?: string | null;
 }
 
 export interface PluginPresetInfo {

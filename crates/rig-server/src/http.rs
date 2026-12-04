@@ -365,7 +365,8 @@ struct ParamReq { slot: usize, param_index: usize, value: f32 }
 
 async fn set_slot_param(State(eng): State<Arc<RigEngine>>, Json(req): Json<ParamReq>) -> ApiResult {
     eng.set_slot_param(req.slot, req.param_index, req.value)?;
-    Ok(Json(json!({ "ok": true })))
+    let display_value = eng.format_slot_param_value(req.slot, req.param_index, req.value);
+    Ok(Json(json!({ "ok": true, "display_value": display_value })))
 }
 
 #[derive(Deserialize)]

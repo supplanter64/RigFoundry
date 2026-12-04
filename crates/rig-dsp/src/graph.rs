@@ -18,6 +18,9 @@ pub trait AudioProcessor: Send {
     fn set_param(&mut self, index: usize, value: f32);
     fn get_param(&self, index: usize) -> f32;
     fn parameters(&self) -> Vec<ParameterDescriptor>;
+    fn format_param_value(&self, _index: usize, _value: f32) -> Option<String> {
+        None
+    }
     fn set_file(&mut self, _path: &str) -> Result<()> {
         Ok(())
     }

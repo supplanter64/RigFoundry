@@ -116,6 +116,43 @@ function arcPath(cx: number, cy: number, r: number, startDeg: number, endDeg: nu
 
 export interface KnobElement extends HTMLElement {
   setExternalValue?: (norm: number) => void;
+  setExternalDisplay?: (text: string | null) => void;
+}
+
+export interface ToggleControlSpec {
+  label: string;
+  originalLabel?: string;
+  norm: number;
+  offLabel?: string;
+  onLabel?: string;
+  mode: "knobs" | "sliders";
+  onChange: (norm: number) => void;
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  onMidiLearn?: () => void;
+  onRenameLabel?: (nextLabel: string) => void;
+}
+
+export interface ChoiceControlSpec {
+  label: string;
+  originalLabel?: string;
+  norm: number;
+  options: string[];
+  norms?: number[];
+  mode: "knobs" | "sliders";
+  onChange: (norm: number) => void;
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  onMidiLearn?: () => void;
+  onRenameLabel?: (nextLabel: string) => void;
+}
+
+export function isRichDisplayString(disp: string | null | undefined): boolean {
+  if (!disp) return false;
+  const t = disp.trim();
+  if (!t) return false;
+  // Ignore bare unformatted floats like "0.5", "0.0416667", "0.00", "1" — show clean % instead
+  return !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t);
 }
 
 export function createKnobControl(spec: KnobSpec): KnobElement {
@@ -274,6 +311,10 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
       current = Math.max(0, Math.min(1, norm));
       applySlider(current);
     };
+    cell.setExternalDisplay = (text: string | null) => {
+      if (editingVal) return;
+      if (text) valEl.textContent = text;
+    };
     const finishSlider = () => {
       if (!draggingSlider) return;
       draggingSlider = false;
@@ -349,6 +390,10 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
     current = Math.max(0, Math.min(1, norm));
     updateVisual(current);
   };
+  cell.setExternalDisplay = (text: string | null) => {
+    if (editingVal) return;
+    if (text) valEl.textContent = text;
+  };
   attachValueEditor(valEl, updateVisual);
   attachLabelEditor(labelEl, cell);
 
@@ -415,7 +460,7 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
   return cell;
 }
 
-function wireMiniTools(cell: HTMLElement, spec: KnobSpec) {
+function wireMiniTools(cell: HTMLElement, spec: { onTogglePin?: () => void; onMidiLearn?: () => void }) {
   const pinBtn = cell.querySelector('[data-act="pin"]');
   pinBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -426,6 +471,204 @@ function wireMiniTools(cell: HTMLElement, spec: KnobSpec) {
     e.stopPropagation();
     spec.onMidiLearn?.();
   });
+}
+
+function wireSimpleRename(
+  labelEl: HTMLElement,
+  cell: HTMLElement,
+  label: string,
+  originalLabel: string | undefined,
+  onRenameLabel: ((nextLabel: string) => void) | undefined,
+) {
+  if (!onRenameLabel) return;
+  const isCustomized = !!(originalLabel && label !== originalLabel);
+  labelEl.classList.add("editable");
+  if (isCustomized) labelEl.classList.add("customized");
+  let editing = false;
+  const startRename = (ev?: Event) => {
+    ev?.stopPropagation();
+    if (editing) return;
+    editing = true;
+    beginDrag();
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "knob-label-input";
+    inp.maxLength = 48;
+    inp.value = label;
+    inp.placeholder = originalLabel || label;
+    labelEl.textContent = "";
+    labelEl.appendChild(inp);
+    inp.focus();
+    inp.select();
+
+    let finished = false;
+    const finish = (commit: boolean) => {
+      if (finished) return;
+      finished = true;
+      const next = inp.value.trim();
+      editing = false;
+      const orig = originalLabel || label;
+      labelEl.textContent = next || orig;
+      if (commit) {
+        const changed = next === "" ? label !== orig : next !== label;
+        if (changed) onRenameLabel(next === orig ? "" : next);
+      }
+      endDragGlobal();
+    };
+    inp.addEventListener("keydown", (ke) => {
+      if (ke.key === "Enter") { ke.preventDefault(); finish(true); }
+      else if (ke.key === "Escape") { ke.preventDefault(); finish(false); }
+    });
+    inp.addEventListener("pointerdown", (pe) => pe.stopPropagation());
+    inp.addEventListener("click", (ce) => ce.stopPropagation());
+    inp.addEventListener("blur", () => finish(true));
+  };
+  labelEl.addEventListener("click", startRename);
+  cell.querySelector('[data-act="rename"]')?.addEventListener("click", startRename);
+}
+
+export function createToggleControl(spec: ToggleControlSpec): KnobElement {
+  let current = spec.norm >= 0.5 ? 1 : 0;
+  const offLbl = spec.offLabel || "Off";
+  const onLbl = spec.onLabel || "On";
+  const isCustomized = !!(spec.originalLabel && spec.label !== spec.originalLabel);
+  const labelTitle = spec.onRenameLabel
+    ? isCustomized
+      ? `${spec.label} (original: ${spec.originalLabel}) — Click to rename`
+      : `${spec.label} — Click to rename`
+    : spec.label;
+
+  const toolsHtml =
+    !spec.onTogglePin && !spec.onMidiLearn && !spec.onRenameLabel
+      ? ""
+      : `<div class="knob-tools">
+          ${spec.onRenameLabel ? `<button type="button" class="mini-act" data-act="rename" title="Rename parameter">✎</button>` : ""}
+          ${spec.onTogglePin ? `<button type="button" class="mini-act ${spec.pinned ? "pinned" : ""}" data-act="pin" title="${spec.pinned ? "Unpin" : "Pin to top"}">★</button>` : ""}
+          ${spec.onMidiLearn ? `<button type="button" class="mini-act" data-act="midi" title="MIDI Learn parameter">M</button>` : ""}
+        </div>`;
+
+  const cell: KnobElement = document.createElement("div");
+  cell.className = spec.mode === "sliders" ? "slider-cell toggle-slider-cell" : "knob-cell toggle-card";
+  cell.innerHTML =
+    spec.mode === "sliders"
+      ? `
+        <span class="label-xs slider-label" data-label title="${escapeHtml(labelTitle)}">${escapeHtml(spec.label)}</span>
+        <button type="button" class="btn param-toggle-btn ${current ? "is-on" : ""}" data-tog>${escapeHtml(current ? onLbl : offLbl)}</button>
+        ${toolsHtml}
+      `
+      : `
+        ${toolsHtml}
+        <button type="button" class="btn param-toggle-btn ${current ? "is-on" : ""}" data-tog>${escapeHtml(current ? onLbl : offLbl)}</button>
+        <div class="knob-name" data-label title="${escapeHtml(labelTitle)}">${escapeHtml(spec.label)}</div>
+      `;
+
+  const btn = cell.querySelector<HTMLButtonElement>("[data-tog]")!;
+  const labelEl = cell.querySelector<HTMLElement>("[data-label]")!;
+  const syncBtn = () => {
+    btn.classList.toggle("is-on", current >= 0.5);
+    btn.textContent = current >= 0.5 ? onLbl : offLbl;
+  };
+  btn.addEventListener("click", () => {
+    current = current >= 0.5 ? 0 : 1;
+    syncBtn();
+    spec.onChange(current);
+  });
+  cell.setExternalValue = (norm: number) => {
+    current = norm >= 0.5 ? 1 : 0;
+    syncBtn();
+  };
+  wireSimpleRename(labelEl, cell, spec.label, spec.originalLabel, spec.onRenameLabel);
+  wireMiniTools(cell, spec);
+  return cell;
+}
+
+export function createChoiceControl(spec: ChoiceControlSpec): KnobElement {
+  const opts = spec.options;
+  const norms =
+    spec.norms && spec.norms.length === opts.length
+      ? spec.norms
+      : opts.map((_, i) => (opts.length <= 1 ? 0 : i / (opts.length - 1)));
+
+  const nearestIdx = (norm: number) => {
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < norms.length; i++) {
+      const d = Math.abs(norms[i] - norm);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return best;
+  };
+
+  let curIdx = nearestIdx(spec.norm);
+  const isCustomized = !!(spec.originalLabel && spec.label !== spec.originalLabel);
+  const labelTitle = spec.onRenameLabel
+    ? isCustomized
+      ? `${spec.label} (original: ${spec.originalLabel}) — Click to rename`
+      : `${spec.label} — Click to rename`
+    : spec.label;
+
+  const toolsHtml =
+    !spec.onTogglePin && !spec.onMidiLearn && !spec.onRenameLabel
+      ? ""
+      : `<div class="knob-tools">
+          ${spec.onRenameLabel ? `<button type="button" class="mini-act" data-act="rename" title="Rename parameter">✎</button>` : ""}
+          ${spec.onTogglePin ? `<button type="button" class="mini-act ${spec.pinned ? "pinned" : ""}" data-act="pin" title="${spec.pinned ? "Unpin" : "Pin to top"}">★</button>` : ""}
+          ${spec.onMidiLearn ? `<button type="button" class="mini-act" data-act="midi" title="MIDI Learn parameter">M</button>` : ""}
+        </div>`;
+
+  const cell: KnobElement = document.createElement("div");
+  cell.className = spec.mode === "sliders" ? "slider-cell choice-slider-cell" : "knob-cell choice-card";
+  const selectHtml = `
+    <div class="choice-row">
+      <button type="button" class="btn choice-step" data-step="-1" title="Previous option">‹</button>
+      <select class="select-field choice-sel" data-choice>
+        ${opts.map((o, i) => `<option value="${i}" ${i === curIdx ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
+      </select>
+      <button type="button" class="btn choice-step" data-step="1" title="Next option">›</button>
+    </div>
+  `;
+
+  cell.innerHTML =
+    spec.mode === "sliders"
+      ? `
+        <span class="label-xs slider-label" data-label title="${escapeHtml(labelTitle)}">${escapeHtml(spec.label)}</span>
+        <span class="label-xs" style="opacity:.7">${opts.length} modes</span>
+        ${selectHtml}
+        ${toolsHtml}
+      `
+      : `
+        ${toolsHtml}
+        ${selectHtml}
+        <div class="knob-name" data-label title="${escapeHtml(labelTitle)}">${escapeHtml(spec.label)}</div>
+      `;
+
+  const sel = cell.querySelector<HTMLSelectElement>("[data-choice]")!;
+  const labelEl = cell.querySelector<HTMLElement>("[data-label]")!;
+
+  const commitIdx = (next: number) => {
+    curIdx = (next + opts.length) % opts.length;
+    sel.value = String(curIdx);
+    spec.onChange(norms[curIdx]);
+  };
+  sel.addEventListener("change", () => {
+    curIdx = parseInt(sel.value, 10) || 0;
+    spec.onChange(norms[curIdx]);
+  });
+  cell.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((b) => {
+    b.addEventListener("click", () => {
+      commitIdx(curIdx + parseInt(b.dataset.step!, 10));
+    });
+  });
+  cell.setExternalValue = (norm: number) => {
+    curIdx = nearestIdx(norm);
+    sel.value = String(curIdx);
+  };
+  wireSimpleRename(labelEl, cell, spec.label, spec.originalLabel, spec.onRenameLabel);
+  wireMiniTools(cell, spec);
+  return cell;
 }
 
 export function escapeHtml(s: string): string {

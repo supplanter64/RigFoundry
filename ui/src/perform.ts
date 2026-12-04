@@ -105,8 +105,11 @@ function render() {
 
       <div class="perf-center">
         <button type="button" class="perf-arrow" id="perfPrev" title="Previous rig (←)">‹</button>
-        <div class="perf-hero">
-          <div class="perf-counter">${curIdx + 1} / ${Math.max(1, ordered.length)}</div>
+        <div class="perf-hero" style="--rig-c:${escapeHtml(rig.color)}">
+          <div class="perf-counter">
+            <span class="color-dot" style="width:10px;height:10px;background:${escapeHtml(rig.color)};color:${escapeHtml(rig.color)};display:inline-block;vertical-align:middle;margin-right:7px"></span>
+            ${curIdx + 1} / ${Math.max(1, ordered.length)}
+          </div>
           <h1 class="perf-title">${escapeHtml(rig.name)}</h1>
           <div class="perf-next">${nextRig ? `Next: ${escapeHtml(nextRig.name)}` : ""}</div>
         </div>

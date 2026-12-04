@@ -429,6 +429,56 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .toggle-cell {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 8px;
 }
+.toggle-card {
+  justify-content: center;
+  min-height: 108px;
+}
+.param-toggle-btn {
+  min-width: 72px;
+  justify-content: center;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 14px;
+  color: var(--muted);
+}
+.param-toggle-btn.is-on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel-2));
+  color: var(--accent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.toggle-slider-cell {
+  align-items: center;
+}
+.choice-card {
+  grid-column: span 2;
+  justify-content: center;
+  min-height: 108px;
+  padding: 8px 10px;
+}
+.choice-card .knob-name {
+  max-width: 100%;
+}
+.choice-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+.choice-sel {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.choice-step {
+  padding: 4px 7px;
+  font-size: 14px;
+  line-height: 1;
+}
 
 .strip-divider { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
 

@@ -36,11 +36,20 @@
 }
 .perf-arrow:hover { background: var(--panel-2); color: var(--text); border-color: var(--line); }
 
-.perf-hero { text-align: center; flex: 1; min-width: 0; }
+.perf-hero {
+  --rig-c: var(--accent);
+  text-align: center; flex: 1; min-width: 0;
+  padding: 18px 24px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--rig-c) 9%, var(--panel));
+  border: 1.5px solid color-mix(in srgb, var(--rig-c) 45%, var(--line));
+  box-shadow: 0 0 36px color-mix(in srgb, var(--rig-c) 14%, transparent);
+}
 .perf-counter { font-size: 13px; color: var(--muted); font-weight: 600; letter-spacing: .08em; margin-bottom: 8px; }
 .perf-title {
   margin: 0; font-size: clamp(32px, 6.2vw, 72px); font-weight: 800; letter-spacing: .02em;
   text-transform: uppercase; line-height: 1.05; word-break: break-word;
+  text-shadow: 0 0 28px color-mix(in srgb, var(--rig-c) 24%, transparent);
 }
 .perf-next { margin-top: 12px; font-size: 14px; color: var(--muted); }
 

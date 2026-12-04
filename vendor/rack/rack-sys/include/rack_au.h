@@ -169,6 +169,29 @@ int rack_au_plugin_parameter_info(
     size_t unit_size
 );
 
+// Query discrete parameter metadata:
+// out_kind: 0 = continuous, 1 = toggle (boolean), 2 = choice (indexed / value strings)
+// out_step_count: number of discrete intervals (e.g. 1 for toggle, 20 for 21-item choice, 0 for continuous)
+// value_strings: optional buffer receiving newline-separated option labels
+int rack_au_plugin_parameter_metadata(
+    RackAUPlugin* plugin,
+    uint32_t index,
+    uint8_t* out_kind,
+    uint32_t* out_step_count,
+    char* value_strings,
+    size_t value_strings_size
+);
+
+// Format a normalized parameter value (0.0..1.0) using the AudioUnit's own string formatter.
+// Returns 0 on success if a non-empty string was written, negative error code otherwise.
+int rack_au_plugin_parameter_format_value(
+    RackAUPlugin* plugin,
+    uint32_t index,
+    float norm_value,
+    char* out_buf,
+    size_t out_buf_size
+);
+
 // ============================================================================
 // Preset Management API
 // ============================================================================

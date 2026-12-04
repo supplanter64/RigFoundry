@@ -326,6 +326,23 @@ extern "C" {
         unit_size: usize,
     ) -> c_int;
 
+    pub fn rack_au_plugin_parameter_metadata(
+        plugin: *mut RackAUPlugin,
+        index: u32,
+        out_kind: *mut u8,
+        out_step_count: *mut u32,
+        value_strings: *mut c_char,
+        value_strings_size: usize,
+    ) -> c_int;
+
+    pub fn rack_au_plugin_parameter_format_value(
+        plugin: *mut RackAUPlugin,
+        index: u32,
+        norm_value: f32,
+        out_buf: *mut c_char,
+        out_buf_size: usize,
+    ) -> c_int;
+
     // ============================================================================
     // Preset Management API
     // ============================================================================

@@ -116,9 +116,9 @@ impl AudioProcessor for OpticalComp {
 
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Threshold".into(), min: -42.0, max: -6.0, default_value: 0.35, value: self.params[0], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Ratio".into(), min: 1.5, max: 10.0, default_value: 0.4, value: self.params[1], unit: ":1".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Level".into(), min: -6.0, max: 18.0, default_value: 0.5, value: self.params[2], unit: "dB".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Threshold".into(), min: -42.0, max: -6.0, default_value: 0.35, value: self.params[0], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Ratio".into(), min: 1.5, max: 10.0, default_value: 0.4, value: self.params[1], unit: ":1".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Level".into(), min: -6.0, max: 18.0, default_value: 0.5, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
 
@@ -190,9 +190,9 @@ impl AudioProcessor for TubeOverdrive {
 
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Drive".into(), min: 0.0, max: 100.0, default_value: 0.45, value: self.params[0], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Tone".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[1], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Level".into(), min: -12.0, max: 6.0, default_value: 0.6, value: self.params[2], unit: "dB".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Drive".into(), min: 0.0, max: 100.0, default_value: 0.45, value: self.params[0], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Tone".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Level".into(), min: -12.0, max: 6.0, default_value: 0.6, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
 
@@ -242,8 +242,8 @@ impl AudioProcessor for CleanBoost {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Boost".into(), min: 0.0, max: 20.0, default_value: 0.35, value: self.params[0], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Treble".into(), min: -6.0, max: 6.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Boost".into(), min: 0.0, max: 20.0, default_value: 0.35, value: self.params[0], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Treble".into(), min: -6.0, max: 6.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) { self.hs_l.reset(); self.hs_r.reset(); }
@@ -336,11 +336,11 @@ impl AudioProcessor for TubeAmpBlock {
 
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Input / Gain".into(), min: 0.0, max: 100.0, default_value: 0.4, value: self.params[0], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Bass".into(), min: -10.0, max: 10.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Mid".into(), min: -10.0, max: 10.0, default_value: 0.52, value: self.params[2], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 3, name: "Treble".into(), min: -10.0, max: 10.0, default_value: 0.55, value: self.params[3], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 4, name: "Master".into(), min: -18.0, max: 6.0, default_value: 0.55, value: self.params[4], unit: "dB".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Input / Gain".into(), min: 0.0, max: 100.0, default_value: 0.4, value: self.params[0], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Bass".into(), min: -10.0, max: 10.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Mid".into(), min: -10.0, max: 10.0, default_value: 0.52, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 3, name: "Treble".into(), min: -10.0, max: 10.0, default_value: 0.55, value: self.params[3], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 4, name: "Master".into(), min: -18.0, max: 6.0, default_value: 0.55, value: self.params[4], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
 
@@ -554,9 +554,9 @@ impl AudioProcessor for IrCabLoader {
 
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Low Cut".into(), min: 40.0, max: 400.0, default_value: 0.15, value: self.params[0], unit: "Hz".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "High Cut".into(), min: 2500.0, max: 14000.0, default_value: 0.45, value: self.params[1], unit: "Hz".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Level".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[2], unit: "dB".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Low Cut".into(), min: 40.0, max: 400.0, default_value: 0.15, value: self.params[0], unit: "Hz".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "High Cut".into(), min: 2500.0, max: 14000.0, default_value: 0.45, value: self.params[1], unit: "Hz".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Level".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
 
@@ -652,9 +652,9 @@ impl AudioProcessor for ToneEq3 {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.5) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Bass".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[0], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Mid".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Treble".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[2], unit: "dB".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Bass".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[0], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Mid".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Treble".into(), min: -12.0, max: 12.0, default_value: 0.5, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) {
@@ -713,8 +713,8 @@ impl AudioProcessor for DimensionChorus {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Rate".into(), min: 0.15, max: 3.65, default_value: 0.3, value: self.params[0], unit: "Hz".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Depth".into(), min: 0.0, max: 100.0, default_value: 0.5, value: self.params[1], unit: "%".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Rate".into(), min: 0.15, max: 3.65, default_value: 0.3, value: self.params[0], unit: "Hz".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Depth".into(), min: 0.0, max: 100.0, default_value: 0.5, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) { self.buf_l.fill(0.0); self.buf_r.fill(0.0); }
@@ -765,9 +765,9 @@ impl AudioProcessor for TapeEcho {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Time".into(), min: 60.0, max: 1200.0, default_value: 0.42, value: self.params[0], unit: "ms".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Feedback".into(), min: 0.0, max: 88.0, default_value: 0.38, value: self.params[1], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Tone".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[2], unit: "%".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Time".into(), min: 60.0, max: 1200.0, default_value: 0.42, value: self.params[0], unit: "ms".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Feedback".into(), min: 0.0, max: 88.0, default_value: 0.38, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Tone".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[2], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) { self.buf_l.fill(0.0); self.buf_r.fill(0.0); self.lp_l = 0.0; self.lp_r = 0.0; }
@@ -846,8 +846,8 @@ impl AudioProcessor for StudioPlate {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Decay".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[0], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Damping".into(), min: 0.0, max: 100.0, default_value: 0.45, value: self.params[1], unit: "%".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Decay".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[0], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Damping".into(), min: 0.0, max: 100.0, default_value: 0.45, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) {
@@ -884,8 +884,8 @@ impl AudioProcessor for VolumePedal {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Pedal".into(), min: 0.0, max: 100.0, default_value: 1.0, value: self.params[0], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Min Level".into(), min: 0.0, max: 100.0, default_value: 0.0, value: self.params[1], unit: "%".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Pedal".into(), min: 0.0, max: 100.0, default_value: 1.0, value: self.params[0], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Min Level".into(), min: 0.0, max: 100.0, default_value: 0.0, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) { self.smoothed = self.params[0]; }
@@ -917,9 +917,9 @@ impl AudioProcessor for SignalSplitterBlock {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Mode".into(), min: 0.0, max: 3.0, default_value: 0.0, value: self.params[0], unit: "mode".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "A/B Balance".into(), min: 0.0, max: 100.0, default_value: 0.5, value: self.params[1], unit: "%".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Crossover".into(), min: 80.0, max: 4000.0, default_value: 0.082, value: self.params[2], unit: "Hz".into(), is_toggle: false },
+            ParameterDescriptor { index: 0, name: "Mode".into(), min: 0.0, max: 3.0, default_value: 0.0, value: self.params[0], unit: "mode".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "A/B Balance".into(), min: 0.0, max: 100.0, default_value: 0.5, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Crossover".into(), min: 80.0, max: 4000.0, default_value: 0.082, value: self.params[2], unit: "Hz".into(), is_toggle: false, ..ParameterDescriptor::default() },
         ]
     }
     fn reset(&mut self) {}
@@ -953,11 +953,22 @@ impl AudioProcessor for SignalMixerBlock {
     fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
     fn parameters(&self) -> Vec<ParameterDescriptor> {
         vec![
-            ParameterDescriptor { index: 0, name: "Path A Level".into(), min: -48.0, max: 6.0, default_value: 48.0 / 54.0, value: self.params[0], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 1, name: "Path A Pan".into(), min: -100.0, max: 100.0, default_value: 0.5, value: self.params[1], unit: "".into(), is_toggle: false },
-            ParameterDescriptor { index: 2, name: "Path B Level".into(), min: -48.0, max: 6.0, default_value: 48.0 / 54.0, value: self.params[2], unit: "dB".into(), is_toggle: false },
-            ParameterDescriptor { index: 3, name: "Path B Pan".into(), min: -100.0, max: 100.0, default_value: 0.5, value: self.params[3], unit: "".into(), is_toggle: false },
-            ParameterDescriptor { index: 4, name: "Phase B Inv".into(), min: 0.0, max: 1.0, default_value: 0.0, value: self.params[4], unit: "".into(), is_toggle: true },
+            ParameterDescriptor { index: 0, name: "Path A Level".into(), min: -48.0, max: 6.0, default_value: 48.0 / 54.0, value: self.params[0], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 1, name: "Path A Pan".into(), min: -100.0, max: 100.0, default_value: 0.5, value: self.params[1], unit: "".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 2, name: "Path B Level".into(), min: -48.0, max: 6.0, default_value: 48.0 / 54.0, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor { index: 3, name: "Path B Pan".into(), min: -100.0, max: 100.0, default_value: 0.5, value: self.params[3], unit: "".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor {
+                index: 4,
+                name: "Phase B Inv".into(),
+                min: 0.0,
+                max: 1.0,
+                default_value: 0.0,
+                value: self.params[4],
+                unit: "".into(),
+                is_toggle: true,
+                kind: "toggle".into(),
+                ..ParameterDescriptor::default()
+            },
         ]
     }
     fn reset(&mut self) {}

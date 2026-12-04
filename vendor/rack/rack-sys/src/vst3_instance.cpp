@@ -366,6 +366,8 @@ struct RackVST3Plugin {
         ParamValue min_value;
         ParamValue max_value;
         ParamValue default_value;
+        int32 step_count = 0;
+        int32 flags = 0;
     };
     std::vector<ParameterInfo> parameters;
 
@@ -602,6 +604,8 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
                 info.min_value = 0.0;
                 info.max_value = 1.0;
                 info.default_value = vst3_param_info.defaultNormalizedValue;
+                info.step_count = vst3_param_info.stepCount;
+                info.flags = vst3_param_info.flags;
 
                 plugin->parameters.push_back(info);
             }
@@ -867,6 +871,103 @@ int rack_vst3_plugin_parameter_info(
     if (unit && unit_size > 0) {
         strncpy(unit, param_info.units.c_str(), unit_size - 1);
         unit[unit_size - 1] = '\0';
+    }
+
+    return RACK_VST3_OK;
+}
+
+static void vst3_append_newline_delimited(char* dst, size_t dst_size, size_t& written, const std::string& item) {
+    if (!dst || dst_size == 0) return;
+    if (written > 0 && written + 1 < dst_size) {
+        dst[written++] = '\n';
+    }
+    for (char c : item) {
+        if (written + 1 >= dst_size) break;
+        dst[written++] = (c == '\n' || c == '\r') ? ' ' : c;
+    }
+    dst[written] = '\0';
+}
+
+int rack_vst3_plugin_parameter_format_value(
+    RackVST3Plugin* plugin,
+    uint32_t index,
+    float norm_value,
+    char* out_buf,
+    size_t out_buf_size)
+{
+    if (!plugin || !plugin->controller || !out_buf || out_buf_size == 0) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    if (index >= plugin->parameters.size()) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    out_buf[0] = '\0';
+    double nv = static_cast<double>(norm_value);
+    if (nv < 0.0) nv = 0.0;
+    if (nv > 1.0) nv = 1.0;
+
+    String128 str128;
+    str128[0] = 0;
+    tresult res = plugin->controller->getParamStringByValue(plugin->parameters[index].id, nv, str128);
+    if (res == kResultOk && str128[0] != 0) {
+        std::string utf8 = utf16_to_utf8(str128);
+        if (!utf8.empty()) {
+            strncpy(out_buf, utf8.c_str(), out_buf_size - 1);
+            out_buf[out_buf_size - 1] = '\0';
+            return RACK_VST3_OK;
+        }
+    }
+    return RACK_VST3_ERROR_NOT_FOUND;
+}
+
+int rack_vst3_plugin_parameter_metadata(
+    RackVST3Plugin* plugin,
+    uint32_t index,
+    uint8_t* out_kind,
+    uint32_t* out_step_count,
+    char* value_strings,
+    size_t value_strings_size)
+{
+    if (!plugin || !plugin->controller || !out_kind || !out_step_count) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    if (index >= plugin->parameters.size()) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+
+    *out_kind = 0;
+    *out_step_count = 0;
+    if (value_strings && value_strings_size > 0) {
+        value_strings[0] = '\0';
+    }
+
+    const auto& param_info = plugin->parameters[index];
+    int32 steps = param_info.step_count;
+    if (steps <= 0) {
+        return RACK_VST3_OK;
+    }
+
+    *out_step_count = static_cast<uint32_t>(steps);
+    if (steps == 1) {
+        *out_kind = 1;
+    } else if (steps <= 64) {
+        *out_kind = 2;
+    } else {
+        // Large integer stepCount (e.g. 0..1000 ms) behaves as continuous knob
+        *out_kind = 0;
+        return RACK_VST3_OK;
+    }
+
+    size_t written = 0;
+    char tmp[256];
+    for (int32 k = 0; k <= steps; ++k) {
+        float norm = static_cast<float>(k) / static_cast<float>(steps);
+        if (rack_vst3_plugin_parameter_format_value(plugin, index, norm, tmp, sizeof(tmp)) == RACK_VST3_OK) {
+            vst3_append_newline_delimited(value_strings, value_strings_size, written, tmp);
+        } else {
+            snprintf(tmp, sizeof(tmp), "%d", k);
+            vst3_append_newline_delimited(value_strings, value_strings_size, written, tmp);
+        }
     }
 
     return RACK_VST3_OK;

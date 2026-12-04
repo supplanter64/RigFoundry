@@ -300,3 +300,36 @@ fn profile_real_rig_switching() {
     let _ = std::fs::remove_dir_all(tmp);
     let _ = std::fs::remove_dir_all(tmp2);
 }
+
+#[test]
+#[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
+fn inspect_real_plugin_param_types() {
+    let real_storage = Storage::new(Storage::default_root()).unwrap();
+    let cached = real_storage.load_plugin_catalog();
+    let host = rig_plugins::PluginHost::new(cached.clone());
+
+    for needle in ["ValhallaSupermassive", "Helix", "AUDelay", "MCharmVerb"] {
+        for desc in cached.iter().filter(|p| p.name.contains(needle)).take(2) {
+            println!("\n=== {} [{}] ===", desc.name, desc.format.label());
+            match host.load_processor(&desc.uid, 48000.0, 128) {
+                Ok((_, proc)) => {
+                    for p in proc.parameters().into_iter().take(20) {
+                        println!(
+                            "  [{:2}] {:20} kind={:10} unit={:8} range=[{:.1}..{:.1}] disp={:?} choices({}): {:?}",
+                            p.index,
+                            p.name,
+                            p.kind,
+                            p.unit,
+                            p.min,
+                            p.max,
+                            p.display_value,
+                            p.value_strings.len(),
+                            p.value_strings.iter().take(6).collect::<Vec<_>>()
+                        );
+                    }
+                }
+                Err(e) => println!("  Load failed: {}", e),
+            }
+        }
+    }
+}

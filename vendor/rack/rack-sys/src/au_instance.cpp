@@ -3,6 +3,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <cstring>
 #include <cstdio>  // for sscanf
+#include <cmath>   // for lroundf
 #include <climits> // for INT_MAX
 #include <new>     // for std::align_val_t
 #include <mutex>
@@ -793,15 +794,196 @@ int rack_au_plugin_parameter_info(
 
     // Extract parameter unit string (optional)
     if (unit && unit_size > 0) {
-        const char* unit_str = parameter_unit_to_string(param_info.unit);
-        strncpy(unit, unit_str, unit_size - 1);
-        unit[unit_size - 1] = '\0';  // Ensure null termination
+        if (param_info.unit == kAudioUnitParameterUnit_CustomUnit && param_info.unitName) {
+            if (!CFStringGetCString(param_info.unitName, unit, unit_size, kCFStringEncodingUTF8)) {
+                unit[0] = '\0';
+            }
+        } else {
+            const char* unit_str = parameter_unit_to_string(param_info.unit);
+            strncpy(unit, unit_str, unit_size - 1);
+            unit[unit_size - 1] = '\0';  // Ensure null termination
+        }
     }
 
     // Extract min/max/default values
     *min = param_info.minValue;
     *max = param_info.maxValue;
     *default_value = param_info.defaultValue;
+
+    return RACK_AU_OK;
+}
+
+static void append_newline_delimited(char* dst, size_t dst_size, size_t& written, const char* item) {
+    if (!dst || dst_size == 0 || !item) return;
+    if (written > 0 && written + 1 < dst_size) {
+        dst[written++] = '\n';
+    }
+    for (const char* p = item; *p && written + 1 < dst_size; ++p) {
+        char c = (*p == '\n' || *p == '\r') ? ' ' : *p;
+        dst[written++] = c;
+    }
+    dst[written] = '\0';
+}
+
+int rack_au_plugin_parameter_format_value(
+    RackAUPlugin* plugin,
+    uint32_t index,
+    float norm_value,
+    char* out_buf,
+    size_t out_buf_size
+) {
+    if (!plugin || !plugin->initialized || !out_buf || out_buf_size == 0) {
+        return RACK_AU_ERROR_INVALID_PARAM;
+    }
+    if (index >= plugin->parameter_count) {
+        return RACK_AU_ERROR_INVALID_PARAM;
+    }
+    out_buf[0] = '\0';
+
+    AudioUnitParameterID param_id = plugin->parameter_ids[index];
+    AudioUnitParameterInfo param_info;
+    if (plugin->parameter_info) {
+        param_info = plugin->parameter_info[index];
+    } else {
+        UInt32 data_size = sizeof(param_info);
+        if (AudioUnitGetProperty(
+                plugin->audio_unit,
+                kAudioUnitProperty_ParameterInfo,
+                kAudioUnitScope_Global,
+                param_id,
+                &param_info,
+                &data_size) != noErr) {
+            return RACK_AU_ERROR_AUDIO_UNIT;
+        }
+    }
+
+    if (norm_value < 0.0f) norm_value = 0.0f;
+    if (norm_value > 1.0f) norm_value = 1.0f;
+    AudioUnitParameterValue raw_val =
+        param_info.minValue + norm_value * (param_info.maxValue - param_info.minValue);
+
+    AudioUnitParameterStringFromValue sval;
+    sval.inParamID = param_id;
+    sval.inValue = &raw_val;
+    sval.outString = nullptr;
+    UInt32 prop_size = sizeof(sval);
+    OSStatus status = AudioUnitGetProperty(
+        plugin->audio_unit,
+        kAudioUnitProperty_ParameterStringFromValue,
+        kAudioUnitScope_Global,
+        0,
+        &sval,
+        &prop_size
+    );
+    if (status == noErr && sval.outString != nullptr) {
+        bool ok = CFStringGetCString(sval.outString, out_buf, out_buf_size, kCFStringEncodingUTF8);
+        CFRelease(sval.outString);
+        if (ok && out_buf[0] != '\0') {
+            return RACK_AU_OK;
+        }
+    }
+    return RACK_AU_ERROR_NOT_FOUND;
+}
+
+int rack_au_plugin_parameter_metadata(
+    RackAUPlugin* plugin,
+    uint32_t index,
+    uint8_t* out_kind,
+    uint32_t* out_step_count,
+    char* value_strings,
+    size_t value_strings_size
+) {
+    if (!plugin || !plugin->initialized || !out_kind || !out_step_count) {
+        return RACK_AU_ERROR_INVALID_PARAM;
+    }
+    if (index >= plugin->parameter_count) {
+        return RACK_AU_ERROR_INVALID_PARAM;
+    }
+
+    *out_kind = 0;
+    *out_step_count = 0;
+    if (value_strings && value_strings_size > 0) {
+        value_strings[0] = '\0';
+    }
+
+    AudioUnitParameterID param_id = plugin->parameter_ids[index];
+    AudioUnitParameterInfo param_info;
+    if (plugin->parameter_info) {
+        param_info = plugin->parameter_info[index];
+    } else {
+        UInt32 data_size = sizeof(param_info);
+        if (AudioUnitGetProperty(
+                plugin->audio_unit,
+                kAudioUnitProperty_ParameterInfo,
+                kAudioUnitScope_Global,
+                param_id,
+                &param_info,
+                &data_size) != noErr) {
+            return RACK_AU_ERROR_AUDIO_UNIT;
+        }
+    }
+
+    size_t written = 0;
+    CFIndex string_count = 0;
+
+    // 1. Check kAudioUnitProperty_ParameterValueStrings (preferred discrete labels)
+    CFArrayRef strings = nullptr;
+    UInt32 strings_size = sizeof(strings);
+    OSStatus st = AudioUnitGetProperty(
+        plugin->audio_unit,
+        kAudioUnitProperty_ParameterValueStrings,
+        kAudioUnitScope_Global,
+        param_id,
+        &strings,
+        &strings_size
+    );
+    if (st == noErr && strings != nullptr) {
+        CFIndex count = CFArrayGetCount(strings);
+        if (count >= 2 && count <= 128) {
+            string_count = count;
+            char tmp[256];
+            for (CFIndex i = 0; i < count; ++i) {
+                CFTypeRef item = CFArrayGetValueAtIndex(strings, i);
+                if (item && CFGetTypeID(item) == CFStringGetTypeID() &&
+                    CFStringGetCString(static_cast<CFStringRef>(item), tmp, sizeof(tmp), kCFStringEncodingUTF8)) {
+                    append_newline_delimited(value_strings, value_strings_size, written, tmp);
+                } else {
+                    snprintf(tmp, sizeof(tmp), "%ld", static_cast<long>(i));
+                    append_newline_delimited(value_strings, value_strings_size, written, tmp);
+                }
+            }
+        }
+        CFRelease(strings);
+    }
+
+    if (param_info.unit == kAudioUnitParameterUnit_Boolean) {
+        *out_kind = 1;
+        *out_step_count = 1;
+        return RACK_AU_OK;
+    }
+
+    if (string_count >= 2) {
+        *out_kind = (string_count == 2 && (param_info.maxValue - param_info.minValue) <= 1.01f) ? 1 : 2;
+        *out_step_count = static_cast<uint32_t>(string_count - 1);
+        return RACK_AU_OK;
+    }
+
+    if (param_info.unit == kAudioUnitParameterUnit_Indexed) {
+        long steps = lroundf(param_info.maxValue - param_info.minValue);
+        if (steps >= 1 && steps <= 64) {
+            *out_kind = (steps == 1) ? 1 : 2;
+            *out_step_count = static_cast<uint32_t>(steps);
+            char tmp[256];
+            for (long k = 0; k <= steps; ++k) {
+                float norm = static_cast<float>(k) / static_cast<float>(steps);
+                if (rack_au_plugin_parameter_format_value(plugin, index, norm, tmp, sizeof(tmp)) != RACK_AU_OK) {
+                    snprintf(tmp, sizeof(tmp), "%ld", lroundf(param_info.minValue) + k);
+                }
+                append_newline_delimited(value_strings, value_strings_size, written, tmp);
+            }
+        }
+        return RACK_AU_OK;
+    }
 
     return RACK_AU_OK;
 }
