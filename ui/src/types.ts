@@ -221,6 +221,9 @@ export interface AppConfig {
   midi_bindings: MidiBinding[];
   last_rig_id: string | null;
   last_setlist_id: string | null;
+  test_wav_path?: string | null;
+  favorite_plugins?: string[];
+  recent_plugins?: string[];
 }
 
 export interface LanInfoDto {
@@ -277,6 +280,8 @@ export interface FullStateDto {
   test_style: TestGuitarStyle;
   test_wav_name: string | null;
   test_wav_path: string | null;
+  di_recording: boolean;
+  di_recording_secs: number;
   active_scene: number | null;
   lan: LanInfoDto;
   eq_curve: [number, number][];

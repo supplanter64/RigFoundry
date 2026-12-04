@@ -443,6 +443,20 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   border-left-color: color-mix(in srgb, var(--warn) 45%, var(--btn-line));
   color: var(--warn);
 }
+.btn.rec-btn {
+  color: #f87171;
+  font-weight: 600;
+}
+.btn.rec-active {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  font-weight: 700;
+  animation: recPulse 1.1s ease-in-out infinite;
+}
+@keyframes recPulse {
+  0%, 100% { background: rgba(239, 68, 68, 0.22); }
+  50% { background: rgba(239, 68, 68, 0.42); }
+}
 
 /* ---- Plugin Picker ---- */
 .plugin-list {
@@ -476,6 +490,14 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .pill.au { color: #60a5fa; border-color: rgba(96,165,250,.4); }
 .pill.vst3 { color: #c084fc; border-color: rgba(192,132,252,.4); }
 .pill.builtin { color: var(--accent); border-color: var(--accent-dim); }
+.pill.recent { color: #f59e0b; border-color: rgba(245,158,11,.35); }
+.plugin-card .p-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.fav-star {
+  background: transparent; border: none; cursor: pointer; padding: 3px 4px;
+  font-size: 15px; line-height: 1; color: var(--muted); border-radius: 6px;
+}
+.fav-star:hover { color: #fbbf24; background: rgba(251,191,36,.12); }
+.fav-star.on { color: #fbbf24; }
 
 /* ---- Chromatic Tuner Overlay ---- */
 .tuner-overlay {

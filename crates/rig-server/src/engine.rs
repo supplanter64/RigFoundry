@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use qrcode::{render::svg, QrCode};
 use rig_audio::{
-    AudioDevices, AudioEngine, AudioStreamConfig, CustomWavClip, MidiEventMsg, MidiManager,
-    MidiPortInfo, TestGuitarStyle,
+    save_di_wav, AudioDevices, AudioEngine, AudioStreamConfig, CustomWavClip, MidiEventMsg,
+    MidiManager, MidiPortInfo, TestGuitarStyle,
 };
 use rig_core::{
     AppConfig, FootswitchAssignment, GlobalEqConfig, HistoryEntry, InputConfig, MidiBinding,
@@ -71,6 +71,8 @@ pub struct FullStateDto {
     pub test_style: String,
     pub test_wav_name: Option<String>,
     pub test_wav_path: Option<String>,
+    pub di_recording: bool,
+    pub di_recording_secs: f32,
     pub active_scene: Option<usize>,
     pub lan: LanInfoDto,
     pub eq_curve: Vec<(f32, f32)>,
@@ -115,6 +117,7 @@ pub struct RigEngine {
     events_tx: broadcast::Sender<ServerEvent>,
     main_thread_runner: Mutex<Option<MainThreadRunner>>,
     recent_host_param_writes: Mutex<HashMap<(usize, usize), std::time::Instant>>,
+    di_recording_buf: Mutex<Option<(u32, Vec<f32>, Vec<f32>)>>,
 }
 
 impl RigEngine {
@@ -176,6 +179,7 @@ impl RigEngine {
             events_tx,
             main_thread_runner: Mutex::new(None),
             recent_host_param_writes: Mutex::new(HashMap::new()),
+            di_recording_buf: Mutex::new(None),
         });
 
         // Apply initial rig & global EQ to DSP graph
@@ -411,6 +415,13 @@ impl RigEngine {
             test_style: handle.test_style().as_str().to_string(),
             test_wav_name: handle.custom_wav().map(|c| c.name.clone()),
             test_wav_path: handle.custom_wav().map(|c| c.path.clone()),
+            di_recording: handle.is_di_recording(),
+            di_recording_secs: self
+                .di_recording_buf
+                .lock()
+                .as_ref()
+                .map(|(sr, l, _)| l.len() as f32 / (*sr).max(1) as f32)
+                .unwrap_or(0.0),
             active_scene: *self.active_scene.lock(),
             lan,
             eq_curve,
@@ -685,6 +696,14 @@ impl RigEngine {
         let max_bs = handle.buffer_size() as usize;
 
         let (desc, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+        // Record in recently-used plugin list (most recent first, max 24)
+        {
+            let mut cfg = self.config.lock();
+            cfg.recent_plugins.retain(|u| u != &desc.uid);
+            cfg.recent_plugins.insert(0, desc.uid.clone());
+            cfg.recent_plugins.truncate(24);
+            let _ = self.storage.save_config(&cfg);
+        }
         let params_vec = proc.parameters();
         let initial_params: HashMap<usize, f32> = params_vec
             .iter()
@@ -1284,7 +1303,30 @@ impl RigEngine {
     // ---- Plugin Catalog ----
 
     pub fn catalog(&self) -> Vec<PluginDescriptor> {
-        self.plugin_host.catalog()
+        let favs = self.config.lock().favorite_plugins.clone();
+        self.plugin_host
+            .catalog()
+            .into_iter()
+            .map(|mut p| {
+                p.favorite = favs.iter().any(|u| u == &p.uid);
+                p
+            })
+            .collect()
+    }
+
+    pub fn toggle_plugin_favorite(&self, uid: String) -> Result<bool> {
+        let mut cfg = self.config.lock();
+        let now_fav = if let Some(pos) = cfg.favorite_plugins.iter().position(|u| u == &uid) {
+            cfg.favorite_plugins.remove(pos);
+            false
+        } else {
+            cfg.favorite_plugins.push(uid);
+            true
+        };
+        self.storage.save_config(&cfg)?;
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(now_fav)
     }
 
     pub fn rescan_plugins(&self) -> Result<Vec<PluginDescriptor>> {
@@ -1294,7 +1336,7 @@ impl RigEngine {
         let vst3_count = external.iter().filter(|p| p.format == PluginFormat::Vst3).count();
         self.emit_toast(format!("Found {} AU & {} VST3 plugins", au_count, vst3_count), true);
         self.emit_state_changed();
-        Ok(self.plugin_host.catalog())
+        Ok(self.catalog())
     }
 
     // ---- Audio / Tuner / Theme ----
@@ -1400,6 +1442,83 @@ impl RigEngine {
             let _ = std::fs::remove_file(&dest);
             return Err(e);
         }
+        Ok(path_str)
+    }
+
+    pub fn start_di_recording(&self) -> Result<()> {
+        let handle = self.audio.lock().handle.clone();
+        if !handle.is_running() {
+            return Err(anyhow!(
+                "Start your audio interface in Audio Settings before recording a dry DI loop"
+            ));
+        }
+        // Stop test playback so you monitor live guitar through your rig while recording dry DI
+        handle.set_test_tone(false);
+        handle.clear_di_recording_queue();
+        let sr = handle.sample_rate().max(8000);
+        *self.di_recording_buf.lock() = Some((sr, Vec::with_capacity(sr as usize * 10), Vec::with_capacity(sr as usize * 10)));
+        handle.set_di_recording(true);
+        self.emit_state_changed();
+        self.emit_toast("Recording dry DI guitar loop… Play your riff, then click Stop Rec", true);
+        Ok(())
+    }
+
+    pub fn drain_di_recording(&self) {
+        let handle = self.audio.lock().handle.clone();
+        if !handle.is_di_recording() {
+            return;
+        }
+        let mut buf_guard = self.di_recording_buf.lock();
+        if let Some((sr, ref mut l, ref mut r)) = *buf_guard {
+            let max_samples = (sr as usize) * 60; // 60s safety cap
+            handle.drain_di_recording_into(l, r, max_samples);
+            if l.len() >= max_samples {
+                drop(buf_guard);
+                let _ = self.stop_di_recording(None);
+            }
+        }
+    }
+
+    pub fn stop_di_recording(&self, name: Option<String>) -> Result<String> {
+        let handle = self.audio.lock().handle.clone();
+        handle.set_di_recording(false);
+
+        let taken = {
+            let mut buf_guard = self.di_recording_buf.lock();
+            if let Some((sr, ref mut l, ref mut r)) = *buf_guard {
+                let max_samples = (sr as usize) * 60;
+                handle.drain_di_recording_into(l, r, max_samples);
+            }
+            buf_guard.take()
+        };
+
+        let Some((sr, left, right)) = taken else {
+            self.emit_state_changed();
+            return Err(anyhow!("Not currently recording a DI loop"));
+        };
+
+        let min_samples = (sr as usize) / 4; // >= 0.25s
+        if left.len() < min_samples {
+            self.emit_state_changed();
+            return Err(anyhow!("Recorded clip was too short (< 0.25s)"));
+        }
+
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string();
+        let raw_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("DI Loop {}", stamp));
+        let safe: String = raw_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+            .collect();
+        let dest = self.storage.di_dir().join(format!("{}.wav", safe.trim()));
+        let dur = save_di_wav(&dest, sr, &left, &right)?;
+        let path_str = dest.to_string_lossy().to_string();
+        self.load_test_wav_file(&path_str, true)?;
+        self.emit_toast(format!("Looping recorded DI ({:.1}s) — tweak your rig hands-free!", dur), true);
         Ok(path_str)
     }
 

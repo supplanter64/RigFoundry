@@ -47,6 +47,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/state", get(get_state))
         .route("/api/plugins", get(get_plugins))
         .route("/api/plugins/rescan", post(rescan_plugins))
+        .route("/api/plugins/favorite", post(toggle_plugin_favorite))
         .route("/api/ir-files", get(get_ir_files))
         .route("/api/rigs/load", post(load_rig))
         .route("/api/rigs/save", post(save_rig))
@@ -90,6 +91,8 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/tuner", post(set_tuner))
         .route("/api/audio/test-tone", post(set_test_tone))
         .route("/api/audio/di-files", get(get_di_files))
+        .route("/api/audio/di-record/start", post(start_di_record))
+        .route("/api/audio/di-record/stop", post(stop_di_record))
         .route(
             "/api/audio/test-wav-upload",
             post(upload_test_wav).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -137,6 +140,16 @@ pub async fn serve_with_listener(
         }
     });
 
+    // Drain lock-free dry DI recording ring buffer every 50 ms when recording is active (no-op when idle).
+    let rec_eng = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            rec_eng.drain_di_recording();
+        }
+    });
+
     let addr = listener.local_addr()?;
     let router = build_router(engine, ui_dist_dir);
     info!("RigBuilder HTTP/WS server listening on http://{}", addr);
@@ -158,6 +171,14 @@ async fn rescan_plugins(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     let eng_clone = eng.clone();
     let list = tokio::task::spawn_blocking(move || eng_clone.rescan_plugins()).await??;
     Ok(Json(serde_json::to_value(list)?))
+}
+
+#[derive(Deserialize)]
+struct UidReq { uid: String }
+
+async fn toggle_plugin_favorite(State(eng): State<Arc<RigEngine>>, Json(req): Json<UidReq>) -> ApiResult {
+    let favorite = eng.toggle_plugin_favorite(req.uid)?;
+    Ok(Json(json!({ "ok": true, "favorite": favorite })))
 }
 
 async fn get_ir_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
@@ -469,6 +490,26 @@ async fn set_test_tone(State(eng): State<Arc<RigEngine>>, Json(req): Json<TestTo
 
 async fn get_di_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     Ok(Json(json!({ "files": eng.list_di_files(), "dir": eng.storage.di_dir() })))
+}
+
+async fn start_di_record(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.start_di_recording()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct StopRecReq {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn stop_di_record(
+    State(eng): State<Arc<RigEngine>>,
+    req: Option<Json<StopRecReq>>,
+) -> ApiResult {
+    let name = req.and_then(|Json(r)| r.name);
+    let path = eng.stop_di_recording(name)?;
+    Ok(Json(json!({ "ok": true, "path": path })))
 }
 
 #[derive(Deserialize)]

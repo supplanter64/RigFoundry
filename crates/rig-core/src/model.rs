@@ -532,6 +532,10 @@ pub struct AppConfig {
     pub last_setlist_id: Option<String>,
     #[serde(default)]
     pub test_wav_path: Option<String>,
+    #[serde(default)]
+    pub favorite_plugins: Vec<String>,
+    #[serde(default)]
+    pub recent_plugins: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -551,6 +555,8 @@ impl Default for AppConfig {
             last_rig_id: None,
             last_setlist_id: None,
             test_wav_path: None,
+            favorite_plugins: Vec::new(),
+            recent_plugins: Vec::new(),
         }
     }
 }

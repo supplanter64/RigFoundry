@@ -41,6 +41,13 @@ fn test_engine_rig_lifecycle_and_scenes() {
     assert_eq!(saved.name, "Stage Lead Test");
     assert!(engine.full_state().rigs.iter().any(|r| r.id == saved.id));
 
+    // Plugin favorites and recent plugins persist in config
+    assert!(engine.full_state().config.recent_plugins.contains(&"builtin:ir_cab".to_string()));
+    assert!(engine.toggle_plugin_favorite("builtin:ir_cab".into()).unwrap());
+    assert!(engine.catalog().iter().any(|p| p.uid == "builtin:ir_cab" && p.favorite));
+    assert!(!engine.toggle_plugin_favorite("builtin:ir_cab".into()).unwrap());
+    assert!(engine.catalog().iter().all(|p| p.uid != "builtin:ir_cab" || !p.favorite));
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

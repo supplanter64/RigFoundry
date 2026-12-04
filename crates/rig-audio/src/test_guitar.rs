@@ -98,6 +98,41 @@ impl CustomWavClip {
     }
 }
 
+/// Write a recorded stereo dry DI buffer to a 32-bit float WAV file, automatically trimming
+/// leading silence (below -52 dB) with a 15 ms pre-roll so the recorded riff loops tightly.
+pub fn save_di_wav(path: &Path, sample_rate: u32, left: &[f32], right: &[f32]) -> Result<f32> {
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return Err(anyhow!("No audio captured"));
+    }
+    let sr = sample_rate.max(8000);
+    // Find first sample above ~ -52 dBFS (0.0025) and keep 15 ms pre-roll
+    let thresh = 0.0025_f32;
+    let pre_roll = ((sr as f32) * 0.015) as usize;
+    let first_loud = (0..n).find(|&i| left[i].abs().max(right[i].abs()) >= thresh);
+    let start = match first_loud {
+        Some(idx) if idx > pre_roll && (n - idx) >= (sr as usize / 4) => idx - pre_roll,
+        _ => 0,
+    };
+
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: sr,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .map_err(|e| anyhow!("Failed to create WAV '{}': {}", path.display(), e))?;
+    for i in start..n {
+        let l = if left[i].is_finite() { left[i].clamp(-1.0, 1.0) } else { 0.0 };
+        let r = if right[i].is_finite() { right[i].clamp(-1.0, 1.0) } else { 0.0 };
+        writer.write_sample(l)?;
+        writer.write_sample(r)?;
+    }
+    writer.finalize()?;
+    Ok((n - start) as f32 / sr as f32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TestGuitarStyle {
@@ -1024,6 +1059,27 @@ mod tests {
             }
         }
         assert!(peak > 0.4 && peak < 0.6, "unexpected custom WAV peak: {}", peak);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_save_di_wav_trims_leading_silence_and_roundtrips() {
+        let tmp = std::env::temp_dir().join("rigbuilder-test-save-di.wav");
+        let sr = 48_000u32;
+        // 0.5s silence + 0.5s 220 Hz tone
+        let mut l = vec![0.0_f32; sr as usize];
+        let mut r = vec![0.0_f32; sr as usize];
+        for i in (sr as usize / 2)..(sr as usize) {
+            let s = (2.0 * PI * 220.0 * (i as f32) / sr as f32).sin() * 0.4;
+            l[i] = s;
+            r[i] = s;
+        }
+        let dur = save_di_wav(&tmp, sr, &l, &r).unwrap();
+        // Leading ~0.485s silence trimmed -> remaining duration ~0.515s
+        assert!(dur > 0.48 && dur < 0.56, "expected trimmed duration ~0.515s, got {}", dur);
+        let clip = CustomWavClip::load_from_wav(&tmp).unwrap();
+        assert_eq!(clip.sample_rate, sr);
+        assert!(clip.left.iter().any(|&s| s.abs() > 0.3));
         let _ = std::fs::remove_file(&tmp);
     }
 }

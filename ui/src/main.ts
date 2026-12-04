@@ -270,6 +270,7 @@ function render() {
                     <option value="custom_wav" ${s.test_style === "custom_wav" ? "selected" : ""}>${escapeHtml(s.test_wav_name ? `WAV: ${s.test_wav_name}` : "Custom WAV…")}</option>
                   </select>
                   <button type="button" class="btn" id="lanLoadWavBtn" title="Load a custom dry DI .wav loop" style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">📂</button>
+                  <button type="button" class="btn ${s.di_recording ? "rec-active" : "rec-btn"}" id="lanRecDiBtn" title="${s.di_recording ? "Stop recording and loop your dry DI riff" : "Record a dry DI guitar loop from your audio interface"}" style="padding:5px 8px;font-size:12px;border-left:1px solid var(--btn-line)">${s.di_recording ? "■ Stop Rec" : "● Rec"}</button>
                   <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px;border-left:1px solid var(--btn-line)">${s.test_tone ? "■ Stop" : "▶ Play"}</button>
                 </div>
               </div>
@@ -303,6 +304,7 @@ function render() {
               <option value="custom_wav" ${s.test_style === "custom_wav" ? "selected" : ""}>${escapeHtml(s.test_wav_name ? `WAV: ${s.test_wav_name}` : "Custom WAV…")}</option>
             </select>
             <button type="button" class="btn" id="quickLoadWavBtn" title="Load a custom dry DI .wav loop" style="padding:5px 8px;border-left:1px solid var(--btn-line)">📂</button>
+            <button type="button" class="btn ${s.di_recording ? "rec-active" : "rec-btn"}" id="quickRecDiBtn" title="${s.di_recording ? "Stop recording and immediately loop your dry DI riff" : "Record a dry DI riff from your audio interface and loop it while dialing in your rig"}" style="padding:5px 9px;border-left:1px solid var(--btn-line)">${s.di_recording ? "■ Stop Rec" : "● Rec DI"}</button>
           </div>
 
           <div class="seg" id="ctrlSeg">
@@ -370,12 +372,12 @@ function render() {
     },
     onEmptySlotClick: (slot, lane) => {
       selected = { kind: "slot", slot };
-      openPluginPicker(slot, () => refresh(), lane);
+      openPluginPicker(slot, () => refresh(), lane, s.config.recent_plugins || []);
     },
     onInsertInSplit: async (insertAt, lane) => {
       const res = await apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/add", { insert_at: insertAt, lane });
       selected = { kind: "slot", slot: res.slot };
-      openPluginPicker(res.slot, () => refresh(), lane);
+      openPluginPicker(res.slot, () => refresh(), lane, s.config.recent_plugins || []);
     },
     onAddSlot: () => {
       apiPost("/api/chain/slot/add", {});
@@ -588,7 +590,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
       </div>
     `;
-    el.querySelector("#addSlotBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh()));
+    el.querySelector("#addSlotBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), 0, s.config.recent_plugins || []));
     return;
   }
 
@@ -849,7 +851,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       apiPost("/api/chain/slot/move", { from: slot, to: slot + 1 });
     }
   });
-  el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane));
+  el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane, s.config.recent_plugins || []));
   el.querySelector("#removeBlockBtn")?.addEventListener("click", () => apiPost("/api/chain/slot/remove", { slot }));
   el.querySelector("#toggleSlotBtn")?.addEventListener("click", () => {
     const nextEnabled = !block.enabled;
@@ -1034,12 +1036,21 @@ function wireHeaderEvents(s: FullStateDto) {
     }
     apiPost("/api/audio/test-tone", { style });
   };
+  const toggleRecDi = () => {
+    if (s.di_recording) {
+      apiPost("/api/audio/di-record/stop", {});
+    } else {
+      apiPost("/api/audio/di-record/start", {});
+    }
+  };
   document.getElementById("toggleTestTone")?.addEventListener("click", toggleTest);
   document.getElementById("quickTestTone")?.addEventListener("click", toggleTest);
   document.getElementById("quickTestStyle")?.addEventListener("change", changeTestStyle);
   document.getElementById("lanTestStyle")?.addEventListener("change", changeTestStyle);
   document.getElementById("quickLoadWavBtn")?.addEventListener("click", () => openDiWavModal(s));
   document.getElementById("lanLoadWavBtn")?.addEventListener("click", () => openDiWavModal(s));
+  document.getElementById("quickRecDiBtn")?.addEventListener("click", toggleRecDi);
+  document.getElementById("lanRecDiBtn")?.addEventListener("click", toggleRecDi);
 
   document.querySelectorAll<HTMLButtonElement>("#ctrlSeg button").forEach((b) => {
     b.addEventListener("click", () => {

@@ -187,7 +187,12 @@ export function openConfirmModal(
 }
 
 // ---- 1. Plugin & Built-in Block Picker ----
-export async function openPluginPicker(slot: number, onLoaded: () => void, lane = 0) {
+export async function openPluginPicker(
+  slot: number,
+  onLoaded: () => void,
+  lane = 0,
+  recentUids: string[] = [],
+) {
   let catalog: PluginDescriptor[] = [];
   try {
     catalog = await getPlugins();
@@ -195,9 +200,11 @@ export async function openPluginPicker(slot: number, onLoaded: () => void, lane 
     catalog = [];
   }
 
-  let fmtFilter: "all" | PluginFormat = "all";
+  let fmtFilter: "all" | "favorites" | "recent" | PluginFormat = "all";
   let catFilter: "all" | PluginCategory = "all";
   let query = "";
+  const recentRank = new Map<string, number>();
+  recentUids.forEach((uid, idx) => recentRank.set(uid, idx));
 
   const laneLabel = lane === 1 ? " · Path B" : "";
   openModalShell(`Choose Plugin or DSP Block — Slot ${slot + 1}${laneLabel}`, (body, close) => {
@@ -205,9 +212,11 @@ export async function openPluginPicker(slot: number, onLoaded: () => void, lane 
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <div class="seg" data-fmt>
           <button type="button" data-v="all" class="active">All</button>
-          <button type="button" data-v="au">AudioUnit (AU)</button>
+          <button type="button" data-v="favorites">★ Favorites</button>
+          <button type="button" data-v="recent">Recent</button>
+          <button type="button" data-v="au">AU</button>
           <button type="button" data-v="vst3">VST3</button>
-          <button type="button" data-v="builtin">Built-in DSP</button>
+          <button type="button" data-v="builtin">Built-in</button>
         </div>
         <input type="search" class="input-field" data-q placeholder="Search plugins, amps, delays, manufacturers…" style="flex:1;min-width:200px" />
         <button type="button" class="btn" data-rescan>↻ Rescan AU / VST3</button>
@@ -243,48 +252,103 @@ export async function openPluginPicker(slot: number, onLoaded: () => void, lane 
     const renderList = () => {
       const q = query.trim().toLowerCase();
       const filtered = catalog.filter((p) => {
-        if (fmtFilter !== "all" && p.format !== fmtFilter) return false;
+        if (fmtFilter === "favorites" && !p.favorite) return false;
+        if (fmtFilter === "recent" && !recentRank.has(p.uid)) return false;
+        if (fmtFilter !== "all" && fmtFilter !== "favorites" && fmtFilter !== "recent" && p.format !== fmtFilter) return false;
         if (catFilter !== "all" && p.category !== catFilter) return false;
         if (q && !`${p.name} ${p.manufacturer} ${p.category} ${p.format}`.toLowerCase().includes(q)) return false;
         return true;
       });
+
+      // Smart sort: Favorites first, then Recently Used (newest first), then alphabetical
+      filtered.sort((a, b) => {
+        if (fmtFilter === "recent") {
+          return (recentRank.get(a.uid) ?? 999) - (recentRank.get(b.uid) ?? 999);
+        }
+        if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+        const ra = recentRank.has(a.uid) ? recentRank.get(a.uid)! : 999;
+        const rb = recentRank.has(b.uid) ? recentRank.get(b.uid)! : 999;
+        if (ra !== rb) return ra - rb;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      });
+
       const auN = catalog.filter((p) => p.format === "au").length;
       const vstN = catalog.filter((p) => p.format === "vst3").length;
-      countEl.textContent = `Showing ${filtered.length} of ${catalog.length} blocks (${auN} AU · ${vstN} VST3 · ${catalog.length - auN - vstN} Built-in)`;
+      const favN = catalog.filter((p) => p.favorite).length;
+      countEl.textContent = `Showing ${filtered.length} of ${catalog.length} blocks (${favN} ★ · ${auN} AU · ${vstN} VST3 · ${catalog.length - auN - vstN} Built-in)`;
 
       if (filtered.length === 0) {
+        const emptyHint =
+          fmtFilter === "favorites"
+            ? `<div style="font-size:12px">Click the ☆ star on any plugin card to pin your go-to amps, pedals, and reverbs here.</div>`
+            : fmtFilter === "recent"
+              ? `<div style="font-size:12px">Plugins you load into slots will automatically appear here.</div>`
+              : auN + vstN === 0
+                ? `<div style="font-size:12px">Click <strong>Rescan AU / VST3</strong> to discover installed macOS AudioUnits and VST3 plugins.</div>`
+                : "";
         listEl.innerHTML = `<div class="empty-cta" style="grid-column:1/-1">
           <div>No plugins match your filter.</div>
-          ${auN + vstN === 0 ? `<div style="font-size:12px">Click <strong>Rescan AU / VST3</strong> to discover installed macOS AudioUnits and VST3 plugins.</div>` : ""}
+          ${emptyHint}
         </div>`;
         return;
       }
 
       listEl.innerHTML = filtered
-        .map((p) => `
-          <button type="button" class="plugin-card" data-uid="${escapeHtml(p.uid)}" title="${escapeHtml(`${p.name} (${p.manufacturer} · ${p.format.toUpperCase()})`)}" style="--cat:${blockAccentColor(p.uid, p.category)}">
+        .map((p) => {
+          const isRecent = recentRank.has(p.uid);
+          return `
+          <div class="plugin-card" role="button" tabindex="0" data-uid="${escapeHtml(p.uid)}" title="${escapeHtml(`${p.name} (${p.manufacturer} · ${p.format.toUpperCase()})`)}" style="--cat:${blockAccentColor(p.uid, p.category)}">
             <span class="p-icon">${blockGlyphSvg(p.uid, p.category)}</span>
             <span class="p-meta">
               <div class="p-name">${escapeHtml(p.name)}</div>
               <div class="p-sub">${escapeHtml(p.manufacturer)} · ${CATEGORY_LABEL[p.category]}</div>
             </span>
-            <span class="pill ${p.format}">${p.format === "builtin" ? "DSP" : p.format.toUpperCase()}</span>
-          </button>
-        `)
+            <span class="p-actions">
+              ${isRecent && !p.favorite ? `<span class="pill recent" title="Recently used">Recent</span>` : ""}
+              <span class="pill ${p.format}">${p.format === "builtin" ? "DSP" : p.format.toUpperCase()}</span>
+              <button type="button" class="fav-star ${p.favorite ? "on" : ""}" data-fav-uid="${escapeHtml(p.uid)}" title="${p.favorite ? "Remove from Favorites" : "Add to Favorites"}" aria-label="Toggle favorite">${p.favorite ? "★" : "☆"}</button>
+            </span>
+          </div>
+        `;
+        })
         .join("");
 
-      listEl.querySelectorAll<HTMLButtonElement>(".plugin-card").forEach((card) => {
-        card.addEventListener("click", async () => {
+      listEl.querySelectorAll<HTMLButtonElement>("[data-fav-uid]").forEach((star) => {
+        star.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const uid = star.dataset.favUid!;
+          const item = catalog.find((x) => x.uid === uid);
+          if (!item) return;
+          try {
+            const res = await apiPost<{ ok: boolean; favorite: boolean }>("/api/plugins/favorite", { uid });
+            item.favorite = res.favorite;
+            renderList();
+          } catch {
+            // toast shown by apiPost
+          }
+        });
+      });
+
+      listEl.querySelectorAll<HTMLElement>(".plugin-card").forEach((card) => {
+        const activate = async () => {
           const uid = card.dataset.uid!;
-          card.disabled = true;
+          if (card.dataset.loading === "1") return;
+          card.dataset.loading = "1";
           card.style.opacity = "0.6";
           try {
             await apiPost("/api/chain/slot/load", { slot, uid, lane });
             close();
             onLoaded();
           } catch {
-            card.disabled = false;
+            card.dataset.loading = "0";
             card.style.opacity = "1";
+          }
+        };
+        card.addEventListener("click", activate);
+        card.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            activate();
           }
         });
       });
@@ -292,7 +356,7 @@ export async function openPluginPicker(slot: number, onLoaded: () => void, lane 
 
     body.querySelectorAll<HTMLButtonElement>("[data-fmt] button").forEach((b) => {
       b.addEventListener("click", () => {
-        fmtFilter = b.dataset.v as "all" | PluginFormat;
+        fmtFilter = b.dataset.v as typeof fmtFilter;
         body.querySelectorAll("[data-fmt] button").forEach((x) => x.classList.toggle("active", x === b));
         renderList();
       });

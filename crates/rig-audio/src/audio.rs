@@ -4,7 +4,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Sample, SampleFormat, SampleRate, Stream, StreamConfig};
 use parking_lot::Mutex;
 use rig_dsp::{DspCommand, DspGraph, SharedTelemetry};
-use rtrb::{Producer, RingBuffer};
+use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -56,6 +56,8 @@ pub struct AudioEngineHandle {
     test_style: AtomicU8,
     custom_wav: Mutex<Option<Arc<CustomWavClip>>>,
     custom_wav_gen: AtomicU64,
+    di_recording: AtomicBool,
+    di_rec_cons: Mutex<(Consumer<f32>, Consumer<f32>)>,
 }
 
 impl AudioEngineHandle {
@@ -109,6 +111,33 @@ impl AudioEngineHandle {
 
     pub fn try_get_custom_wav(&self) -> Option<Option<Arc<CustomWavClip>>> {
         self.custom_wav.try_lock().map(|g| g.clone())
+    }
+
+    pub fn set_di_recording(&self, recording: bool) {
+        self.di_recording.store(recording, Ordering::Release);
+    }
+
+    pub fn is_di_recording(&self) -> bool {
+        self.di_recording.load(Ordering::Acquire)
+    }
+
+    pub fn clear_di_recording_queue(&self) {
+        let mut g = self.di_rec_cons.lock();
+        while g.0.pop().is_ok() {}
+        while g.1.pop().is_ok() {}
+    }
+
+    pub fn drain_di_recording_into(&self, dst_l: &mut Vec<f32>, dst_r: &mut Vec<f32>, max_samples: usize) {
+        let mut g = self.di_rec_cons.lock();
+        while dst_l.len() < max_samples {
+            match (g.0.pop(), g.1.pop()) {
+                (Ok(l), Ok(r)) => {
+                    dst_l.push(l);
+                    dst_r.push(r);
+                }
+                _ => break,
+            }
+        }
     }
 
     pub fn latency_ms(&self) -> f32 {
@@ -222,6 +251,8 @@ impl AudioEngine {
 
     pub fn dummy_with_config(sample_rate: u32, buffer_size: u32) -> Self {
         let (cmd_tx, _cmd_rx) = RingBuffer::<DspCommand>::new(256);
+        let (_rp_l, rc_l) = RingBuffer::<f32>::new(64);
+        let (_rp_r, rc_r) = RingBuffer::<f32>::new(64);
         let handle = Arc::new(AudioEngineHandle {
             cmd_tx: Mutex::new(cmd_tx),
             telemetry: Arc::new(SharedTelemetry::default()),
@@ -232,6 +263,8 @@ impl AudioEngine {
             test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
             custom_wav: Mutex::new(None),
             custom_wav_gen: AtomicU64::new(0),
+            di_recording: AtomicBool::new(false),
+            di_rec_cons: Mutex::new((rc_l, rc_r)),
         });
         Self {
             stop_tx: None,
@@ -278,6 +311,8 @@ fn start_streams_on_current_thread(
         .unwrap_or_else(|| choose_sample_rate(&out_dev, cfg.sample_rate).unwrap_or(out_default.sample_rate().0));
 
     let (cmd_tx, cmd_rx) = RingBuffer::<DspCommand>::new(256);
+    let (di_rec_prod_l, di_rec_cons_l) = RingBuffer::<f32>::new(32768);
+    let (di_rec_prod_r, di_rec_cons_r) = RingBuffer::<f32>::new(32768);
     let telemetry = Arc::new(SharedTelemetry::default());
     let handle = Arc::new(AudioEngineHandle {
         cmd_tx: Mutex::new(cmd_tx),
@@ -289,6 +324,8 @@ fn start_streams_on_current_thread(
         test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
         custom_wav: Mutex::new(None),
         custom_wav_gen: AtomicU64::new(0),
+        di_recording: AtomicBool::new(false),
+        di_rec_cons: Mutex::new((di_rec_cons_l, di_rec_cons_r)),
     });
 
     let ring_cap = (buffer_size as usize * 16).max(8192);
@@ -349,10 +386,12 @@ fn start_streams_on_current_thread(
         buf_out_r,
         in_cons_l,
         in_cons_r,
+        di_rec_prod_l,
+        di_rec_prod_r,
     ));
 
     for out_stream_cfg in out_candidates {
-        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut last_in_l, mut last_in_r, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
+        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut last_in_l, mut last_in_r, mut il, mut ir, mut ol, mut or_, mut cl, mut cr, mut rec_pl, mut rec_pr)) = shared_state.take() else {
             break;
         };
         let h_cb = handle_cb.clone();
@@ -362,7 +401,7 @@ fn start_streams_on_current_thread(
         let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
             || device_supports_output_config(&out_dev, &out_stream_cfg);
         if !supports_fixed {
-            shared_state = Some((g, tg, cached_wav, cached_wav_gen, last_in_l, last_in_r, il, ir, ol, or_, cl, cr));
+            shared_state = Some((g, tg, cached_wav, cached_wav_gen, last_in_l, last_in_r, il, ir, ol, or_, cl, cr, rec_pl, rec_pr));
             continue;
         }
         match out_dev.build_output_stream(
@@ -415,6 +454,14 @@ fn start_streams_on_current_thread(
                         match cr.pop() {
                             Ok(s) => { last_in_r = s; ir[i] = s; }
                             Err(_) => { last_in_r *= 0.985; ir[i] = last_in_r; }
+                        }
+                    }
+
+                    // Lock-free dry DI tap before DSP graph (while you monitor live through your rig!)
+                    if h_cb.is_di_recording() {
+                        for i in 0..frames {
+                            let _ = rec_pl.push(il[i]);
+                            let _ = rec_pr.push(ir[i]);
                         }
                     }
                 }
