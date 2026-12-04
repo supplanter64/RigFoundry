@@ -1,0 +1,608 @@
+use anyhow::{anyhow, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, Sample, SampleFormat, SampleRate, Stream, StreamConfig};
+use parking_lot::Mutex;
+use rig_dsp::{DspCommand, DspGraph, SharedTelemetry};
+use rtrb::{Producer, RingBuffer};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub channels: u16,
+    pub is_default: bool,
+    pub supported_sample_rates: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDevices {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioStreamConfig {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub input_channel: usize,
+    pub sample_rate: u32,
+    pub buffer_size: u32,
+}
+
+impl Default for AudioStreamConfig {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            input_channel: 0,
+            sample_rate: 48000,
+            buffer_size: 128,
+        }
+    }
+}
+
+/// Handle used by the control thread to send lock-free DSP commands and read telemetry.
+pub struct AudioEngineHandle {
+    cmd_tx: Mutex<Producer<DspCommand>>,
+    pub telemetry: Arc<SharedTelemetry>,
+    sample_rate: AtomicU32,
+    buffer_size: AtomicU32,
+    running: AtomicBool,
+    test_tone: AtomicBool,
+}
+
+impl AudioEngineHandle {
+    pub fn send(&self, cmd: DspCommand) {
+        let mut tx = self.cmd_tx.lock();
+        if tx.push(cmd).is_err() {
+            warn!("DSP command ring buffer full; dropping command");
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn buffer_size(&self) -> u32 {
+        self.buffer_size.load(Ordering::Relaxed)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn set_test_tone(&self, enabled: bool) {
+        self.test_tone.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn test_tone_enabled(&self) -> bool {
+        self.test_tone.load(Ordering::Relaxed)
+    }
+
+    pub fn latency_ms(&self) -> f32 {
+        let sr = self.sample_rate() as f32;
+        let bs = self.buffer_size() as f32;
+        if sr > 0.0 {
+            // Round-trip estimate: input buffer + output buffer
+            (bs * 2.0 / sr) * 1000.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Owns active CoreAudio/cpal input & output streams on a dedicated OS thread (keeps AudioEngine Send + Sync).
+pub struct AudioEngine {
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    pub handle: Arc<AudioEngineHandle>,
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl AudioEngine {
+    pub fn list_devices() -> AudioDevices {
+        let host = cpal::default_host();
+        let default_in = host.default_input_device().and_then(|d| d.name().ok());
+        let default_out = host.default_output_device().and_then(|d| d.name().ok());
+
+        let inputs = host
+            .input_devices()
+            .map(|iter| {
+                iter.filter_map(|dev| {
+                    let name = dev.name().ok()?;
+                    let channels = dev.default_input_config().map(|c| c.channels()).unwrap_or(1);
+                    Some(AudioDeviceInfo {
+                        is_default: default_in.as_deref() == Some(name.as_str()),
+                        name,
+                        channels,
+                        supported_sample_rates: vec![44100, 48000, 88200, 96000],
+                    })
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+
+        let outputs = host
+            .output_devices()
+            .map(|iter| {
+                iter.filter_map(|dev| {
+                    let name = dev.name().ok()?;
+                    let channels = dev.default_output_config().map(|c| c.channels()).unwrap_or(2);
+                    Some(AudioDeviceInfo {
+                        is_default: default_out.as_deref() == Some(name.as_str()),
+                        name,
+                        channels,
+                        supported_sample_rates: vec![44100, 48000, 88200, 96000],
+                    })
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+
+        AudioDevices { inputs, outputs }
+    }
+
+    pub fn start(cfg: AudioStreamConfig) -> Result<Self> {
+        // Never silently open macOS default audio devices (avoids hijacking Bluetooth headsets).
+        if cfg.output_device.is_none() && cfg.input_device.is_none() {
+            info!("Audio engine in standby (no audio interface selected yet)");
+            return Ok(Self::dummy_with_config(cfg.sample_rate, cfg.buffer_size));
+        }
+
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<Arc<AudioEngineHandle>>>();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        std::thread::Builder::new()
+            .name("rigbuilder-audio-host".into())
+            .spawn(move || {
+                match start_streams_on_current_thread(cfg) {
+                    Ok((handle, _in_s, _out_s)) => {
+                        let _ = init_tx.send(Ok(handle));
+                        // Hold !Send cpal::Stream instances alive on this thread until dropped.
+                        let _ = stop_rx.recv();
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                    }
+                }
+            })?;
+
+        let handle = init_rx
+            .recv()
+            .map_err(|_| anyhow!("Audio host thread terminated unexpectedly"))??;
+
+        Ok(Self {
+            stop_tx: Some(stop_tx),
+            handle,
+        })
+    }
+
+    /// Standby engine with no open CoreAudio streams.
+    pub fn dummy() -> Self {
+        Self::dummy_with_config(48000, 128)
+    }
+
+    pub fn dummy_with_config(sample_rate: u32, buffer_size: u32) -> Self {
+        let (cmd_tx, _cmd_rx) = RingBuffer::<DspCommand>::new(256);
+        let handle = Arc::new(AudioEngineHandle {
+            cmd_tx: Mutex::new(cmd_tx),
+            telemetry: Arc::new(SharedTelemetry::default()),
+            sample_rate: AtomicU32::new(sample_rate),
+            buffer_size: AtomicU32::new(buffer_size),
+            running: AtomicBool::new(false),
+            test_tone: AtomicBool::new(false),
+        });
+        Self {
+            stop_tx: None,
+            handle,
+        }
+    }
+}
+
+fn start_streams_on_current_thread(
+    cfg: AudioStreamConfig,
+) -> Result<(Arc<AudioEngineHandle>, Option<Stream>, Stream)> {
+    let host = cpal::default_host();
+
+    let out_name = cfg
+        .output_device
+        .as_deref()
+        .ok_or_else(|| anyhow!("No audio output device selected"))?;
+
+    let out_dev = host
+        .output_devices()?
+        .find(|d| d.name().ok().as_deref() == Some(out_name))
+        .ok_or_else(|| anyhow!("Audio output device '{}' not found", out_name))?;
+
+    let in_dev = match cfg.input_device.as_deref() {
+        Some(name) if !name.is_empty() => {
+            let found = host
+                .input_devices()
+                .ok()
+                .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name)));
+            if found.is_none() {
+                warn!("Requested input device '{}' not found; running output-only", name);
+            }
+            found
+        }
+        _ => None,
+    };
+
+    let out_default = out_dev.default_output_config()?;
+    let out_channels = out_default.channels().max(1);
+    let buffer_size = cfg.buffer_size.clamp(32, 1024);
+
+    // Pick a sample rate supported by the output device (and preferably also by the input device).
+    let sample_rate = choose_common_sample_rate(in_dev.as_ref(), &out_dev, cfg.sample_rate)
+        .unwrap_or_else(|| choose_sample_rate(&out_dev, cfg.sample_rate).unwrap_or(out_default.sample_rate().0));
+
+    let (cmd_tx, cmd_rx) = RingBuffer::<DspCommand>::new(256);
+    let telemetry = Arc::new(SharedTelemetry::default());
+    let handle = Arc::new(AudioEngineHandle {
+        cmd_tx: Mutex::new(cmd_tx),
+        telemetry: telemetry.clone(),
+        sample_rate: AtomicU32::new(sample_rate),
+        buffer_size: AtomicU32::new(buffer_size),
+        running: AtomicBool::new(false),
+        test_tone: AtomicBool::new(false),
+    });
+
+    let ring_cap = (buffer_size as usize * 8).max(4096);
+    let (in_prod_l, in_cons_l) = RingBuffer::<f32>::new(ring_cap);
+    let (in_prod_r, in_cons_r) = RingBuffer::<f32>::new(ring_cap);
+
+    let in_stream = if let Some(dev) = in_dev {
+        open_best_input_stream(&dev, sample_rate, buffer_size, cfg.input_channel, in_prod_l, in_prod_r)
+    } else {
+        None
+    };
+
+    let max_block = (buffer_size as usize).max(2048);
+    let graph = DspGraph::new(sample_rate as f32, max_block, cmd_rx, telemetry.clone());
+    let buf_in_l = vec![0.0_f32; max_block];
+    let buf_in_r = vec![0.0_f32; max_block];
+    let buf_out_l = vec![0.0_f32; max_block];
+    let buf_out_r = vec![0.0_f32; max_block];
+    let out_ch = out_channels as usize;
+    let handle_cb = handle.clone();
+    let mut test_phase = 0.0_f32;
+    let sr_f = sample_rate as f32;
+
+    let out_candidates = [
+        StreamConfig {
+            channels: out_channels,
+            sample_rate: SampleRate(sample_rate),
+            buffer_size: BufferSize::Fixed(buffer_size),
+        },
+        StreamConfig {
+            channels: out_channels,
+            sample_rate: SampleRate(sample_rate),
+            buffer_size: BufferSize::Default,
+        },
+    ];
+
+    let mut out_stream_opt = None;
+    let mut last_out_err = None;
+    let mut shared_state = Some((graph, buf_in_l, buf_in_r, buf_out_l, buf_out_r, in_cons_l, in_cons_r));
+
+    for out_stream_cfg in out_candidates {
+        let Some((mut g, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
+            break;
+        };
+        let h_cb = handle_cb.clone();
+        // Wrap state in Option inside a Mutex? No, build_output_stream only consumes closure if Ok —
+        // on Err we only retry if Fixed failed, so check supported buffer size first or recreate fallback cleanly.
+        let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
+            || device_supports_output_config(&out_dev, &out_stream_cfg);
+        if !supports_fixed {
+            shared_state = Some((g, il, ir, ol, or_, cl, cr));
+            continue;
+        }
+        match out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [f32], _| {
+                let frames = (data.len() / out_ch).min(max_block);
+                let test_on = h_cb.test_tone_enabled();
+
+                if test_on {
+                    for i in 0..frames {
+                        let t = test_phase;
+                        let env = (1.0 - (t % 1.0)).powf(2.5) * 0.35;
+                        let s = (2.0 * std::f32::consts::PI * 110.0 * t).sin() * 0.6
+                            + (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.25
+                            + (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.15;
+                        il[i] = s * env;
+                        ir[i] = s * env;
+                        test_phase = (test_phase + 1.0 / sr_f) % 10.0;
+                    }
+                    while cl.slots() > frames { let _ = cl.pop(); }
+                    while cr.slots() > frames { let _ = cr.pop(); }
+                } else {
+                    let max_queued = frames * 3;
+                    while cl.slots() > max_queued { let _ = cl.pop(); }
+                    while cr.slots() > max_queued { let _ = cr.pop(); }
+
+                    for i in 0..frames {
+                        il[i] = cl.pop().unwrap_or(0.0);
+                        ir[i] = cr.pop().unwrap_or(0.0);
+                    }
+                }
+
+                g.process(&il[..frames], &ir[..frames], &mut ol[..frames], &mut or_[..frames]);
+
+                for (i, frame) in data.chunks_exact_mut(out_ch).take(frames).enumerate() {
+                    frame[0] = ol[i];
+                    if out_ch > 1 {
+                        frame[1] = or_[i];
+                        for extra in &mut frame[2..] {
+                            *extra = 0.0;
+                        }
+                    }
+                }
+            },
+            move |err| {
+                error!("Audio output stream error: {}", err);
+            },
+            None,
+        ) {
+            Ok(s) => {
+                out_stream_opt = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_out_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let out_stream = out_stream_opt
+        .ok_or_else(|| last_out_err.map(anyhow::Error::from).unwrap_or_else(|| anyhow!("Failed to open audio output stream")))?;
+
+    out_stream.play()?;
+    handle.running.store(true, Ordering::Relaxed);
+    info!(
+        "Audio output started: {} ({} ch @ {} Hz, {} frames, ~{:.1} ms RT)",
+        out_dev.name().unwrap_or_default(),
+        out_channels,
+        sample_rate,
+        buffer_size,
+        handle.latency_ms()
+    );
+
+    Ok((handle, in_stream, out_stream))
+}
+
+fn open_best_input_stream(
+    dev: &cpal::Device,
+    desired_sr: u32,
+    desired_bs: u32,
+    input_channel: usize,
+    prod_l: Producer<f32>,
+    prod_r: Producer<f32>,
+) -> Option<Stream> {
+    let dev_name = dev.name().unwrap_or_else(|_| "Unknown Input".into());
+    let default_cfg = match dev.default_input_config() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Input device '{}' default_input_config failed: {}", dev_name, e);
+            return None;
+        }
+    };
+
+    let sample_format = default_cfg.sample_format();
+    let in_channels = default_cfg.channels().max(1);
+    let ch_l = input_channel.min(in_channels as usize - 1);
+    let ch_r = (ch_l + 1).min(in_channels as usize - 1);
+
+    // Inspect supported input configs so we pick a configuration the CoreAudio device actually accepts.
+    let supported: Vec<cpal::SupportedStreamConfigRange> = dev
+        .supported_input_configs()
+        .map(|it| it.collect())
+        .unwrap_or_default();
+
+    let pick_for = |target_sr: u32, fixed_bs: bool| -> Option<StreamConfig> {
+        let matched = supported.iter().find(|r| {
+            r.channels() == in_channels
+                && r.sample_format() == sample_format
+                && r.min_sample_rate().0 <= target_sr
+                && target_sr <= r.max_sample_rate().0
+        });
+        let range = matched?;
+        let bs = if fixed_bs {
+            match range.buffer_size() {
+                cpal::SupportedBufferSize::Range { min, max } if desired_bs >= *min && desired_bs <= *max => {
+                    BufferSize::Fixed(desired_bs)
+                }
+                _ => return None,
+            }
+        } else {
+            BufferSize::Default
+        };
+        Some(StreamConfig {
+            channels: in_channels,
+            sample_rate: SampleRate(target_sr),
+            buffer_size: bs,
+        })
+    };
+
+    let chosen_cfg = pick_for(desired_sr, true)
+        .or_else(|| pick_for(desired_sr, false))
+        .or_else(|| pick_for(default_cfg.sample_rate().0, true))
+        .or_else(|| pick_for(default_cfg.sample_rate().0, false))
+        .unwrap_or_else(|| {
+            let mut c: StreamConfig = default_cfg.clone().into();
+            c.buffer_size = BufferSize::Default;
+            c
+        });
+
+    info!(
+        "Opening input stream '{}': {} ch @ {} Hz ({:?}, {:?})",
+        dev_name, chosen_cfg.channels, chosen_cfg.sample_rate.0, sample_format, chosen_cfg.buffer_size
+    );
+
+    let in_ch = chosen_cfg.channels as usize;
+    let build_res = match sample_format {
+        SampleFormat::F32 => {
+            let mut pl = prod_l;
+            let mut pr = prod_r;
+            dev.build_input_stream(
+                &chosen_cfg,
+                move |data: &[f32], _| {
+                    for frame in data.chunks_exact(in_ch) {
+                        let _ = pl.push(frame[ch_l]);
+                        let _ = pr.push(frame[ch_r]);
+                    }
+                },
+                |err| error!("Audio input stream error: {}", err),
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut pl = prod_l;
+            let mut pr = prod_r;
+            dev.build_input_stream(
+                &chosen_cfg,
+                move |data: &[i16], _| {
+                    for frame in data.chunks_exact(in_ch) {
+                        let _ = pl.push(frame[ch_l].to_sample::<f32>());
+                        let _ = pr.push(frame[ch_r].to_sample::<f32>());
+                    }
+                },
+                |err| error!("Audio input stream error: {}", err),
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut pl = prod_l;
+            let mut pr = prod_r;
+            dev.build_input_stream(
+                &chosen_cfg,
+                move |data: &[u16], _| {
+                    for frame in data.chunks_exact(in_ch) {
+                        let _ = pl.push(frame[ch_l].to_sample::<f32>());
+                        let _ = pr.push(frame[ch_r].to_sample::<f32>());
+                    }
+                },
+                |err| error!("Audio input stream error: {}", err),
+                None,
+            )
+        }
+        SampleFormat::I32 => {
+            let mut pl = prod_l;
+            let mut pr = prod_r;
+            dev.build_input_stream(
+                &chosen_cfg,
+                move |data: &[i32], _| {
+                    for frame in data.chunks_exact(in_ch) {
+                        let _ = pl.push(frame[ch_l].to_sample::<f32>());
+                        let _ = pr.push(frame[ch_r].to_sample::<f32>());
+                    }
+                },
+                |err| error!("Audio input stream error: {}", err),
+                None,
+            )
+        }
+        other => {
+            warn!("Unsupported input sample format {:?} on '{}'", other, dev_name);
+            return None;
+        }
+    };
+
+    match build_res {
+        Ok(stream) => match stream.play() {
+            Ok(()) => {
+                info!(
+                    "Audio input started: {} ({} ch @ {} Hz, {:?})",
+                    dev_name, chosen_cfg.channels, chosen_cfg.sample_rate.0, chosen_cfg.buffer_size
+                );
+                Some(stream)
+            }
+            Err(e) => {
+                warn!("Failed to start input stream '{}': {}", dev_name, e);
+                None
+            }
+        },
+        Err(e) => {
+            warn!("Could not open input stream '{}' ({:?}): {}", dev_name, chosen_cfg, e);
+            None
+        }
+    }
+}
+
+fn device_supports_output_config(dev: &cpal::Device, cfg: &StreamConfig) -> bool {
+    let Ok(ranges) = dev.supported_output_configs() else {
+        return true;
+    };
+    for r in ranges {
+        if r.channels() == cfg.channels
+            && r.min_sample_rate().0 <= cfg.sample_rate.0
+            && cfg.sample_rate.0 <= r.max_sample_rate().0
+        {
+            return match (cfg.buffer_size, r.buffer_size()) {
+                (BufferSize::Default, _) => true,
+                (BufferSize::Fixed(bs), cpal::SupportedBufferSize::Range { min, max }) => {
+                    bs >= *min && bs <= *max
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+fn choose_common_sample_rate(
+    in_dev: Option<&cpal::Device>,
+    out_dev: &cpal::Device,
+    desired: u32,
+) -> Option<u32> {
+    let in_d = in_dev?;
+    let in_rates = collect_sample_rates(in_d.supported_input_configs().ok());
+    let out_rates = collect_sample_rates(out_dev.supported_output_configs().ok());
+    if in_rates.contains(&desired) && out_rates.contains(&desired) {
+        return Some(desired);
+    }
+    for cand in [48000, 44100, 96000, 88200] {
+        if in_rates.contains(&cand) && out_rates.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn collect_sample_rates(
+    configs: Option<impl Iterator<Item = cpal::SupportedStreamConfigRange>>,
+) -> Vec<u32> {
+    let candidates = [44100, 48000, 88200, 96000];
+    let Some(iter) = configs else { return vec![48000]; };
+    let ranges: Vec<_> = iter.collect();
+    let mut out = Vec::new();
+    for r in candidates {
+        if ranges.iter().any(|c| c.min_sample_rate().0 <= r && r <= c.max_sample_rate().0) {
+            out.push(r);
+        }
+    }
+    if out.is_empty() {
+        out.push(48000);
+    }
+    out
+}
+
+fn choose_sample_rate(dev: &cpal::Device, desired: u32) -> Option<u32> {
+    let ranges = dev.supported_output_configs().ok()?;
+    for c in ranges {
+        if c.min_sample_rate().0 <= desired && desired <= c.max_sample_rate().0 {
+            return Some(desired);
+        }
+    }
+    None
+}

@@ -1,0 +1,621 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+pub const DEFAULT_SLOTS: usize = 12;
+pub const MAX_SLOTS: usize = 32;
+
+/// Plugin host format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginFormat {
+    Builtin,
+    Au,
+    Vst3,
+}
+
+impl PluginFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            PluginFormat::Builtin => "DSP",
+            PluginFormat::Au => "AU",
+            PluginFormat::Vst3 => "VST3",
+        }
+    }
+}
+
+/// Visual and functional gear category (mirrors HeadRush Control categories & colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginCategory {
+    Dynamics,
+    Distortion,
+    Amp,
+    Cab,
+    Eq,
+    Modulation,
+    Delay,
+    Reverb,
+    Pitch,
+    Utility,
+    Other,
+}
+
+impl PluginCategory {
+    /// Heuristic auto-categorization from plugin name & manufacturer.
+    pub fn infer(name: &str, manufacturer: &str) -> Self {
+        let s = format!("{} {}", name, manufacturer).to_lowercase();
+        if s.contains("reverb") || s.contains("verb") || s.contains("hall") || s.contains("plate") || s.contains("spring") {
+            Self::Reverb
+        } else if s.contains("delay") || s.contains("echo") || s.contains("tape") || s.contains("deelay") {
+            Self::Delay
+        } else if s.contains("chorus") || s.contains("flang") || s.contains("phas") || s.contains("trem") || s.contains("vibr") || s.contains("rotary") || s.contains("ringmod") || s.contains("ring mod") || s.contains("autopan") {
+            Self::Modulation
+        } else if s.contains("cab") || s.contains("ir ") || s.contains("convolution") || s.contains("convology") || s.contains("impulse") {
+            Self::Cab
+        } else if s.contains("comp") || s.contains("gate") || s.contains("limit") || s.contains("agc") || s.contains("ratio") || s.contains("dynamic") {
+            Self::Dynamics
+        } else if s.contains("amp") || s.contains("helix") || s.contains("amplitube") || s.contains("emissary") || s.contains("neural") || s.contains("head") || s.contains("combo") || s.contains("byod") || s.contains("woodrow") || s.contains("dream") || s.contains("ruby") || s.contains("lion") {
+            Self::Amp
+        } else if s.contains("drive") || s.contains("dist") || s.contains("fuzz") || s.contains("overdrive") || s.contains("saturat") || s.contains("wavefold") || s.contains("waveshap") || s.contains("bit") || s.contains("boost") {
+            Self::Distortion
+        } else if s.contains("eq") || s.contains("filter") || s.contains("wah") || s.contains("bandpass") || s.contains("hipass") || s.contains("lowpass") || s.contains("highpass") {
+            Self::Eq
+        } else if s.contains("pitch") || s.contains("octave") || s.contains("tune") || s.contains("wham") || s.contains("harmon") || s.contains("freqshifter") {
+            Self::Pitch
+        } else if s.contains("util") || s.contains("gain") || s.contains("volume") || s.contains("meter") || s.contains("analyz") || s.contains("scope") || s.contains("tuner") || s.contains("matrix") || s.contains("stereo") || s.contains("metro") {
+            Self::Utility
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Discovered plugin catalog entry (saved in plugins.json).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginDescriptor {
+    pub uid: String,
+    pub name: String,
+    pub manufacturer: String,
+    pub format: PluginFormat,
+    pub category: PluginCategory,
+    pub path: String,
+    pub version: String,
+    pub is_instrument: bool,
+    pub has_gui: bool,
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+/// Metadata for a single exposed parameter of a plugin or built-in block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParameterDescriptor {
+    pub index: usize,
+    pub name: String,
+    pub min: f32,
+    pub max: f32,
+    pub default_value: f32,
+    pub value: f32,
+    pub unit: String,
+    #[serde(default)]
+    pub is_toggle: bool,
+}
+
+/// Factory preset info exposed by a loaded plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginPresetInfo {
+    pub index: usize,
+    pub name: String,
+    pub preset_number: i32,
+}
+
+/// Signal chain routing topology (12 slots total, 0-indexed 0..12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingTopology {
+    /// IN -> [0..12] -> OUT
+    Straight,
+    /// IN -> [0..4] -> Split(A: [4..8], B: [8..10]) -> MIX -> [10..12] -> OUT
+    MiddleSplit442,
+    /// IN -> [0..3] -> Split(A: [3..6], B: [6..9]) -> MIX -> [9..12] -> OUT
+    MiddleSplit333,
+    /// IN -> [0..5] -> Split(A: [5..7], B: [7..9]) -> MIX -> [9..12] -> OUT
+    MiddleSplit522,
+    /// IN -> Split(A: [0..6], B: [6..12]) -> MIX -> OUT
+    ImmediateSplit,
+}
+
+impl Default for RoutingTopology {
+    fn default() -> Self {
+        Self::Straight
+    }
+}
+
+/// Computed slot ranges for a topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingLayout {
+    pub pre_end: usize,
+    pub a_end: usize,
+    pub b_end: usize,
+    pub post_end: usize,
+}
+
+impl RoutingTopology {
+    pub fn layout(self) -> RoutingLayout {
+        match self {
+            RoutingTopology::Straight => RoutingLayout {
+                pre_end: 12,
+                a_end: 12,
+                b_end: 12,
+                post_end: 12,
+            },
+            RoutingTopology::MiddleSplit442 => RoutingLayout {
+                pre_end: 4,
+                a_end: 8,
+                b_end: 10,
+                post_end: 12,
+            },
+            RoutingTopology::MiddleSplit333 => RoutingLayout {
+                pre_end: 3,
+                a_end: 6,
+                b_end: 9,
+                post_end: 12,
+            },
+            RoutingTopology::MiddleSplit522 => RoutingLayout {
+                pre_end: 5,
+                a_end: 7,
+                b_end: 9,
+                post_end: 12,
+            },
+            RoutingTopology::ImmediateSplit => RoutingLayout {
+                pre_end: 0,
+                a_end: 6,
+                b_end: 12,
+                post_end: 12,
+            },
+        }
+    }
+
+    pub fn has_split(self) -> bool {
+        !matches!(self, RoutingTopology::Straight)
+    }
+}
+
+/// Per-slot Rust utility strip processed around every plugin/block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotStrip {
+    /// Wet/dry mix (0.0 = 100% dry, 1.0 = 100% wet).
+    pub mix: f32,
+    /// Output trim in dB (-24.0..+12.0).
+    pub level_db: f32,
+    /// Invert left phase.
+    pub phase_l: bool,
+    /// Invert right phase.
+    pub phase_r: bool,
+    /// Enable slot EQ.
+    pub eq_enabled: bool,
+    /// High-pass cutoff Hz (20..500).
+    pub low_cut_hz: f32,
+    /// Low-pass cutoff Hz (1500..20000).
+    pub high_cut_hz: f32,
+    /// Mid-band frequency Hz (100..8000).
+    pub mid_freq_hz: f32,
+    /// Mid-band gain dB (-12..+12).
+    pub mid_gain_db: f32,
+    /// Mid-band Q (0.3..6.0).
+    pub mid_q: f32,
+}
+
+impl Default for SlotStrip {
+    fn default() -> Self {
+        Self {
+            mix: 1.0,
+            level_db: 0.0,
+            phase_l: false,
+            phase_r: false,
+            eq_enabled: false,
+            low_cut_hz: 20.0,
+            high_cut_hz: 20000.0,
+            mid_freq_hz: 800.0,
+            mid_gain_db: 0.0,
+            mid_q: 0.7,
+        }
+    }
+}
+
+/// Reference to the plugin or built-in DSP block loaded in a slot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotBlock {
+    pub plugin_uid: String,
+    pub name: String,
+    pub manufacturer: String,
+    pub format: PluginFormat,
+    pub category: PluginCategory,
+    /// Whether the block is currently active (true) or bypassed (false).
+    pub enabled: bool,
+    /// Signal lane when placed inside a Signal Splitter -> Signal Mixer section (0 = Main/Path A, 1 = Path B).
+    #[serde(default)]
+    pub lane: u8,
+    /// Per-slot wet/dry, level, phase, EQ strip.
+    #[serde(default)]
+    pub strip: SlotStrip,
+    /// Normalized parameter values (param index -> 0.0..=1.0).
+    #[serde(default)]
+    pub params: HashMap<usize, f32>,
+    /// User-pinned parameter indices shown prominently at the top of the editor.
+    #[serde(default)]
+    pub pinned_params: Vec<usize>,
+    /// Base64-encoded opaque plugin binary state chunk (AU plist / VST3 stream).
+    #[serde(default)]
+    pub state_b64: Option<String>,
+    /// Optional external file path (e.g. `.wav` IR or `.nam` model for built-in loaders).
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// Optional label of currently selected factory preset.
+    #[serde(default)]
+    pub preset_name: Option<String>,
+}
+
+impl SlotBlock {
+    pub fn is_split(&self) -> bool {
+        self.plugin_uid == "builtin:split"
+    }
+
+    pub fn is_mix(&self) -> bool {
+        self.plugin_uid == "builtin:mix"
+    }
+}
+
+/// Rig Input stage configuration (Input Gain + Noise Gate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InputConfig {
+    /// Input trim in dB (-18..+18).
+    pub gain_db: f32,
+    /// Treat mono guitar input (copy selected input channel to stereo L+R).
+    pub mono_to_stereo: bool,
+    pub gate_enabled: bool,
+    /// Noise gate threshold in dB (-90..-10).
+    pub gate_threshold_db: f32,
+    /// Noise gate release time in ms (10..500).
+    pub gate_release_ms: f32,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            mono_to_stereo: true,
+            gate_enabled: true,
+            gate_threshold_db: -58.0,
+            gate_release_ms: 80.0,
+        }
+    }
+}
+
+/// Parallel Split MIX node configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MixConfig {
+    /// Path A level in dB (-60..+6).
+    pub level_a_db: f32,
+    /// Path B level in dB (-60..+6).
+    pub level_b_db: f32,
+    /// Path A pan (-1.0 left .. +1.0 right).
+    pub pan_a: f32,
+    /// Path B pan (-1.0 left .. +1.0 right).
+    pub pan_b: f32,
+    /// Invert Path B polarity.
+    pub invert_b: bool,
+}
+
+impl Default for MixConfig {
+    fn default() -> Self {
+        Self {
+            level_a_db: 0.0,
+            level_b_db: 0.0,
+            pan_a: 0.0,
+            pan_b: 0.0,
+            invert_b: false,
+        }
+    }
+}
+
+/// Rig Output stage configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputConfig {
+    /// Master rig output trim in dB (-24..+12).
+    pub level_db: f32,
+    /// Stereo output balance (-1.0..+1.0).
+    pub pan: f32,
+    /// Soft clip protection at 0 dBFS.
+    pub limiter_enabled: bool,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            level_db: 0.0,
+            pan: 0.0,
+            limiter_enabled: true,
+        }
+    }
+}
+
+/// 4-Band Global Parametric EQ band.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EqBand {
+    pub enabled: bool,
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+    /// "low_shelf", "high_shelf", "peak", "low_cut", "high_cut"
+    pub mode: String,
+}
+
+/// Global 4-Band Parametric EQ configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalEqConfig {
+    pub enabled: bool,
+    pub master_gain_db: f32,
+    pub bands: [EqBand; 4],
+}
+
+impl Default for GlobalEqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            master_gain_db: 0.0,
+            bands: [
+                EqBand { enabled: true, freq_hz: 100.0, gain_db: 0.0, q: 0.7, mode: "low_shelf".into() },
+                EqBand { enabled: true, freq_hz: 400.0, gain_db: 0.0, q: 1.0, mode: "peak".into() },
+                EqBand { enabled: true, freq_hz: 1600.0, gain_db: 0.0, q: 1.0, mode: "peak".into() },
+                EqBand { enabled: true, freq_hz: 5500.0, gain_db: 0.0, q: 0.7, mode: "high_shelf".into() },
+            ],
+        }
+    }
+}
+
+/// Per-slot desired state inside a Scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneSlotState {
+    NoChange,
+    On,
+    Off,
+}
+
+/// Footswitch / Scene pad assignment (6 or 8 pads in Performance Mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FootswitchAssignment {
+    pub index: usize,
+    pub label: String,
+    /// Hex color for the LED bar (e.g. "#3ddc97").
+    pub color: String,
+    /// "stomp" (toggles single slot), "scene" (applies multi-slot scene), or "none".
+    pub mode: String,
+    /// Target slot index when mode == "stomp".
+    pub target_slot: Option<usize>,
+    /// Per-slot state map when mode == "scene".
+    #[serde(default)]
+    pub scene_slots: HashMap<usize, SceneSlotState>,
+}
+
+impl FootswitchAssignment {
+    pub fn default_bank(count: usize) -> Vec<Self> {
+        let palette = [
+            "#3ddc97", "#3b82f6", "#f59e0b", "#ec4899", "#a855f7", "#ef4444", "#06b6d4", "#84cc16",
+        ];
+        (0..count)
+            .map(|i| Self {
+                index: i,
+                label: format!("FS {}", i + 1),
+                color: palette[i % palette.len()].into(),
+                mode: "none".into(),
+                target_slot: None,
+                scene_slots: HashMap::new(),
+            })
+            .collect()
+    }
+}
+
+/// MIDI target action bound via MIDI Learn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MidiTarget {
+    RigPrev,
+    RigNext,
+    Footswitch { index: usize },
+    SlotBypass { slot: usize },
+    SlotParam { slot: usize, param_index: usize, min: f32, max: f32 },
+    TapTempo,
+    TunerToggle,
+    OutputLevel { min_db: f32, max_db: f32 },
+}
+
+/// Incoming MIDI message matcher.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MidiTrigger {
+    Cc { channel: u8, controller: u8 },
+    Note { channel: u8, note: u8 },
+    ProgramChange { channel: u8, program: u8 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiBinding {
+    pub id: String,
+    pub label: String,
+    pub trigger: MidiTrigger,
+    pub target: MidiTarget,
+}
+
+/// Complete saved Guitar Rig document (`.rig.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rig {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub tempo_bpm: f32,
+    #[serde(default)]
+    pub routing: RoutingTopology,
+    #[serde(default)]
+    pub input: InputConfig,
+    #[serde(default)]
+    pub mix: MixConfig,
+    #[serde(default)]
+    pub output: OutputConfig,
+    /// Fixed 12-slot signal chain (None = empty slot).
+    pub slots: Vec<Option<SlotBlock>>,
+    #[serde(default)]
+    pub footswitches: Vec<FootswitchAssignment>,
+    #[serde(default)]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Rig {
+    pub fn new_empty(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            color: "#3ddc97".into(),
+            tempo_bpm: 120.0,
+            routing: RoutingTopology::Straight,
+            input: InputConfig::default(),
+            mix: MixConfig::default(),
+            output: OutputConfig::default(),
+            slots: vec![None; DEFAULT_SLOTS],
+            footswitches: FootswitchAssignment::default_bank(6),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Ensure invariants (slot count between DEFAULT_SLOTS..=MAX_SLOTS & footswitch bank size).
+    pub fn normalize(&mut self) {
+        if self.slots.len() < DEFAULT_SLOTS {
+            self.slots.resize(DEFAULT_SLOTS, None);
+        } else if self.slots.len() > MAX_SLOTS {
+            self.slots.truncate(MAX_SLOTS);
+        }
+        self.routing = RoutingTopology::Straight;
+        if self.footswitches.is_empty() {
+            self.footswitches = FootswitchAssignment::default_bank(6);
+        }
+        self.tempo_bpm = self.tempo_bpm.clamp(30.0, 260.0);
+    }
+}
+
+/// Ordered collection of Rigs (`.setlist.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Setlist {
+    pub id: String,
+    pub name: String,
+    pub rig_ids: Vec<String>,
+}
+
+/// Persistent application settings (`config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub input_channel: usize,
+    pub sample_rate: u32,
+    pub buffer_size: u32,
+    pub midi_input_port: Option<String>,
+    pub lan_enabled: bool,
+    pub lan_port: u16,
+    pub theme: String,
+    #[serde(default)]
+    pub global_eq: GlobalEqConfig,
+    #[serde(default)]
+    pub midi_bindings: Vec<MidiBinding>,
+    pub last_rig_id: Option<String>,
+    pub last_setlist_id: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            input_channel: 0,
+            sample_rate: 48000,
+            buffer_size: 128,
+            midi_input_port: None,
+            lan_enabled: true,
+            lan_port: 8787,
+            theme: "dark".into(),
+            global_eq: GlobalEqConfig::default(),
+            midi_bindings: Vec::new(),
+            last_rig_id: None,
+            last_setlist_id: None,
+        }
+    }
+}
+
+/// Live audio telemetry streamed to UI clients at ~30 fps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetryFrame {
+    pub input_rms_db: f32,
+    pub input_peak_db: f32,
+    pub output_rms_db: f32,
+    pub output_peak_db: f32,
+    pub gate_open: bool,
+    pub cpu_percent: f32,
+    pub xruns: u64,
+    pub sample_rate: u32,
+    pub buffer_size: u32,
+    pub latency_ms: f32,
+    pub audio_running: bool,
+    pub tuner: TunerReading,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TunerReading {
+    pub active: bool,
+    pub frequency_hz: f32,
+    pub note_name: String,
+    pub octave: i32,
+    pub cents: f32,
+    pub confidence: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_category_inference() {
+        assert_eq!(PluginCategory::infer("Helix Native", "Line 6"), PluginCategory::Amp);
+        assert_eq!(PluginCategory::infer("Deelay", "Sixth Sample"), PluginCategory::Delay);
+        assert_eq!(PluginCategory::infer("ConvologyXT", "Impulse Record"), PluginCategory::Cab);
+        assert_eq!(PluginCategory::infer("MCharmVerb", "MeldaProduction"), PluginCategory::Reverb);
+        assert_eq!(PluginCategory::infer("MCompressor", "MeldaProduction"), PluginCategory::Dynamics);
+    }
+
+    #[test]
+    fn test_rig_roundtrip_json() {
+        let mut rig = Rig::new_empty("Crunch Lead");
+        rig.routing = RoutingTopology::MiddleSplit442;
+        rig.slots[0] = Some(SlotBlock {
+            plugin_uid: "builtin:boost".into(),
+            name: "Clean Boost".into(),
+            manufacturer: "RigBuilder".into(),
+            format: PluginFormat::Builtin,
+            category: PluginCategory::Distortion,
+            enabled: true,
+            lane: 0,
+            strip: SlotStrip::default(),
+            params: HashMap::from([(0, 0.5)]),
+            pinned_params: vec![0],
+            state_b64: None,
+            file_path: None,
+            preset_name: None,
+        });
+        let json = serde_json::to_string_pretty(&rig).unwrap();
+        let parsed: Rig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.name, "Crunch Lead");
+        assert_eq!(parsed.routing, RoutingTopology::MiddleSplit442);
+        assert_eq!(parsed.slots.len(), DEFAULT_SLOTS);
+        assert!(parsed.slots[0].is_some());
+    }
+}

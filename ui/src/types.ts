@@ -1,0 +1,278 @@
+export type PluginFormat = "builtin" | "au" | "vst3";
+export type PluginCategory =
+  | "dynamics"
+  | "distortion"
+  | "amp"
+  | "cab"
+  | "eq"
+  | "modulation"
+  | "delay"
+  | "reverb"
+  | "pitch"
+  | "utility"
+  | "other";
+
+export type RoutingTopology =
+  | "straight"
+  | "middle_split442"
+  | "middle_split333"
+  | "middle_split522"
+  | "immediate_split";
+
+export interface PluginDescriptor {
+  uid: string;
+  name: string;
+  manufacturer: string;
+  format: PluginFormat;
+  category: PluginCategory;
+  path: string;
+  version: string;
+  is_instrument: boolean;
+  has_gui: boolean;
+  favorite: boolean;
+}
+
+export interface ParameterDescriptor {
+  index: number;
+  name: string;
+  min: number;
+  max: number;
+  default_value: number;
+  value: number;
+  unit: string;
+  is_toggle: boolean;
+}
+
+export interface PluginPresetInfo {
+  index: number;
+  name: string;
+  preset_number: number;
+}
+
+export interface SlotStrip {
+  mix: number;
+  level_db: number;
+  phase_l: boolean;
+  phase_r: boolean;
+  eq_enabled: boolean;
+  low_cut_hz: number;
+  high_cut_hz: number;
+  mid_freq_hz: number;
+  mid_gain_db: number;
+  mid_q: number;
+}
+
+export interface SlotBlock {
+  plugin_uid: string;
+  name: string;
+  manufacturer: string;
+  format: PluginFormat;
+  category: PluginCategory;
+  enabled: boolean;
+  lane: number;
+  strip: SlotStrip;
+  params: Record<string, number>;
+  pinned_params: number[];
+  state_b64?: string | null;
+  file_path?: string | null;
+  preset_name?: string | null;
+}
+
+export interface InputConfig {
+  gain_db: number;
+  mono_to_stereo: boolean;
+  gate_enabled: boolean;
+  gate_threshold_db: number;
+  gate_release_ms: number;
+}
+
+export interface MixConfig {
+  level_a_db: number;
+  level_b_db: number;
+  pan_a: number;
+  pan_b: number;
+  invert_b: boolean;
+}
+
+export interface OutputConfig {
+  level_db: number;
+  pan: number;
+  limiter_enabled: boolean;
+}
+
+export interface EqBand {
+  enabled: boolean;
+  freq_hz: number;
+  gain_db: number;
+  q: number;
+  mode: string;
+}
+
+export interface GlobalEqConfig {
+  enabled: boolean;
+  master_gain_db: number;
+  bands: EqBand[];
+}
+
+export type SceneSlotState = "no_change" | "on" | "off";
+
+export interface FootswitchAssignment {
+  index: number;
+  label: string;
+  color: string;
+  mode: "stomp" | "scene" | "none" | string;
+  target_slot: number | null;
+  scene_slots: Record<string, SceneSlotState>;
+}
+
+export interface Rig {
+  id: string;
+  name: string;
+  color: string;
+  tempo_bpm: number;
+  routing: RoutingTopology;
+  input: InputConfig;
+  mix: MixConfig;
+  output: OutputConfig;
+  slots: (SlotBlock | null)[];
+  footswitches: FootswitchAssignment[];
+  updated_at: string;
+}
+
+export interface Setlist {
+  id: string;
+  name: string;
+  rig_ids: string[];
+}
+
+export interface SlotRuntimeDto {
+  slot: number;
+  params: ParameterDescriptor[];
+  presets: PluginPresetInfo[];
+  has_gui: boolean;
+}
+
+export interface RigSummaryDto {
+  id: string;
+  name: string;
+  color: string;
+  tempo_bpm: number;
+  routing: RoutingTopology;
+  slot_count: number;
+}
+
+export interface HistoryEntry {
+  index: number;
+  label: string;
+  timestamp: string;
+  is_current: boolean;
+}
+
+export interface HistorySummaryDto {
+  can_undo: boolean;
+  can_redo: boolean;
+  dirty: boolean;
+  comparing_original: boolean;
+  entries: HistoryEntry[];
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  channels: number;
+  is_default: boolean;
+  supported_sample_rates: number[];
+}
+
+export interface AudioDevices {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+}
+
+export interface MidiPortInfo {
+  index: number;
+  name: string;
+}
+
+export interface MidiEventMsg {
+  trigger: { kind: string; channel: number; controller?: number; note?: number; program?: number };
+  value: number;
+  raw_value: number;
+  description: string;
+}
+
+export interface MidiBinding {
+  id: string;
+  label: string;
+  trigger: MidiEventMsg["trigger"];
+  target: Record<string, unknown>;
+}
+
+export interface AppConfig {
+  input_device: string | null;
+  output_device: string | null;
+  input_channel: number;
+  sample_rate: number;
+  buffer_size: number;
+  midi_input_port: string | null;
+  lan_enabled: boolean;
+  lan_port: number;
+  theme: string;
+  global_eq: GlobalEqConfig;
+  midi_bindings: MidiBinding[];
+  last_rig_id: string | null;
+  last_setlist_id: string | null;
+}
+
+export interface LanInfoDto {
+  enabled: boolean;
+  port: number;
+  host_ip: string;
+  editor_url: string;
+  perform_url: string;
+  qr_perform_svg: string;
+  qr_editor_svg: string;
+}
+
+export interface TunerReading {
+  active: boolean;
+  frequency_hz: number;
+  note_name: string;
+  octave: number;
+  cents: number;
+  confidence: number;
+}
+
+export interface TelemetryFrame {
+  input_rms_db: number;
+  input_peak_db: number;
+  output_rms_db: number;
+  output_peak_db: number;
+  gate_open: boolean;
+  cpu_percent: number;
+  xruns: number;
+  sample_rate: number;
+  buffer_size: number;
+  latency_ms: number;
+  audio_running: boolean;
+  tuner: TunerReading;
+}
+
+export interface FullStateDto {
+  rig: Rig;
+  slot_runtimes: (SlotRuntimeDto | null)[];
+  rigs: RigSummaryDto[];
+  setlists: Setlist[];
+  active_setlist_id: string | null;
+  history: HistorySummaryDto;
+  config: AppConfig;
+  audio_devices: AudioDevices;
+  midi_ports: MidiPortInfo[];
+  midi_connected: string | null;
+  midi_learn_target: Record<string, unknown> | null;
+  last_midi: MidiEventMsg | null;
+  tuner_active: boolean;
+  test_tone: boolean;
+  active_scene: number | null;
+  lan: LanInfoDto;
+  eq_curve: [number, number][];
+}

@@ -1,0 +1,13 @@
+{
+  "name": "rigbuilder",
+  "private": true,
+  "scripts": {
+    "build:ui": "npm --prefix ui run build",
+    "build:rust": "cargo build --workspace",
+    "build": "npm run build:ui && npm run build:rust",
+    "tauri:dev": "cargo build --bin rig-scan && mkdir -p src-tauri/binaries && cp target/debug/rig-scan src-tauri/binaries/rig-scan-$(rustc -vV | awk '/host:/ {print $2}') && ./ui/node_modules/.bin/tauri dev",
+    "tauri:build": "npm run build:ui && cargo build --release --bin rig-scan && mkdir -p src-tauri/binaries && cp target/release/rig-scan src-tauri/binaries/rig-scan-$(rustc -vV | awk '/host:/ {print $2}') && ./ui/node_modules/.bin/tauri build",
+    "server": "npm run build:ui && cargo run --bin rig-server",
+    "test": "cargo test --workspace"
+  }
+}

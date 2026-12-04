@@ -1,0 +1,469 @@
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use parking_lot::Mutex;
+use rack::prelude::{PluginInfo, PluginInstance, PluginScanner, PluginType};
+use rig_core::{
+    ParameterDescriptor, PluginCategory, PluginDescriptor, PluginFormat, PluginPresetInfo,
+};
+use rig_dsp::{builtin_catalog, create_builtin, AudioProcessor};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use tracing::{info, warn};
+
+/// Converts a `rack::PluginInfo` into our persisted `PluginDescriptor`.
+fn to_descriptor(info: &PluginInfo, format: PluginFormat) -> PluginDescriptor {
+    let uid = format!("{}:{}", format.label().to_lowercase(), info.unique_id);
+    PluginDescriptor {
+        uid,
+        name: info.name.clone(),
+        manufacturer: info.manufacturer.clone(),
+        format,
+        category: PluginCategory::infer(&info.name, &info.manufacturer),
+        path: info.path.to_string_lossy().to_string(),
+        version: format!("{}", info.version),
+        is_instrument: info.plugin_type == PluginType::Instrument,
+        has_gui: cfg!(target_os = "macos") && matches!(format, PluginFormat::Au | PluginFormat::Vst3),
+        favorite: false,
+    }
+}
+
+/// Reconstructs a `rack::PluginInfo` from our cached `PluginDescriptor`.
+fn to_rack_info(desc: &PluginDescriptor) -> PluginInfo {
+    let raw_uid = desc
+        .uid
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or(&desc.uid)
+        .to_string();
+    let version = desc.version.parse::<u32>().unwrap_or(0);
+    let plugin_type = if desc.is_instrument {
+        PluginType::Instrument
+    } else {
+        PluginType::Effect
+    };
+    PluginInfo::new(
+        desc.name.clone(),
+        desc.manufacturer.clone(),
+        version,
+        plugin_type,
+        PathBuf::from(&desc.path),
+        raw_uid,
+    )
+}
+
+/// Scans all installed AU and VST3 plugins in the current process (also invoked by `rig-scan`).
+pub fn scan_in_process() -> Vec<PluginDescriptor> {
+    let mut out = Vec::new();
+
+    #[cfg(target_vendor = "apple")]
+    {
+        match rack::au::AudioUnitScanner::new() {
+            Ok(scanner) => match scanner.scan() {
+                Ok(list) => {
+                    info!("Scanned {} AudioUnit plugins", list.len());
+                    for p in &list {
+                        // Filter to audio effects, mixers, analyzers, and instruments (skip system format converters)
+                        if matches!(
+                            p.plugin_type,
+                            PluginType::Effect | PluginType::Instrument | PluginType::Mixer | PluginType::Analyzer
+                        ) {
+                            out.push(to_descriptor(p, PluginFormat::Au));
+                        }
+                    }
+                }
+                Err(e) => warn!("AudioUnit scan failed: {}", e),
+            },
+            Err(e) => warn!("AudioUnitScanner::new failed: {}", e),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        // rack::vst3 is compiled when rack's build.rs clones/finds the VST3 SDK.
+        scan_vst3_into(&mut out);
+    }
+
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.format.label().cmp(b.format.label()))
+    });
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn scan_vst3_into(out: &mut Vec<PluginDescriptor>) {
+    match rack::vst3::Vst3Scanner::new() {
+        Ok(scanner) => match scanner.scan() {
+            Ok(list) => {
+                info!("Scanned {} VST3 plugins", list.len());
+                for p in &list {
+                    out.push(to_descriptor(p, PluginFormat::Vst3));
+                }
+            }
+            Err(e) => warn!("VST3 scan failed: {}", e),
+        },
+        Err(e) => warn!("Vst3Scanner::new failed: {}", e),
+    }
+}
+
+/// Wrapper around an active AU or VST3 plugin instance implementing `rig_dsp::AudioProcessor`.
+pub struct HostedPlugin {
+    inner: HostedInner,
+    cached_params: Vec<ParameterDescriptor>,
+    #[cfg(target_vendor = "apple")]
+    au_gui: Arc<Mutex<Option<rack::au::AudioUnitGui>>>,
+    #[cfg(target_os = "macos")]
+    vst3_gui: Arc<Mutex<Option<rack::vst3::Vst3Gui>>>,
+}
+
+enum HostedInner {
+    #[cfg(target_vendor = "apple")]
+    Au(rack::au::AudioUnitPlugin),
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    Vst3(rack::vst3::Vst3Plugin),
+}
+
+impl HostedInner {
+    fn as_dyn(&self) -> &dyn PluginInstance {
+        match self {
+            #[cfg(target_vendor = "apple")]
+            HostedInner::Au(p) => p,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            HostedInner::Vst3(p) => p,
+        }
+    }
+
+    fn as_dyn_mut(&mut self) -> &mut dyn PluginInstance {
+        match self {
+            #[cfg(target_vendor = "apple")]
+            HostedInner::Au(p) => p,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            HostedInner::Vst3(p) => p,
+        }
+    }
+}
+
+impl HostedPlugin {
+    fn build_params(inner: &HostedInner) -> Vec<ParameterDescriptor> {
+        let p = inner.as_dyn();
+        let count = p.parameter_count().min(512);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            if let Ok(info) = p.parameter_info(i) {
+                let val = p.get_parameter(i).unwrap_or(info.default);
+                let is_toggle = (info.max - info.min - 1.0).abs() < 1e-3 && info.unit.is_empty();
+                out.push(ParameterDescriptor {
+                    index: i,
+                    name: info.name,
+                    min: info.min,
+                    max: info.max,
+                    default_value: info.default,
+                    value: val,
+                    unit: info.unit,
+                    is_toggle,
+                });
+            }
+        }
+        out
+    }
+}
+
+impl AudioProcessor for HostedPlugin {
+    fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
+        let res = self.inner.as_dyn_mut().process(
+            &[&in_l[..n], &in_r[..n]],
+            &mut [&mut out_l[..n], &mut out_r[..n]],
+            n,
+        );
+        if res.is_err() {
+            // Pass dry audio on transient plugin render error
+            out_l[..n].copy_from_slice(&in_l[..n]);
+            out_r[..n].copy_from_slice(&in_r[..n]);
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        if self.inner.as_dyn_mut().set_parameter(index, v).is_ok() {
+            if let Some(p) = self.cached_params.get_mut(index) {
+                p.value = v;
+            }
+        }
+    }
+
+    fn get_param(&self, index: usize) -> f32 {
+        self.inner
+            .as_dyn()
+            .get_parameter(index)
+            .unwrap_or_else(|_| self.cached_params.get(index).map(|p| p.value).unwrap_or(0.0))
+    }
+
+    fn parameters(&self) -> Vec<ParameterDescriptor> {
+        let p = self.inner.as_dyn();
+        self.cached_params
+            .iter()
+            .map(|d| {
+                let mut cloned = d.clone();
+                if let Ok(live) = p.get_parameter(d.index) {
+                    cloned.value = live;
+                }
+                cloned
+            })
+            .collect()
+    }
+
+    fn presets(&self) -> Vec<PluginPresetInfo> {
+        let p = self.inner.as_dyn();
+        let Ok(count) = p.preset_count() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(count.min(256));
+        for i in 0..count.min(256) {
+            if let Ok(pr) = p.preset_info(i) {
+                out.push(PluginPresetInfo {
+                    index: pr.index,
+                    name: pr.name,
+                    preset_number: pr.preset_number,
+                });
+            }
+        }
+        out
+    }
+
+    fn load_preset(&mut self, preset_number: i32) -> Result<()> {
+        self.inner
+            .as_dyn_mut()
+            .load_preset(preset_number)
+            .map_err(|e| anyhow!("Preset load failed: {}", e))?;
+        self.cached_params = Self::build_params(&self.inner);
+        Ok(())
+    }
+
+    fn get_state_b64(&self) -> Result<Option<String>> {
+        let bytes = self
+            .inner
+            .as_dyn()
+            .get_state()
+            .map_err(|e| anyhow!("get_state failed: {}", e))?;
+        if bytes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)))
+        }
+    }
+
+    fn set_state_b64(&mut self, b64: &str) -> Result<()> {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        self.inner
+            .as_dyn_mut()
+            .set_state(&bytes)
+            .map_err(|e| anyhow!("set_state failed: {}", e))?;
+        self.cached_params = Self::build_params(&self.inner);
+        Ok(())
+    }
+
+    fn supports_native_gui(&self) -> bool {
+        match self.inner {
+            #[cfg(target_vendor = "apple")]
+            HostedInner::Au(_) => true,
+            #[cfg(target_os = "macos")]
+            HostedInner::Vst3(_) => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
+    fn open_native_gui(&mut self, title: &str) -> Result<()> {
+        match &mut self.inner {
+            #[cfg(target_vendor = "apple")]
+            HostedInner::Au(au_plugin) => {
+                if let Some(ref gui) = *self.au_gui.lock() {
+                    gui.show_window(Some(title))
+                        .map_err(|e| anyhow!("show_window failed: {}", e))?;
+                    return Ok(());
+                }
+                let gui_slot = self.au_gui.clone();
+                let title_owned = title.to_string();
+                au_plugin.create_gui(move |res| {
+                    match res {
+                        Ok(gui) => {
+                            let _ = gui.show_window(Some(&title_owned));
+                            *gui_slot.lock() = Some(gui);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            warn!("AU GUI creation failed: {}", e);
+                            Err(e)
+                        }
+                    }
+                });
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            HostedInner::Vst3(vst3_plugin) => {
+                let mut slot = self.vst3_gui.lock();
+                if let Some(ref gui) = *slot {
+                    gui.show_window(Some(title))
+                        .map_err(|e| anyhow!("VST3 show_window failed: {}", e))?;
+                    return Ok(());
+                }
+                let gui = vst3_plugin
+                    .create_gui()
+                    .map_err(|e| anyhow!("VST3 create_gui failed: {}", e))?;
+                gui.show_window(Some(title))
+                    .map_err(|e| anyhow!("VST3 show_window failed: {}", e))?;
+                *slot = Some(gui);
+                Ok(())
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(anyhow!("Native plugin GUI windows are only supported on macOS")),
+        }
+    }
+
+    fn close_native_gui(&mut self) {
+        #[cfg(target_vendor = "apple")]
+        {
+            *self.au_gui.lock() = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            *self.vst3_gui.lock() = None;
+        }
+    }
+
+    fn reset(&mut self) {
+        let _ = self.inner.as_dyn_mut().reset();
+    }
+}
+
+/// Manages plugin discovery (with out-of-process `rig-scan`) and instantiation.
+pub struct PluginHost {
+    catalog: Mutex<Vec<PluginDescriptor>>,
+}
+
+impl PluginHost {
+    pub fn new(cached_external: Vec<PluginDescriptor>) -> Self {
+        let mut all = builtin_catalog();
+        all.extend(cached_external);
+        Self {
+            catalog: Mutex::new(all),
+        }
+    }
+
+    pub fn catalog(&self) -> Vec<PluginDescriptor> {
+        self.catalog.lock().clone()
+    }
+
+    /// Scans system AU and VST3 plugins in an isolated child process (`rig-scan`) when available.
+    pub fn rescan(&self) -> Result<Vec<PluginDescriptor>> {
+        let external = match Self::run_out_of_process_scan() {
+            Ok(list) => list,
+            Err(e) => {
+                warn!("Out-of-process rig-scan unavailable ({}), falling back to in-process scan", e);
+                scan_in_process()
+            }
+        };
+
+        let mut all = builtin_catalog();
+        all.extend(external.clone());
+        *self.catalog.lock() = all;
+        Ok(external)
+    }
+
+    fn run_out_of_process_scan() -> Result<Vec<PluginDescriptor>> {
+        // Look for `rig-scan` sibling binary next to current executable.
+        let exe = std::env::current_exe()?;
+        let sibling = exe
+            .parent()
+            .ok_or_else(|| anyhow!("No executable parent dir"))?
+            .join("rig-scan");
+        if !sibling.exists() {
+            return Err(anyhow!("rig-scan binary not found at {}", sibling.display()));
+        }
+        let output = Command::new(&sibling)
+            .output()
+            .with_context(|| format!("Failed to spawn {}", sibling.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!("rig-scan exited with {}: {}", output.status, stderr));
+        }
+        let list: Vec<PluginDescriptor> = serde_json::from_slice(&output.stdout)?;
+        Ok(list)
+    }
+
+    /// Instantiate a built-in DSP block, AU plugin, or VST3 plugin ready for real-time audio.
+    pub fn load_processor(
+        &self,
+        uid: &str,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Result<(PluginDescriptor, Box<dyn AudioProcessor>)> {
+        // 1. Built-in DSP?
+        if let Some(proc) = create_builtin(uid, sample_rate as f32) {
+            let desc = builtin_catalog()
+                .into_iter()
+                .find(|d| d.uid == uid)
+                .ok_or_else(|| anyhow!("Unknown built-in block {}", uid))?;
+            return Ok((desc, proc));
+        }
+
+        // 2. External AU / VST3 from catalog
+        let desc = self
+            .catalog
+            .lock()
+            .iter()
+            .find(|d| d.uid == uid)
+            .cloned()
+            .ok_or_else(|| anyhow!("Plugin '{}' not found in catalog. Try rescanning plugins.", uid))?;
+
+        let rack_info = to_rack_info(&desc);
+        let inner = match desc.format {
+            PluginFormat::Au => {
+                #[cfg(target_vendor = "apple")]
+                {
+                    let scanner = rack::au::AudioUnitScanner::new()
+                        .map_err(|e| anyhow!("AU scanner init failed: {}", e))?;
+                    let mut plugin = scanner
+                        .load(&rack_info)
+                        .map_err(|e| anyhow!("Failed to load AU '{}': {}", desc.name, e))?;
+                    plugin
+                        .initialize(sample_rate, max_block_size.max(512))
+                        .map_err(|e| anyhow!("Failed to initialize AU '{}': {}", desc.name, e))?;
+                    HostedInner::Au(plugin)
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    return Err(anyhow!("AudioUnit plugins are only supported on macOS"));
+                }
+            }
+            PluginFormat::Vst3 => {
+                let scanner = rack::vst3::Vst3Scanner::new()
+                    .map_err(|e| anyhow!("VST3 scanner init failed: {}", e))?;
+                let mut plugin = scanner
+                    .load(&rack_info)
+                    .map_err(|e| anyhow!("Failed to load VST3 '{}': {}", desc.name, e))?;
+                plugin
+                    .initialize(sample_rate, max_block_size.max(512))
+                    .map_err(|e| anyhow!("Failed to initialize VST3 '{}': {}", desc.name, e))?;
+                HostedInner::Vst3(plugin)
+            }
+            PluginFormat::Builtin => unreachable!(),
+        };
+
+        let cached_params = HostedPlugin::build_params(&inner);
+        let hosted = HostedPlugin {
+            inner,
+            cached_params,
+            #[cfg(target_vendor = "apple")]
+            au_gui: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            vst3_gui: Arc::new(Mutex::new(None)),
+        };
+
+        Ok((desc, Box::new(hosted)))
+    }
+}

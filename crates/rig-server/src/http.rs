@@ -1,0 +1,518 @@
+use crate::engine::{RigEngine, ServerEvent};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use rig_audio::AudioStreamConfig;
+use rig_core::{
+    FootswitchAssignment, GlobalEqConfig, InputConfig, MidiTarget, MixConfig, OutputConfig, Rig,
+    RoutingTopology, Setlist, SlotStrip,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::info;
+
+struct ApiError(anyhow::Error);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": self.0.to_string() })),
+        )
+            .into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+type ApiResult<T = Value> = Result<Json<T>, ApiError>;
+
+pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/api/state", get(get_state))
+        .route("/api/plugins", get(get_plugins))
+        .route("/api/plugins/rescan", post(rescan_plugins))
+        .route("/api/ir-files", get(get_ir_files))
+        .route("/api/rigs/load", post(load_rig))
+        .route("/api/rigs/save", post(save_rig))
+        .route("/api/rigs/save-as", post(save_rig_as))
+        .route("/api/rigs/new", post(new_rig))
+        .route("/api/rigs/rename", post(rename_rig))
+        .route("/api/rigs/delete", post(delete_rig))
+        .route("/api/rigs/step", post(step_rig))
+        .route("/api/rigs/import", post(import_rig))
+        .route("/api/rigs/color", post(set_rig_color))
+        .route("/api/rigs/tempo", post(set_tempo))
+        .route("/api/setlists/save", post(save_setlist))
+        .route("/api/setlists/delete", post(delete_setlist))
+        .route("/api/setlists/select", post(select_setlist))
+        .route("/api/chain/routing", post(set_routing))
+        .route("/api/chain/slot/load", post(load_slot_plugin))
+        .route("/api/chain/slot/remove", post(remove_slot))
+        .route("/api/chain/slot/move", post(move_slot))
+        .route("/api/chain/slot/lane", post(set_slot_lane))
+        .route("/api/chain/slot/add", post(add_slot))
+        .route("/api/chain/slot/bypass", post(set_slot_bypass))
+        .route("/api/chain/slot/param", post(set_slot_param))
+        .route("/api/chain/slot/strip", post(set_slot_strip))
+        .route("/api/chain/slot/pin", post(set_slot_pinned))
+        .route("/api/chain/slot/preset", post(load_slot_preset))
+        .route("/api/chain/slot/file", post(set_slot_file))
+        .route("/api/chain/slot/gui", post(open_slot_gui))
+        .route("/api/io/input", post(set_input))
+        .route("/api/io/mix", post(set_mix))
+        .route("/api/io/output", post(set_output))
+        .route("/api/io/global-eq", post(set_global_eq))
+        .route("/api/footswitches/save", post(set_footswitches))
+        .route("/api/footswitches/trigger", post(trigger_footswitch))
+        .route("/api/history/undo", post(undo))
+        .route("/api/history/redo", post(redo))
+        .route("/api/history/jump", post(jump_history))
+        .route("/api/history/compare", post(toggle_compare))
+        .route("/api/audio/devices", get(get_audio_devices))
+        .route("/api/audio/config", post(set_audio_config))
+        .route("/api/audio/stop", post(stop_audio))
+        .route("/api/audio/tuner", post(set_tuner))
+        .route("/api/audio/test-tone", post(set_test_tone))
+        .route("/api/midi/connect", post(connect_midi))
+        .route("/api/midi/learn/start", post(start_midi_learn))
+        .route("/api/midi/learn/cancel", post(cancel_midi_learn))
+        .route("/api/midi/binding/delete", post(delete_midi_binding))
+        .route("/api/config/theme", post(set_theme))
+        .route("/ws", get(ws_handler))
+        .with_state(engine);
+
+    let mut router = api.layer(CorsLayer::permissive());
+
+    if let Some(dir) = ui_dist_dir {
+        if dir.exists() {
+            let perform_html = dir.join("perform.html");
+            let index_html = dir.join("index.html");
+            router = router
+                .route_service("/perform", ServeFile::new(perform_html))
+                .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index_html)));
+        }
+    }
+
+    router
+}
+
+pub async fn serve(engine: Arc<RigEngine>, bind: SocketAddr, ui_dist_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    serve_with_listener(engine, listener, ui_dist_dir).await
+}
+
+pub async fn serve_with_listener(
+    engine: Arc<RigEngine>,
+    listener: tokio::net::TcpListener,
+    ui_dist_dir: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    // Spawn lightweight background poller for bidirectional AU/VST3 native window parameter sync.
+    let poll_eng = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(120));
+        loop {
+            tick.tick().await;
+            poll_eng.poll_external_plugin_params();
+        }
+    });
+
+    let addr = listener.local_addr()?;
+    let router = build_router(engine, ui_dist_dir);
+    info!("RigBuilder HTTP/WS server listening on http://{}", addr);
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+// ---- Handlers ----
+
+async fn get_state(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    Ok(Json(serde_json::to_value(eng.full_state())?))
+}
+
+async fn get_plugins(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    Ok(Json(serde_json::to_value(eng.catalog())?))
+}
+
+async fn rescan_plugins(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let eng_clone = eng.clone();
+    let list = tokio::task::spawn_blocking(move || eng_clone.rescan_plugins()).await??;
+    Ok(Json(serde_json::to_value(list)?))
+}
+
+async fn get_ir_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    Ok(Json(json!({ "files": eng.list_ir_files(), "dir": eng.storage.irs_dir() })))
+}
+
+#[derive(Deserialize)]
+struct IdReq { id: String }
+
+async fn load_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
+    eng.load_rig_by_id(&req.id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn save_rig(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.save_current_rig()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct NameReq { name: String }
+
+async fn save_rig_as(State(eng): State<Arc<RigEngine>>, Json(req): Json<NameReq>) -> ApiResult {
+    let rig = eng.save_rig_as(req.name)?;
+    Ok(Json(serde_json::to_value(rig)?))
+}
+
+async fn new_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<NameReq>) -> ApiResult {
+    let rig = eng.create_new_rig(req.name)?;
+    Ok(Json(serde_json::to_value(rig)?))
+}
+
+#[derive(Deserialize)]
+struct RenameReq { id: String, name: String }
+
+async fn rename_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<RenameReq>) -> ApiResult {
+    eng.rename_rig(&req.id, req.name)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
+    eng.delete_rig(&req.id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct StepReq { delta: isize }
+
+async fn step_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<StepReq>) -> ApiResult {
+    eng.step_rig(req.delta)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn import_rig(State(eng): State<Arc<RigEngine>>, Json(rig): Json<Rig>) -> ApiResult {
+    let saved = eng.import_rig(rig)?;
+    Ok(Json(serde_json::to_value(saved)?))
+}
+
+#[derive(Deserialize)]
+struct ColorReq { color: String }
+
+async fn set_rig_color(State(eng): State<Arc<RigEngine>>, Json(req): Json<ColorReq>) -> ApiResult {
+    eng.set_rig_color(req.color);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct TempoReq { bpm: f32 }
+
+async fn set_tempo(State(eng): State<Arc<RigEngine>>, Json(req): Json<TempoReq>) -> ApiResult {
+    eng.set_tempo(req.bpm);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn save_setlist(State(eng): State<Arc<RigEngine>>, Json(sl): Json<Setlist>) -> ApiResult {
+    let saved = eng.save_setlist(sl)?;
+    Ok(Json(serde_json::to_value(saved)?))
+}
+
+async fn delete_setlist(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
+    eng.delete_setlist(&req.id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct OptIdReq { id: Option<String> }
+
+async fn select_setlist(State(eng): State<Arc<RigEngine>>, Json(req): Json<OptIdReq>) -> ApiResult {
+    eng.select_setlist(req.id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RoutingReq { routing: RoutingTopology }
+
+async fn set_routing(State(eng): State<Arc<RigEngine>>, Json(req): Json<RoutingReq>) -> ApiResult {
+    eng.set_routing(req.routing);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LoadSlotReq {
+    slot: usize,
+    uid: String,
+    #[serde(default)]
+    lane: Option<u8>,
+}
+
+async fn load_slot_plugin(State(eng): State<Arc<RigEngine>>, Json(req): Json<LoadSlotReq>) -> ApiResult {
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || eng_clone.load_plugin_into_slot(req.slot, &req.uid, req.lane)).await??;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SlotReq { slot: usize }
+
+async fn remove_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {
+    eng.remove_slot(req.slot)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MoveSlotReq {
+    from: usize,
+    to: usize,
+    #[serde(default)]
+    lane: Option<u8>,
+}
+
+async fn move_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<MoveSlotReq>) -> ApiResult {
+    eng.move_slot(req.from, req.to, req.lane)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LaneReq { slot: usize, lane: u8 }
+
+async fn set_slot_lane(State(eng): State<Arc<RigEngine>>, Json(req): Json<LaneReq>) -> ApiResult {
+    eng.set_slot_lane(req.slot, req.lane)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct AddSlotReq {
+    #[serde(default)]
+    lane: Option<u8>,
+    #[serde(default)]
+    insert_at: Option<usize>,
+}
+
+async fn add_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<AddSlotReq>) -> ApiResult {
+    let idx = eng.add_slot(req.lane, req.insert_at)?;
+    Ok(Json(json!({ "ok": true, "slot": idx })))
+}
+
+#[derive(Deserialize)]
+struct BypassReq { slot: usize, enabled: bool }
+
+async fn set_slot_bypass(State(eng): State<Arc<RigEngine>>, Json(req): Json<BypassReq>) -> ApiResult {
+    eng.set_slot_enabled(req.slot, req.enabled)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ParamReq { slot: usize, param_index: usize, value: f32 }
+
+async fn set_slot_param(State(eng): State<Arc<RigEngine>>, Json(req): Json<ParamReq>) -> ApiResult {
+    eng.set_slot_param(req.slot, req.param_index, req.value)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct StripReq { slot: usize, strip: SlotStrip }
+
+async fn set_slot_strip(State(eng): State<Arc<RigEngine>>, Json(req): Json<StripReq>) -> ApiResult {
+    eng.set_slot_strip(req.slot, req.strip)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct PinReq { slot: usize, pinned_params: Vec<usize> }
+
+async fn set_slot_pinned(State(eng): State<Arc<RigEngine>>, Json(req): Json<PinReq>) -> ApiResult {
+    eng.set_slot_pinned(req.slot, req.pinned_params)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct PresetReq { slot: usize, preset_number: i32, preset_name: Option<String> }
+
+async fn load_slot_preset(State(eng): State<Arc<RigEngine>>, Json(req): Json<PresetReq>) -> ApiResult {
+    eng.load_slot_preset(req.slot, req.preset_number, req.preset_name)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct FileReq { slot: usize, path: String }
+
+async fn set_slot_file(State(eng): State<Arc<RigEngine>>, Json(req): Json<FileReq>) -> ApiResult {
+    eng.set_slot_file(req.slot, req.path)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn open_slot_gui(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {
+    eng.open_slot_gui(req.slot)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_input(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<InputConfig>) -> ApiResult {
+    eng.set_input(cfg);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_mix(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<MixConfig>) -> ApiResult {
+    eng.set_mix(cfg);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_output(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<OutputConfig>) -> ApiResult {
+    eng.set_output(cfg);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_global_eq(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<GlobalEqConfig>) -> ApiResult {
+    eng.set_global_eq(cfg);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct FootswitchesReq { footswitches: Vec<FootswitchAssignment> }
+
+async fn set_footswitches(State(eng): State<Arc<RigEngine>>, Json(req): Json<FootswitchesReq>) -> ApiResult {
+    eng.set_footswitches(req.footswitches);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct IndexReq { index: usize }
+
+async fn trigger_footswitch(State(eng): State<Arc<RigEngine>>, Json(req): Json<IndexReq>) -> ApiResult {
+    eng.trigger_footswitch(req.index);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn undo(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.undo();
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn redo(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.redo();
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn jump_history(State(eng): State<Arc<RigEngine>>, Json(req): Json<IndexReq>) -> ApiResult {
+    eng.jump_history(req.index);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn toggle_compare(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.toggle_compare();
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_audio_devices() -> ApiResult {
+    let devs = tokio::task::spawn_blocking(rig_audio::AudioEngine::list_devices).await?;
+    Ok(Json(serde_json::to_value(devs)?))
+}
+
+async fn set_audio_config(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<AudioStreamConfig>) -> ApiResult {
+    eng.reconfigure_audio(cfg)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn stop_audio(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.stop_audio()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ActiveReq { active: bool }
+
+async fn set_tuner(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
+    eng.set_tuner_active(req.active);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_test_tone(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
+    eng.set_test_tone(req.active);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MidiConnectReq { port: Option<String> }
+
+async fn connect_midi(State(eng): State<Arc<RigEngine>>, Json(req): Json<MidiConnectReq>) -> ApiResult {
+    eng.connect_midi(req.port)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MidiLearnReq { target: MidiTarget }
+
+async fn start_midi_learn(State(eng): State<Arc<RigEngine>>, Json(req): Json<MidiLearnReq>) -> ApiResult {
+    eng.start_midi_learn(req.target);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn cancel_midi_learn(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.cancel_midi_learn();
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_midi_binding(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
+    eng.delete_midi_binding(&req.id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ThemeReq { theme: String }
+
+async fn set_theme(State(eng): State<Arc<RigEngine>>, Json(req): Json<ThemeReq>) -> ApiResult {
+    eng.set_theme(req.theme);
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- WebSocket Live Stream ----
+
+async fn ws_handler(ws: WebSocketUpgrade, State(eng): State<Arc<RigEngine>>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, eng))
+}
+
+async fn handle_ws(socket: WebSocket, eng: Arc<RigEngine>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = eng.subscribe();
+    let mut meter_tick = tokio::time::interval(Duration::from_millis(45));
+
+    loop {
+        tokio::select! {
+            _ = meter_tick.tick() => {
+                let ev = ServerEvent::Telemetry(eng.telemetry());
+                if let Ok(txt) = serde_json::to_string(&ev) {
+                    if sender.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(ev) = rx.recv() => {
+                if let Ok(txt) = serde_json::to_string(&ev) {
+                    if sender.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            msg = receiver.next() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}

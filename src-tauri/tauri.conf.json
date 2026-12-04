@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RigBuilder",
+  "version": "0.1.0",
+  "identifier": "com.rigbuilder.app",
+  "build": {
+    "beforeDevCommand": "npm --prefix ui run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm --prefix ui run build",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "RigBuilder",
+        "width": 1380,
+        "height": 880,
+        "minWidth": 860,
+        "minHeight": 620,
+        "backgroundColor": "#0e0f11",
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "icon": [
+      "icons/icon.icns",
+      "icons/icon.png"
+    ],
+    "externalBin": [
+      "binaries/rig-scan"
+    ],
+    "resources": {
+      "../ui/dist": "ui"
+    }
+  }
+}

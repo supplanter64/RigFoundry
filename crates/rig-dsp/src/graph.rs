@@ -1,0 +1,840 @@
+use crate::biquad::{Biquad, BiquadMode};
+use crate::tuner::ChromaticTuner;
+use anyhow::Result;
+use parking_lot::Mutex;
+use rig_core::{
+    GlobalEqConfig, InputConfig, MixConfig, OutputConfig, ParameterDescriptor, PluginPresetInfo,
+    RoutingTopology, SlotStrip, TunerReading, DEFAULT_SLOTS, MAX_SLOTS,
+};
+use rtrb::Consumer;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Format-agnostic stereo audio processor implemented by both built-in DSP and AU/VST3 plugins.
+pub trait AudioProcessor: Send {
+    fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]);
+    fn set_param(&mut self, index: usize, value: f32);
+    fn get_param(&self, index: usize) -> f32;
+    fn parameters(&self) -> Vec<ParameterDescriptor>;
+    fn set_file(&mut self, _path: &str) -> Result<()> {
+        Ok(())
+    }
+    fn presets(&self) -> Vec<PluginPresetInfo> {
+        Vec::new()
+    }
+    fn load_preset(&mut self, _preset_number: i32) -> Result<()> {
+        Ok(())
+    }
+    fn get_state_b64(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn set_state_b64(&mut self, _b64: &str) -> Result<()> {
+        Ok(())
+    }
+    fn supports_native_gui(&self) -> bool {
+        false
+    }
+    /// Must be called on the OS main thread (macOS AppKit).
+    fn open_native_gui(&mut self, _title: &str) -> Result<()> {
+        anyhow::bail!("This block does not have a native plugin GUI")
+    }
+    /// Must be called on the OS main thread (macOS AppKit).
+    fn close_native_gui(&mut self) {}
+    fn reset(&mut self);
+}
+
+pub type SharedProcessor = Arc<Mutex<Box<dyn AudioProcessor>>>;
+
+/// Role of a slot inside the signal chain graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotRole {
+    Normal,
+    Split,
+    Mix,
+}
+
+impl SlotRole {
+    pub fn from_uid(uid: &str) -> Self {
+        match uid {
+            "builtin:split" => Self::Split,
+            "builtin:mix" => Self::Mix,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Commands pushed from the control thread to the real-time audio thread over a lock-free ring buffer.
+pub enum DspCommand {
+    SetSlotProcessor {
+        slot: usize,
+        processor: Option<SharedProcessor>,
+        role: SlotRole,
+        lane: u8,
+        enabled: bool,
+        strip: SlotStrip,
+        /// Initial routing/mixer parameters cached lock-free for Split/Mix roles.
+        routing_params: [f32; 5],
+    },
+    SetSlotEnabled {
+        slot: usize,
+        enabled: bool,
+    },
+    SetSlotLane {
+        slot: usize,
+        lane: u8,
+    },
+    SetSlotCount(usize),
+    SetSlotParam {
+        slot: usize,
+        param_index: usize,
+        value: f32,
+    },
+    SetSlotStrip {
+        slot: usize,
+        strip: SlotStrip,
+    },
+    SetRouting(RoutingTopology),
+    SetInput(InputConfig),
+    SetMix(MixConfig),
+    SetOutput(OutputConfig),
+    SetGlobalEq(GlobalEqConfig),
+    SetTunerActive(bool),
+    SwapSlots(usize, usize),
+    ResetAll,
+}
+
+/// Lock-free atomic telemetry updated on the audio thread and polled by the UI server at ~30 fps.
+pub struct SharedTelemetry {
+    in_rms: AtomicU32,
+    in_peak: AtomicU32,
+    out_rms: AtomicU32,
+    out_peak: AtomicU32,
+    gate_open: AtomicBool,
+    cpu_pct: AtomicU32,
+    xruns: AtomicU64,
+    tuner: Mutex<TunerReading>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub in_rms_db: f32,
+    pub in_peak_db: f32,
+    pub out_rms_db: f32,
+    pub out_peak_db: f32,
+    pub gate_open: bool,
+    pub cpu_percent: f32,
+    pub xruns: u64,
+    pub tuner: TunerReading,
+}
+
+impl Default for SharedTelemetry {
+    fn default() -> Self {
+        Self {
+            in_rms: AtomicU32::new((-96.0_f32).to_bits()),
+            in_peak: AtomicU32::new((-96.0_f32).to_bits()),
+            out_rms: AtomicU32::new((-96.0_f32).to_bits()),
+            out_peak: AtomicU32::new((-96.0_f32).to_bits()),
+            gate_open: AtomicBool::new(false),
+            cpu_pct: AtomicU32::new(0.0_f32.to_bits()),
+            xruns: AtomicU64::new(0),
+            tuner: Mutex::new(TunerReading::default()),
+        }
+    }
+}
+
+impl SharedTelemetry {
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            in_rms_db: f32::from_bits(self.in_rms.load(Ordering::Relaxed)),
+            in_peak_db: f32::from_bits(self.in_peak.load(Ordering::Relaxed)),
+            out_rms_db: f32::from_bits(self.out_rms.load(Ordering::Relaxed)),
+            out_peak_db: f32::from_bits(self.out_peak.load(Ordering::Relaxed)),
+            gate_open: self.gate_open.load(Ordering::Relaxed),
+            cpu_percent: f32::from_bits(self.cpu_pct.load(Ordering::Relaxed)),
+            xruns: self.xruns.load(Ordering::Relaxed),
+            tuner: self.tuner.lock().clone(),
+        }
+    }
+
+    fn store_meters(&self, in_rms: f32, in_peak: f32, out_rms: f32, out_peak: f32, gate_open: bool, cpu: f32) {
+        self.in_rms.store(in_rms.to_bits(), Ordering::Relaxed);
+        self.in_peak.store(in_peak.to_bits(), Ordering::Relaxed);
+        self.out_rms.store(out_rms.to_bits(), Ordering::Relaxed);
+        self.out_peak.store(out_peak.to_bits(), Ordering::Relaxed);
+        self.gate_open.store(gate_open, Ordering::Relaxed);
+        let prev = f32::from_bits(self.cpu_pct.load(Ordering::Relaxed));
+        let smooth = prev * 0.85 + cpu * 0.15;
+        self.cpu_pct.store(smooth.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn record_xrun(&self) {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct SlotRuntime {
+    processor: Option<SharedProcessor>,
+    role: SlotRole,
+    lane: u8,
+    enabled: bool,
+    /// Smoothed bypass crossfade factor (0.0 = bypassed, 1.0 = active).
+    bypass_mix: f32,
+    strip: SlotStrip,
+    /// Cached params for lock-free Split / Mix execution on the RT thread.
+    routing_params: [f32; 5],
+    /// Crossover LP/HP filters used when role == SlotRole::Split in Crossover mode.
+    xover_lp_l: Biquad,
+    xover_lp_r: Biquad,
+    xover_hp_l: Biquad,
+    xover_hp_r: Biquad,
+    hp_l: Biquad,
+    hp_r: Biquad,
+    lp_l: Biquad,
+    lp_r: Biquad,
+    mid_l: Biquad,
+    mid_r: Biquad,
+}
+
+impl SlotRuntime {
+    fn new(sr: f32) -> Self {
+        let mut s = Self {
+            processor: None,
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: false,
+            bypass_mix: 0.0,
+            strip: SlotStrip::default(),
+            routing_params: [0.0, 0.5, 0.082, 0.5, 0.0],
+            xover_lp_l: Biquad::default(),
+            xover_lp_r: Biquad::default(),
+            xover_hp_l: Biquad::default(),
+            xover_hp_r: Biquad::default(),
+            hp_l: Biquad::default(),
+            hp_r: Biquad::default(),
+            lp_l: Biquad::default(),
+            lp_r: Biquad::default(),
+            mid_l: Biquad::default(),
+            mid_r: Biquad::default(),
+        };
+        s.update_strip_eq(sr);
+        s.update_xover(sr);
+        s
+    }
+
+    fn update_xover(&mut self, sr: f32) {
+        let freq = 80.0 + self.routing_params[2].clamp(0.0, 1.0) * 3920.0;
+        self.xover_lp_l.set_params(BiquadMode::HighCut, sr, freq, 0.707, 0.0);
+        self.xover_lp_r.set_params(BiquadMode::HighCut, sr, freq, 0.707, 0.0);
+        self.xover_hp_l.set_params(BiquadMode::LowCut, sr, freq, 0.707, 0.0);
+        self.xover_hp_r.set_params(BiquadMode::LowCut, sr, freq, 0.707, 0.0);
+    }
+
+    fn update_strip_eq(&mut self, sr: f32) {
+        self.hp_l.set_params(BiquadMode::LowCut, sr, self.strip.low_cut_hz, 0.707, 0.0);
+        self.hp_r.set_params(BiquadMode::LowCut, sr, self.strip.low_cut_hz, 0.707, 0.0);
+        self.lp_l.set_params(BiquadMode::HighCut, sr, self.strip.high_cut_hz, 0.707, 0.0);
+        self.lp_r.set_params(BiquadMode::HighCut, sr, self.strip.high_cut_hz, 0.707, 0.0);
+        self.mid_l.set_params(BiquadMode::Peak, sr, self.strip.mid_freq_hz, self.strip.mid_q, self.strip.mid_gain_db);
+        self.mid_r.set_params(BiquadMode::Peak, sr, self.strip.mid_freq_hz, self.strip.mid_q, self.strip.mid_gain_db);
+    }
+}
+
+/// Real-time audio processing graph (owns pre-allocated scratch buffers; zero heap allocs in `process`).
+pub struct DspGraph {
+    sample_rate: f32,
+    max_block: usize,
+    routing: RoutingTopology,
+    input_cfg: InputConfig,
+    mix_cfg: MixConfig,
+    output_cfg: OutputConfig,
+    global_eq_cfg: GlobalEqConfig,
+    global_eq_l: [Biquad; 4],
+    global_eq_r: [Biquad; 4],
+    slots: Vec<SlotRuntime>,
+    active_slots: usize,
+    // Pre-allocated scratch buffers
+    a_l: Vec<f32>,
+    a_r: Vec<f32>,
+    b_l: Vec<f32>,
+    b_r: Vec<f32>,
+    wet_l: Vec<f32>,
+    wet_r: Vec<f32>,
+    // Gate envelope
+    gate_env: f32,
+    gate_gain: f32,
+    // Tuner
+    tuner: ChromaticTuner,
+    tuner_active: bool,
+    tuner_frames_accum: usize,
+    // Lock-free command channel & telemetry
+    cmd_rx: Consumer<DspCommand>,
+    telemetry: Arc<SharedTelemetry>,
+}
+
+impl DspGraph {
+    pub fn new(
+        sample_rate: f32,
+        max_block: usize,
+        cmd_rx: Consumer<DspCommand>,
+        telemetry: Arc<SharedTelemetry>,
+    ) -> Self {
+        let cap = max_block.max(2048);
+        let slots = (0..MAX_SLOTS).map(|_| SlotRuntime::new(sample_rate)).collect();
+        let mut g = Self {
+            sample_rate,
+            max_block: cap,
+            routing: RoutingTopology::Straight,
+            input_cfg: InputConfig::default(),
+            mix_cfg: MixConfig::default(),
+            output_cfg: OutputConfig::default(),
+            global_eq_cfg: GlobalEqConfig::default(),
+            global_eq_l: [Biquad::default(); 4],
+            global_eq_r: [Biquad::default(); 4],
+            slots,
+            active_slots: DEFAULT_SLOTS,
+            a_l: vec![0.0; cap],
+            a_r: vec![0.0; cap],
+            b_l: vec![0.0; cap],
+            b_r: vec![0.0; cap],
+            wet_l: vec![0.0; cap],
+            wet_r: vec![0.0; cap],
+            gate_env: 0.0,
+            gate_gain: 1.0,
+            tuner: ChromaticTuner::new(sample_rate),
+            tuner_active: false,
+            tuner_frames_accum: 0,
+            cmd_rx,
+            telemetry,
+        };
+        g.update_global_eq();
+        g
+    }
+
+    fn update_global_eq(&mut self) {
+        for (i, band) in self.global_eq_cfg.bands.iter().enumerate() {
+            let mode = BiquadMode::from_str(&band.mode);
+            self.global_eq_l[i].set_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+            self.global_eq_r[i].set_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.pop() {
+            match cmd {
+                DspCommand::SetSlotProcessor { slot, processor, role, lane, enabled, strip, routing_params } => {
+                    if let Some(s) = self.slots.get_mut(slot) {
+                        s.processor = processor;
+                        s.role = role;
+                        s.lane = lane;
+                        s.enabled = enabled;
+                        s.bypass_mix = if enabled { 1.0 } else { 0.0 };
+                        s.strip = strip;
+                        s.routing_params = routing_params;
+                        s.update_strip_eq(self.sample_rate);
+                        s.update_xover(self.sample_rate);
+                    }
+                }
+                DspCommand::SetSlotEnabled { slot, enabled } => {
+                    if let Some(s) = self.slots.get_mut(slot) {
+                        s.enabled = enabled;
+                    }
+                }
+                DspCommand::SetSlotLane { slot, lane } => {
+                    if let Some(s) = self.slots.get_mut(slot) {
+                        s.lane = lane;
+                    }
+                }
+                DspCommand::SetSlotCount(count) => {
+                    self.active_slots = count.clamp(DEFAULT_SLOTS, MAX_SLOTS);
+                }
+                DspCommand::SetSlotParam { slot, param_index, value } => {
+                    if let Some(s) = self.slots.get_mut(slot) {
+                        if param_index < s.routing_params.len() {
+                            s.routing_params[param_index] = value.clamp(0.0, 1.0);
+                            if s.role == SlotRole::Split && param_index == 2 {
+                                s.update_xover(self.sample_rate);
+                            }
+                        }
+                        if let Some(ref p) = s.processor {
+                            if let Some(mut guard) = p.try_lock() {
+                                guard.set_param(param_index, value);
+                            }
+                        }
+                    }
+                }
+                DspCommand::SetSlotStrip { slot, strip } => {
+                    if let Some(s) = self.slots.get_mut(slot) {
+                        s.strip = strip;
+                        s.update_strip_eq(self.sample_rate);
+                    }
+                }
+                DspCommand::SetRouting(r) => self.routing = r,
+                DspCommand::SetInput(c) => self.input_cfg = c,
+                DspCommand::SetMix(c) => self.mix_cfg = c,
+                DspCommand::SetOutput(c) => self.output_cfg = c,
+                DspCommand::SetGlobalEq(eq) => {
+                    self.global_eq_cfg = eq;
+                    self.update_global_eq();
+                }
+                DspCommand::SetTunerActive(active) => self.tuner_active = active,
+                DspCommand::SwapSlots(a, b) => {
+                    if a < self.slots.len() && b < self.slots.len() {
+                        self.slots.swap(a, b);
+                    }
+                }
+                DspCommand::ResetAll => {
+                    for s in &mut self.slots {
+                        if let Some(ref p) = s.processor {
+                            if let Some(mut guard) = p.try_lock() {
+                                guard.reset();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_slot(&mut self, slot_idx: usize, buf_l: &mut [f32], buf_r: &mut [f32], n: usize) {
+        let s = &mut self.slots[slot_idx];
+        let Some(ref proc_arc) = s.processor else {
+            return;
+        };
+
+        let target = if s.enabled { 1.0_f32 } else { 0.0_f32 };
+        if target == 0.0 && s.bypass_mix < 1e-4 {
+            s.bypass_mix = 0.0;
+            return;
+        }
+
+        // Wait-free try_lock: never blocks audio callback even if UI thread is saving plugin state or opening GUI.
+        let processed = if let Some(mut guard) = proc_arc.try_lock() {
+            guard.process(&buf_l[..n], &buf_r[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+            true
+        } else {
+            false
+        };
+
+        // 5 ms smooth ramp step for click-free bypass transitions
+        let ramp_step = 1.0 / (0.005 * self.sample_rate).max(1.0);
+
+        if !processed {
+            // Even if plugin lock was momentarily contended, keep advancing bypass ramp toward target.
+            if target == 0.0 {
+                s.bypass_mix = (s.bypass_mix - ramp_step * n as f32).max(0.0);
+            }
+            return;
+        }
+
+        let strip_mix = s.strip.mix.clamp(0.0, 1.0);
+        let trim = 10.0_f32.powf(s.strip.level_db / 20.0);
+        let pol_l = if s.strip.phase_l { -1.0_f32 } else { 1.0_f32 };
+        let pol_r = if s.strip.phase_r { -1.0_f32 } else { 1.0_f32 };
+        let eq_on = s.strip.eq_enabled;
+
+        for i in 0..n {
+            if s.bypass_mix < target {
+                s.bypass_mix = (s.bypass_mix + ramp_step).min(target);
+            } else if s.bypass_mix > target {
+                s.bypass_mix = (s.bypass_mix - ramp_step).max(target);
+            }
+
+            let mut wl = self.wet_l[i];
+            let mut wr = self.wet_r[i];
+            if eq_on {
+                wl = s.mid_l.process(s.lp_l.process(s.hp_l.process(wl)));
+                wr = s.mid_r.process(s.lp_r.process(s.hp_r.process(wr)));
+            }
+            wl = (wl * pol_l) * trim;
+            wr = (wr * pol_r) * trim;
+
+            let dry_l = buf_l[i];
+            let dry_r = buf_r[i];
+            let mixed_l = dry_l * (1.0 - strip_mix) + wl * strip_mix;
+            let mixed_r = dry_r * (1.0 - strip_mix) + wr * strip_mix;
+
+            let b = s.bypass_mix;
+            buf_l[i] = dry_l * (1.0 - b) + mixed_l * b;
+            buf_r[i] = dry_r * (1.0 - b) + mixed_r * b;
+        }
+    }
+
+    /// Process a stereo block in-place (planar slices of length `n <= max_block`).
+    pub fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
+        let t0 = Instant::now();
+        self.drain_commands();
+
+        let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len()).min(self.max_block);
+        if n == 0 {
+            return;
+        }
+
+        // 1. Input stage: gain, mono-to-stereo, input meters, tuner tap, noise gate
+        let in_gain = 10.0_f32.powf(self.input_cfg.gain_db / 20.0);
+        let mono = self.input_cfg.mono_to_stereo;
+        let gate_on = self.input_cfg.gate_enabled;
+        let gate_thresh = 10.0_f32.powf(self.input_cfg.gate_threshold_db / 20.0);
+        let gate_rel = (-1.0 / ((self.input_cfg.gate_release_ms * 0.001) * self.sample_rate).max(1.0)).exp();
+        let gate_atk = (-1.0 / (0.002 * self.sample_rate)).exp();
+
+        let mut in_sq = 0.0_f32;
+        let mut in_pk = 0.0_f32;
+        for i in 0..n {
+            let l = in_l[i] * in_gain;
+            let r = if mono { l } else { in_r[i] * in_gain };
+            let abs_m = l.abs().max(r.abs());
+            in_sq += l * l + r * r;
+            if abs_m > in_pk { in_pk = abs_m; }
+
+            // Noise gate envelope follower
+            if abs_m > self.gate_env {
+                self.gate_env = gate_atk * self.gate_env + (1.0 - gate_atk) * abs_m;
+            } else {
+                self.gate_env = gate_rel * self.gate_env + (1.0 - gate_rel) * abs_m;
+            }
+            let target_g = if !gate_on || self.gate_env >= gate_thresh { 1.0 } else { 0.0 };
+            let coeff = if target_g > self.gate_gain { 0.05 } else { 0.004 };
+            self.gate_gain += (target_g - self.gate_gain) * coeff;
+
+            self.a_l[i] = l * self.gate_gain;
+            self.a_r[i] = r * self.gate_gain;
+        }
+
+        // Feed tuner pre-gate raw signal from in_l
+        if self.tuner_active {
+            self.tuner.push_samples(&in_l[..n]);
+            self.tuner_frames_accum += n;
+            if self.tuner_frames_accum >= 1024 {
+                self.tuner_frames_accum = 0;
+                let reading = self.tuner.analyze(true);
+                if let Some(mut guard) = self.telemetry.tuner.try_lock() {
+                    *guard = reading;
+                }
+            }
+        }
+
+        // 2. Dynamic signal chain execution (Straight + Placeable Signal Splitter / Signal Mixer blocks)
+        let num_slots = self.active_slots.min(self.slots.len());
+        let mut in_split = false;
+
+        for slot in 0..num_slots {
+            let role = self.slots[slot].role;
+            let enabled = self.slots[slot].enabled;
+            let lane = self.slots[slot].lane;
+
+            match role {
+                SlotRole::Split => {
+                    if enabled {
+                        let mode_idx = (self.slots[slot].routing_params[0] * 3.0).round() as i32;
+                        let bal = self.slots[slot].routing_params[1].clamp(0.0, 1.0);
+                        match mode_idx {
+                            1 => {
+                                // A/B Balance (equal-power crossfade between Path A and Path B)
+                                let angle = bal * std::f32::consts::FRAC_PI_2;
+                                let ga = angle.cos();
+                                let gb = angle.sin();
+                                for i in 0..n {
+                                    let l = self.a_l[i];
+                                    let r = self.a_r[i];
+                                    self.a_l[i] = l * ga;
+                                    self.a_r[i] = r * ga;
+                                    self.b_l[i] = l * gb;
+                                    self.b_r[i] = r * gb;
+                                }
+                            }
+                            2 => {
+                                // Frequency Crossover (Low -> Path A, High -> Path B)
+                                let s = &mut self.slots[slot];
+                                for i in 0..n {
+                                    let l = self.a_l[i];
+                                    let r = self.a_r[i];
+                                    self.a_l[i] = s.xover_lp_l.process(l);
+                                    self.a_r[i] = s.xover_lp_r.process(r);
+                                    self.b_l[i] = s.xover_hp_l.process(l);
+                                    self.b_r[i] = s.xover_hp_r.process(r);
+                                }
+                            }
+                            3 => {
+                                // L/R Split (Left -> Path A stereo, Right -> Path B stereo)
+                                for i in 0..n {
+                                    let l = self.a_l[i];
+                                    let r = self.a_r[i];
+                                    self.a_l[i] = l;
+                                    self.a_r[i] = l;
+                                    self.b_l[i] = r;
+                                    self.b_r[i] = r;
+                                }
+                            }
+                            _ => {
+                                // Y-Split (identical stereo copy to both Path A and Path B)
+                                self.b_l[..n].copy_from_slice(&self.a_l[..n]);
+                                self.b_r[..n].copy_from_slice(&self.a_r[..n]);
+                            }
+                        }
+                        in_split = true;
+                    } else {
+                        // Bypassed splitter: pass Path A straight through, silence Path B
+                        in_split = false;
+                    }
+                }
+                SlotRole::Mix => {
+                    if in_split {
+                        if enabled {
+                            let rp = self.slots[slot].routing_params;
+                            let lvl_a_db = -48.0 + rp[0] * 54.0;
+                            let pan_a = rp[1] * 2.0 - 1.0;
+                            let lvl_b_db = -48.0 + rp[2] * 54.0;
+                            let pan_b = rp[3] * 2.0 - 1.0;
+                            let inv_b = if rp[4] >= 0.5 { -1.0_f32 } else { 1.0_f32 };
+
+                            let ga = if lvl_a_db <= -47.9 { 0.0 } else { 10.0_f32.powf(lvl_a_db / 20.0) };
+                            let gb = if lvl_b_db <= -47.9 { 0.0 } else { 10.0_f32.powf(lvl_b_db / 20.0) } * inv_b;
+                            let (pal, par) = pan_gains(pan_a);
+                            let (pbl, pbr) = pan_gains(pan_b);
+                            for i in 0..n {
+                                self.a_l[i] = self.a_l[i] * ga * pal + self.b_l[i] * gb * pbl;
+                                self.a_r[i] = self.a_r[i] * ga * par + self.b_r[i] * gb * pbr;
+                            }
+                        }
+                        // If Mixer is bypassed, Path A continues soloed cleanly.
+                        in_split = false;
+                    }
+                }
+                SlotRole::Normal => {
+                    if in_split && lane == 1 {
+                        self.process_slot_on_b(slot, n);
+                    } else {
+                        self.process_slot_on_a(slot, n);
+                    }
+                }
+            }
+        }
+
+        // If a Signal Splitter was placed without a Signal Mixer after it, auto-merge A + B at OUT
+        if in_split {
+            for i in 0..n {
+                self.a_l[i] = (self.a_l[i] + self.b_l[i]) * 0.7071;
+                self.a_r[i] = (self.a_r[i] + self.b_r[i]) * 0.7071;
+            }
+        }
+
+        // 3. Global 4-band EQ + Output stage + Limiter + Output meters
+        let eq_on = self.global_eq_cfg.enabled;
+        let eq_master = 10.0_f32.powf(self.global_eq_cfg.master_gain_db / 20.0);
+        let out_gain = 10.0_f32.powf(self.output_cfg.level_db / 20.0);
+        let (out_pl, out_pr) = pan_gains(self.output_cfg.pan);
+        let limiter = self.output_cfg.limiter_enabled;
+
+        let mut out_sq = 0.0_f32;
+        let mut out_pk = 0.0_f32;
+        for i in 0..n {
+            let mut l = self.a_l[i];
+            let mut r = self.a_r[i];
+
+            if eq_on {
+                for b in 0..4 {
+                    if self.global_eq_cfg.bands[b].enabled {
+                        l = self.global_eq_l[b].process(l);
+                        r = self.global_eq_r[b].process(r);
+                    }
+                }
+                l *= eq_master;
+                r *= eq_master;
+            }
+
+            l *= out_gain * out_pl;
+            r *= out_gain * out_pr;
+
+            // Mute output during active chromatic tuner if desired? Keep audible or subtle; let's soft-clip protect always.
+            if limiter {
+                if l.abs() > 0.92 { l = l.signum() * (0.92 + 0.08 * ((l.abs() - 0.92) / 0.08).tanh()); }
+                if r.abs() > 0.92 { r = r.signum() * (0.92 + 0.08 * ((r.abs() - 0.92) / 0.08).tanh()); }
+            }
+
+            // Guard against NaN/Inf from misbehaving third-party plugins!
+            if !l.is_finite() { l = 0.0; }
+            if !r.is_finite() { r = 0.0; }
+
+            out_l[i] = l;
+            out_r[i] = r;
+
+            out_sq += l * l + r * r;
+            let pk = l.abs().max(r.abs());
+            if pk > out_pk { out_pk = pk; }
+        }
+
+        // 4. Update lock-free telemetry
+        let in_rms_db = lin_to_db((in_sq / (2.0 * n as f32)).sqrt());
+        let in_pk_db = lin_to_db(in_pk);
+        let out_rms_db = lin_to_db((out_sq / (2.0 * n as f32)).sqrt());
+        let out_pk_db = lin_to_db(out_pk);
+        let budget_sec = n as f32 / self.sample_rate;
+        let cpu_pct = (t0.elapsed().as_secs_f32() / budget_sec * 100.0).clamp(0.0, 200.0);
+        self.telemetry.store_meters(in_rms_db, in_pk_db, out_rms_db, out_pk_db, self.gate_gain > 0.5, cpu_pct);
+    }
+
+    fn process_slot_on_a(&mut self, slot: usize, n: usize) {
+        let mut a_l = std::mem::take(&mut self.a_l);
+        let mut a_r = std::mem::take(&mut self.a_r);
+        self.process_slot(slot, &mut a_l, &mut a_r, n);
+        self.a_l = a_l;
+        self.a_r = a_r;
+    }
+
+    fn process_slot_on_b(&mut self, slot: usize, n: usize) {
+        let mut b_l = std::mem::take(&mut self.b_l);
+        let mut b_r = std::mem::take(&mut self.b_r);
+        self.process_slot(slot, &mut b_l, &mut b_r, n);
+        self.b_l = b_l;
+        self.b_r = b_r;
+    }
+}
+
+#[inline]
+fn lin_to_db(x: f32) -> f32 {
+    if x <= 1e-5 { -96.0 } else { (20.0 * x.log10()).clamp(-96.0, 12.0) }
+}
+
+#[inline]
+fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let angle = (p + 1.0) * 0.25 * std::f32::consts::PI;
+    (angle.cos() * std::f32::consts::SQRT_2, angle.sin() * std::f32::consts::SQRT_2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::create_builtin;
+
+    #[test]
+    fn test_graph_serial_and_split() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let telem = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 512, rx, telem.clone());
+
+        let od = Arc::new(Mutex::new(create_builtin("builtin:overdrive", 48000.0).unwrap()));
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 0,
+            processor: Some(od),
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        }).unwrap();
+        tx.push(DspCommand::SetInput(InputConfig { gate_enabled: false, ..InputConfig::default() })).unwrap();
+
+        let in_l = vec![0.25_f32; 256];
+        let in_r = vec![0.25_f32; 256];
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+
+        assert!(out_l.iter().all(|s| s.is_finite()));
+        assert!(out_l.iter().any(|s| s.abs() > 0.01));
+        let snap = telem.snapshot();
+        assert!(snap.out_rms_db > -60.0);
+    }
+
+    #[test]
+    fn test_placeable_split_and_mix_parallel_lanes() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let telem = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, telem);
+
+        tx.push(DspCommand::SetInput(InputConfig { gate_enabled: false, ..InputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig { limiter_enabled: false, ..OutputConfig::default() })).unwrap();
+
+        // Slot 0: Signal Splitter (Y-Split)
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 0,
+            processor: Some(Arc::new(Mutex::new(create_builtin("builtin:split", 48000.0).unwrap()))),
+            role: SlotRole::Split,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0, 0.5, 0.082, 0.0, 0.0],
+        }).unwrap();
+
+        // Slot 1 (Path A): Volume Pedal muted (0.0)
+        let mut vol_a = create_builtin("builtin:volume", 48000.0).unwrap();
+        vol_a.set_param(0, 0.0);
+        vol_a.reset();
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 1,
+            processor: Some(Arc::new(Mutex::new(vol_a))),
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        }).unwrap();
+
+        // Slot 2 (Path B): Boost (+7 dB)
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 2,
+            processor: Some(Arc::new(Mutex::new(create_builtin("builtin:boost", 48000.0).unwrap()))),
+            role: SlotRole::Normal,
+            lane: 1,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        }).unwrap();
+
+        // Slot 3: Signal Mixer (A = 0 dB, B = 0 dB, center pan)
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 3,
+            processor: Some(Arc::new(Mutex::new(create_builtin("builtin:mix", 48000.0).unwrap()))),
+            role: SlotRole::Mix,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [48.0 / 54.0, 0.5, 48.0 / 54.0, 0.5, 0.0],
+        }).unwrap();
+
+        let in_l = vec![0.1_f32; 256];
+        let in_r = vec![0.1_f32; 256];
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        // Even though Path A is muted, Path B carries boosted signal through the Mixer!
+        assert!(out_l[200] > 0.15, "expected Path B boosted signal through mixer, got {}", out_l[200]);
+    }
+
+    #[test]
+    fn test_slot_bypass_is_exact_dry_passthrough() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let telem = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, telem);
+
+        let boost = Arc::new(Mutex::new(create_builtin("builtin:boost", 48000.0).unwrap()));
+        tx.push(DspCommand::SetInput(InputConfig { gate_enabled: false, ..InputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig { limiter_enabled: false, ..OutputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 0,
+            processor: Some(boost),
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        }).unwrap();
+
+        let in_l = vec![0.1_f32; 256];
+        let in_r = vec![0.1_f32; 256];
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+
+        // Active: boost raises signal noticeably above 0.1
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert!(out_l[200] > 0.15, "expected boosted signal, got {}", out_l[200]);
+
+        // Bypass: after 5ms ramp (~240 samples), output equals dry 0.1 exactly
+        tx.push(DspCommand::SetSlotEnabled { slot: 0, enabled: false }).unwrap();
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert!((out_l[200] - 0.1).abs() < 1e-5, "expected exact dry 0.1 when bypassed, got {}", out_l[200]);
+    }
+}

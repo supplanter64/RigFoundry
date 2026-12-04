@@ -1,0 +1,906 @@
+import { apiPost, getAudioDevices, getIrFiles, getPlugins, rescanPlugins, showToast, type CaptureFileEntry } from "./api/client";
+import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
+import { escapeHtml } from "./knobs";
+import type {
+  FootswitchAssignment,
+  FullStateDto,
+  GlobalEqConfig,
+  PluginCategory,
+  PluginDescriptor,
+  PluginFormat,
+  SceneSlotState,
+} from "./types";
+
+function openModalShell(title: string, bodyBuilder: (body: HTMLElement, close: () => void) => void, wide = true) {
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal-box" style="${wide ? "" : "width:min(540px,95vw)"}">
+      <div class="modal-head">
+        <h3>${escapeHtml(title)}</h3>
+        <button type="button" class="btn" data-close>✕</button>
+      </div>
+      <div class="modal-body"></div>
+    </div>
+  `;
+  const close = () => backdrop.remove();
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) close();
+  });
+  backdrop.querySelector("[data-close]")?.addEventListener("click", close);
+  const body = backdrop.querySelector(".modal-body") as HTMLElement;
+  bodyBuilder(body, close);
+  document.body.appendChild(backdrop);
+  return close;
+}
+
+export function openPromptModal(
+  title: string,
+  opts: { label?: string; defaultValue?: string; placeholder?: string; confirmText?: string },
+  onSubmit: (value: string) => void | Promise<void>,
+) {
+  openModalShell(
+    title,
+    (body, close) => {
+      body.innerHTML = `
+        <form id="promptForm" style="display:flex;flex-direction:column;gap:12px">
+          ${opts.label ? `<span class="label-xs">${escapeHtml(opts.label)}</span>` : ""}
+          <input type="text" class="input-field" id="promptInput" value="${escapeHtml(opts.defaultValue || "")}" placeholder="${escapeHtml(opts.placeholder || "")}" autocomplete="off" />
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+            <button type="button" class="btn" data-cancel>Cancel</button>
+            <button type="submit" class="btn primary">${escapeHtml(opts.confirmText || "OK")}</button>
+          </div>
+        </form>
+      `;
+      const input = body.querySelector("#promptInput") as HTMLInputElement;
+      const form = body.querySelector("#promptForm") as HTMLFormElement;
+      body.querySelector("[data-cancel]")?.addEventListener("click", close);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") close();
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = input.value.trim();
+        if (!val) {
+          input.focus();
+          return;
+        }
+        close();
+        await onSubmit(val);
+      });
+      window.setTimeout(() => {
+        input.focus();
+        input.select();
+      }, 20);
+    },
+    false,
+  );
+}
+
+export function openConfirmModal(
+  title: string,
+  message: string,
+  opts: { confirmText?: string; danger?: boolean },
+  onConfirm: () => void | Promise<void>,
+) {
+  openModalShell(
+    title,
+    (body, close) => {
+      body.innerHTML = `
+        <div style="font-size:14px;line-height:1.45;color:var(--text)">${escapeHtml(message)}</div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+          <button type="button" class="btn" data-cancel>Cancel</button>
+          <button type="button" class="btn ${opts.danger ? "danger" : "primary"}" id="confirmOk">${escapeHtml(opts.confirmText || "Confirm")}</button>
+        </div>
+      `;
+      body.querySelector("[data-cancel]")?.addEventListener("click", close);
+      body.querySelector("#confirmOk")?.addEventListener("click", async () => {
+        close();
+        await onConfirm();
+      });
+    },
+    false,
+  );
+}
+
+// ---- 1. Plugin & Built-in Block Picker ----
+export async function openPluginPicker(slot: number, onLoaded: () => void, lane = 0) {
+  let catalog: PluginDescriptor[] = [];
+  try {
+    catalog = await getPlugins();
+  } catch {
+    catalog = [];
+  }
+
+  let fmtFilter: "all" | PluginFormat = "all";
+  let catFilter: "all" | PluginCategory = "all";
+  let query = "";
+
+  const laneLabel = lane === 1 ? " · Path B" : "";
+  openModalShell(`Choose Plugin or DSP Block — Slot ${slot + 1}${laneLabel}`, (body, close) => {
+    body.innerHTML = `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <div class="seg" data-fmt>
+          <button type="button" data-v="all" class="active">All</button>
+          <button type="button" data-v="au">AudioUnit (AU)</button>
+          <button type="button" data-v="vst3">VST3</button>
+          <button type="button" data-v="builtin">Built-in DSP</button>
+        </div>
+        <input type="search" class="input-field" data-q placeholder="Search plugins, amps, delays, manufacturers…" style="flex:1;min-width:200px" />
+        <button type="button" class="btn" data-rescan>↻ Rescan AU / VST3</button>
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap" data-cats></div>
+      <div class="label-xs" data-count></div>
+      <div class="plugin-list" data-list></div>
+    `;
+
+    const catsEl = body.querySelector("[data-cats]") as HTMLElement;
+    const listEl = body.querySelector("[data-list]") as HTMLElement;
+    const countEl = body.querySelector("[data-count]") as HTMLElement;
+    const qInput = body.querySelector("[data-q]") as HTMLInputElement;
+    const rescanBtn = body.querySelector("[data-rescan]") as HTMLButtonElement;
+
+    const allCats: ("all" | PluginCategory)[] = [
+      "all", "amp", "cab", "distortion", "dynamics", "eq", "modulation", "delay", "reverb", "pitch", "utility", "other",
+    ];
+
+    const renderCats = () => {
+      catsEl.innerHTML = allCats
+        .map((c) => `<button type="button" class="btn ${catFilter === c ? "primary" : ""}" style="padding:4px 9px;font-size:11px" data-cat="${c}">${c === "all" ? "All Categories" : CATEGORY_LABEL[c]}</button>`)
+        .join("");
+      catsEl.querySelectorAll("button").forEach((b) => {
+        b.addEventListener("click", () => {
+          catFilter = b.dataset.cat as "all" | PluginCategory;
+          renderCats();
+          renderList();
+        });
+      });
+    };
+
+    const renderList = () => {
+      const q = query.trim().toLowerCase();
+      const filtered = catalog.filter((p) => {
+        if (fmtFilter !== "all" && p.format !== fmtFilter) return false;
+        if (catFilter !== "all" && p.category !== catFilter) return false;
+        if (q && !`${p.name} ${p.manufacturer} ${p.category} ${p.format}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const auN = catalog.filter((p) => p.format === "au").length;
+      const vstN = catalog.filter((p) => p.format === "vst3").length;
+      countEl.textContent = `Showing ${filtered.length} of ${catalog.length} blocks (${auN} AU · ${vstN} VST3 · ${catalog.length - auN - vstN} Built-in)`;
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="empty-cta" style="grid-column:1/-1">
+          <div>No plugins match your filter.</div>
+          ${auN + vstN === 0 ? `<div style="font-size:12px">Click <strong>Rescan AU / VST3</strong> to discover installed macOS AudioUnits and VST3 plugins.</div>` : ""}
+        </div>`;
+        return;
+      }
+
+      listEl.innerHTML = filtered
+        .map((p) => `
+          <button type="button" class="plugin-card" data-uid="${escapeHtml(p.uid)}" style="--cat:${blockAccentColor(p.uid, p.category)}">
+            <span class="p-icon">${blockGlyphSvg(p.uid, p.category)}</span>
+            <span class="p-meta">
+              <div class="p-name">${escapeHtml(p.name)}</div>
+              <div class="p-sub">${escapeHtml(p.manufacturer)} · ${CATEGORY_LABEL[p.category]}</div>
+            </span>
+            <span class="pill ${p.format}">${p.format === "builtin" ? "DSP" : p.format.toUpperCase()}</span>
+          </button>
+        `)
+        .join("");
+
+      listEl.querySelectorAll<HTMLButtonElement>(".plugin-card").forEach((card) => {
+        card.addEventListener("click", async () => {
+          const uid = card.dataset.uid!;
+          card.disabled = true;
+          card.style.opacity = "0.6";
+          try {
+            await apiPost("/api/chain/slot/load", { slot, uid, lane });
+            close();
+            onLoaded();
+          } catch {
+            card.disabled = false;
+            card.style.opacity = "1";
+          }
+        });
+      });
+    };
+
+    body.querySelectorAll<HTMLButtonElement>("[data-fmt] button").forEach((b) => {
+      b.addEventListener("click", () => {
+        fmtFilter = b.dataset.v as "all" | PluginFormat;
+        body.querySelectorAll("[data-fmt] button").forEach((x) => x.classList.toggle("active", x === b));
+        renderList();
+      });
+    });
+
+    qInput.addEventListener("input", () => {
+      query = qInput.value;
+      renderList();
+    });
+
+    rescanBtn.addEventListener("click", async () => {
+      rescanBtn.disabled = true;
+      rescanBtn.textContent = "Scanning…";
+      try {
+        catalog = await rescanPlugins();
+        renderList();
+      } finally {
+        rescanBtn.disabled = false;
+        rescanBtn.textContent = "↻ Rescan AU / VST3";
+      }
+    });
+
+    renderCats();
+    renderList();
+    window.setTimeout(() => qInput.focus(), 30);
+  });
+}
+
+// ---- 2. Audio & Engine Settings Modal ----
+export function openAudioSettingsModal(initialState: FullStateDto) {
+  let devices = initialState.audio_devices;
+  const cfg = initialState.config;
+
+  openModalShell("Audio Interface & Engine Settings", (body, close) => {
+    const loadDevices = async (notify = false) => {
+      try {
+        devices = await getAudioDevices();
+        renderForm();
+        if (notify) showToast("Refreshed audio devices", true);
+      } catch {
+        // toast already shown
+      }
+    };
+
+    const renderForm = () => {
+      const inOpts = [
+        `<option value="">None (Disabled — Won't Touch Mic/Bluetooth)</option>`,
+        ...devices.inputs.map(
+          (d) => `<option value="${escapeHtml(d.name)}" ${cfg.input_device === d.name ? "selected" : ""}>${escapeHtml(d.name)} (${d.channels} ch)${d.is_default ? " [macOS default]" : ""}</option>`,
+        ),
+      ].join("");
+      const outOpts = [
+        `<option value="">None (Standby — Audio Stopped)</option>`,
+        ...devices.outputs.map(
+          (d) => `<option value="${escapeHtml(d.name)}" ${cfg.output_device === d.name ? "selected" : ""}>${escapeHtml(d.name)} (${d.channels} ch)${d.is_default ? " [macOS default]" : ""}</option>`,
+        ),
+      ].join("");
+
+      body.innerHTML = `
+        <div style="font-size:12px;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:9px 11px">
+          RigBuilder only opens the specific interfaces you choose here — it will never silently grab your macOS default microphone or Bluetooth headset.
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <label style="display:flex;flex-direction:column;gap:5px">
+            <span class="label-xs">Audio Input (Guitar Interface)</span>
+            <select class="select-field" id="audIn">${inOpts}</select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:5px">
+            <span class="label-xs">Audio Output (Monitors / Headphones)</span>
+            <select class="select-field" id="audOut">${outOpts}</select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:5px">
+            <span class="label-xs">Input Channel (Hi-Z Guitar)</span>
+            <select class="select-field" id="audCh">
+              ${[0, 1, 2, 3, 4, 5, 6, 7].map((c) => `<option value="${c}" ${cfg.input_channel === c ? "selected" : ""}>Input Ch ${c + 1}</option>`).join("")}
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:5px">
+            <span class="label-xs">Sample Rate</span>
+            <select class="select-field" id="audSr">
+              ${[44100, 48000, 88200, 96000].map((r) => `<option value="${r}" ${cfg.sample_rate === r ? "selected" : ""}>${(r / 1000).toFixed(1)} kHz</option>`).join("")}
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:5px">
+            <span class="label-xs">Buffer Size (Lower = Less Latency)</span>
+            <select class="select-field" id="audBs">
+              ${[32, 64, 128, 256, 512].map((b) => `<option value="${b}" ${cfg.buffer_size === b ? "selected" : ""}>${b} samples (~${((b * 2 / cfg.sample_rate) * 1000).toFixed(1)} ms)</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn" id="audRefresh">↻ Refresh Devices</button>
+            <button type="button" class="btn danger" id="audStop">Stop Audio</button>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn" data-cancel>Cancel</button>
+            <button type="button" class="btn primary" id="audApply">Apply &amp; Start Audio</button>
+          </div>
+        </div>
+      `;
+
+      body.querySelector("[data-cancel]")?.addEventListener("click", close);
+      body.querySelector("#audRefresh")?.addEventListener("click", () => loadDevices(true));
+      body.querySelector("#audStop")?.addEventListener("click", async () => {
+        await apiPost("/api/audio/stop");
+        close();
+      });
+      body.querySelector("#audApply")?.addEventListener("click", async () => {
+        const input_device = (body.querySelector("#audIn") as HTMLSelectElement).value || null;
+        const output_device = (body.querySelector("#audOut") as HTMLSelectElement).value || null;
+        const input_channel = parseInt((body.querySelector("#audCh") as HTMLSelectElement).value, 10);
+        const sample_rate = parseInt((body.querySelector("#audSr") as HTMLSelectElement).value, 10);
+        const buffer_size = parseInt((body.querySelector("#audBs") as HTMLSelectElement).value, 10);
+        await apiPost("/api/audio/config", { input_device, output_device, input_channel, sample_rate, buffer_size });
+        close();
+      });
+    };
+
+    renderForm();
+    loadDevices(false);
+  }, false);
+}
+
+// ---- 3. Global 4-Band Parametric EQ Modal ----
+export function openGlobalEqModal(state: FullStateDto) {
+  let eq: GlobalEqConfig = JSON.parse(JSON.stringify(state.config.global_eq));
+  const curve = state.eq_curve;
+
+  openModalShell("Global 4-Band Parametric EQ", (body) => {
+    const drawCurve = (pts: [number, number][]) => {
+      const w = 640, h = 140;
+      const fMin = Math.log(20), fMax = Math.log(20000);
+      const toX = (f: number) => ((Math.log(Math.max(20, f)) - fMin) / (fMax - fMin)) * w;
+      const toY = (db: number) => h / 2 - (db / 18) * (h * 0.44);
+      const d = pts.map(([f, db], i) => `${i === 0 ? "M" : "L"} ${toX(f).toFixed(1)} ${toY(db).toFixed(1)}`).join(" ");
+      const gridF = [50, 100, 250, 500, 1000, 2000, 5000, 10000];
+      return `
+        <svg class="eq-svg" viewBox="0 0 ${w} ${h}">
+          ${gridF.map((f) => `<line x1="${toX(f)}" y1="0" x2="${toX(f)}" y2="${h}" stroke="#1f2329" stroke-width="1"/>`).join("")}
+          <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="#343a44" stroke-width="1.2" stroke-dasharray="4 4"/>
+          <path d="${d}" fill="none" stroke="${eq.enabled ? "#3ddc97" : "#5b6068"}" stroke-width="2.5"/>
+        </svg>
+      `;
+    };
+
+    const pushEq = () => apiPost("/api/io/global-eq", eq).catch(() => {});
+
+    const render = () => {
+      body.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <button type="button" class="btn ${eq.enabled ? "primary" : ""}" id="eqToggle">${eq.enabled ? "Global EQ: ON" : "Global EQ: OFF"}</button>
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:12px">
+              <span class="label-xs">Master Gain</span>
+              <input type="range" id="eqMaster" min="-12" max="12" step="0.5" value="${eq.master_gain_db}" style="width:120px;accent-color:var(--accent)" />
+              <strong style="min-width:48px">${eq.master_gain_db.toFixed(1)} dB</strong>
+            </label>
+          </div>
+          <button type="button" class="btn" id="eqReset">Reset Flat</button>
+        </div>
+        ${drawCurve(curve)}
+        <div class="eq-bands-grid">
+          ${eq.bands
+            .map(
+              (b, i) => `
+              <div class="eq-band-card" data-band="${i}">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <strong style="font-size:12px">Band ${i + 1}</strong>
+                  <select class="select-field" data-f="mode" style="padding:3px 6px;font-size:11px">
+                    ${["low_shelf", "peak", "high_shelf", "low_cut", "high_cut"].map((m) => `<option value="${m}" ${b.mode === m ? "selected" : ""}>${m.replace("_", " ")}</option>`).join("")}
+                  </select>
+                </div>
+                <label style="font-size:11px;color:var(--muted)">Freq: <strong>${Math.round(b.freq_hz)} Hz</strong>
+                  <input type="range" data-f="freq_hz" min="30" max="16000" step="10" value="${b.freq_hz}" style="width:100%;accent-color:var(--accent)"/>
+                </label>
+                <label style="font-size:11px;color:var(--muted)">Gain: <strong>${b.gain_db.toFixed(1)} dB</strong>
+                  <input type="range" data-f="gain_db" min="-15" max="15" step="0.5" value="${b.gain_db}" style="width:100%;accent-color:var(--accent)"/>
+                </label>
+                <label style="font-size:11px;color:var(--muted)">Q: <strong>${b.q.toFixed(2)}</strong>
+                  <input type="range" data-f="q" min="0.3" max="6" step="0.05" value="${b.q}" style="width:100%;accent-color:var(--accent)"/>
+                </label>
+              </div>
+            `,
+            )
+            .join("")}
+        </div>
+      `;
+
+      body.querySelector("#eqToggle")?.addEventListener("click", () => {
+        eq.enabled = !eq.enabled;
+        pushEq();
+        render();
+      });
+      body.querySelector("#eqMaster")?.addEventListener("input", (e) => {
+        eq.master_gain_db = parseFloat((e.target as HTMLInputElement).value);
+        pushEq();
+      });
+      body.querySelector("#eqReset")?.addEventListener("click", () => {
+        eq.master_gain_db = 0;
+        eq.bands.forEach((b) => { b.gain_db = 0; });
+        pushEq();
+        render();
+      });
+      body.querySelectorAll<HTMLElement>("[data-band]").forEach((card) => {
+        const idx = parseInt(card.dataset.band!, 10);
+        card.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-f]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            const f = inp.dataset.f as "mode" | "freq_hz" | "gain_db" | "q";
+            if (f === "mode") eq.bands[idx].mode = inp.value;
+            else eq.bands[idx][f] = parseFloat(inp.value);
+            pushEq();
+            render();
+          });
+        });
+      });
+    };
+    render();
+  });
+}
+
+// ---- 4. Footswitches, Scenes & MIDI Learn Modal ----
+export function openAssignModal(state: FullStateDto) {
+  let switches: FootswitchAssignment[] = JSON.parse(JSON.stringify(state.rig.footswitches));
+  const palette = ["#3ddc97", "#3b82f6", "#f59e0b", "#ec4899", "#a855f7", "#ef4444", "#06b6d4"];
+
+  openModalShell("Footswitches, Scenes & MIDI Learn", (body) => {
+    const saveSwitches = () => apiPost("/api/footswitches/save", { footswitches: switches }).catch(() => {});
+
+    const render = () => {
+      const slotOpts = state.rig.slots
+        .map((s, i) => (s ? `<option value="${i}">Slot ${i + 1}: ${escapeHtml(s.name)}</option>` : ""))
+        .join("");
+
+      body.innerHTML = `
+        <div class="section-bar" style="margin-top:0">
+          <span class="section-title">Stage Footswitches &amp; Scenes (Shown in Perform Mode)</span>
+          <span class="label-xs">Keyboard 1–6 triggers pads in /perform</span>
+        </div>
+        <div class="fs-assign-grid">
+          ${switches
+            .map((fs, idx) => {
+              const sceneChips =
+                fs.mode === "scene"
+                  ? `<div class="scene-slot-chips">
+                      ${state.rig.slots
+                        .map((sl, si) => {
+                          if (!sl) return "";
+                          const st: SceneSlotState = fs.scene_slots[String(si)] || "no_change";
+                          const cls = st === "on" ? "on" : st === "off" ? "off" : "";
+                          return `<button type="button" class="scene-chip ${cls}" data-fs="${idx}" data-slot="${si}" title="Click to cycle: No Change → ON → OFF">${escapeHtml(sl.name)}: ${st === "no_change" ? "—" : st.toUpperCase()}</button>`;
+                        })
+                        .join("")}
+                    </div>`
+                  : "";
+
+              return `
+                <div class="fs-card" style="border-top:3px solid ${escapeHtml(fs.color)}">
+                  <div style="display:flex;gap:6px;align-items:center">
+                    <span class="pill">FS ${idx + 1}</span>
+                    <input class="input-field" data-fs-label="${idx}" value="${escapeHtml(fs.label)}" style="flex:1;padding:4px 8px;font-size:12px" />
+                    <select class="select-field" data-fs-color="${idx}" style="padding:4px;font-size:11px;width:64px">
+                      ${palette.map((c) => `<option value="${c}" ${fs.color === c ? "selected" : ""}>${c}</option>`).join("")}
+                    </select>
+                  </div>
+                  <div style="display:flex;gap:6px;align-items:center">
+                    <select class="select-field" data-fs-mode="${idx}" style="padding:5px 8px;font-size:12px">
+                      <option value="stomp" ${fs.mode === "stomp" ? "selected" : ""}>Stomp (Toggle Slot)</option>
+                      <option value="scene" ${fs.mode === "scene" ? "selected" : ""}>Scene (Multi-Slot)</option>
+                      <option value="none" ${fs.mode === "none" ? "selected" : ""}>Unassigned</option>
+                    </select>
+                    ${
+                      fs.mode === "stomp"
+                        ? `<select class="select-field" data-fs-target="${idx}" style="flex:1;padding:5px 8px;font-size:12px">
+                            <option value="">Choose slot…</option>${slotOpts}
+                          </select>`
+                        : ""
+                    }
+                  </div>
+                  ${sceneChips}
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+
+        <div class="strip-divider">
+          <div class="section-bar" style="margin-top:0">
+            <span class="section-title">Hardware MIDI Controller &amp; MIDI Learn</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <select class="select-field" id="midiPortSel" style="padding:5px 8px;font-size:12px">
+                <option value="">Disconnected</option>
+                ${state.midi_ports.map((p) => `<option value="${escapeHtml(p.name)}" ${state.midi_connected === p.name ? "selected" : ""}>${escapeHtml(p.name)}</option>`).join("")}
+              </select>
+              ${state.midi_learn_target ? `<button type="button" class="btn warn-pill" id="cancelLearn">Listening… Click to Cancel</button>` : ""}
+            </div>
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+            <button type="button" class="btn" data-learn='{"type":"rig_prev"}'>Learn: Prev Rig</button>
+            <button type="button" class="btn" data-learn='{"type":"rig_next"}'>Learn: Next Rig</button>
+            <button type="button" class="btn" data-learn='{"type":"tuner_toggle"}'>Learn: Tuner</button>
+            ${[0, 1, 2, 3, 4, 5].map((i) => `<button type="button" class="btn" data-learn='{"type":"footswitch","index":${i}}'>Learn: FS ${i + 1}</button>`).join("")}
+            <button type="button" class="btn" data-learn='{"type":"output_level","min_db":-24,"max_db":6}'>Learn: Master Vol Pedal</button>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:5px">
+            ${
+              state.config.midi_bindings.length === 0
+                ? `<div class="label-xs" style="padding:6px">No MIDI bindings yet. Click any "Learn" button above (or the "M" badge on any plugin knob) and step on your MIDI controller.</div>`
+                : state.config.midi_bindings
+                    .map(
+                      (b) => `<div class="midi-row">
+                        <span>${escapeHtml(b.label)}</span>
+                        <span class="pill">${escapeHtml(b.trigger.kind.toUpperCase())} Ch ${b.trigger.channel}</span>
+                        <button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" data-del-midi="${b.id}">Remove</button>
+                      </div>`,
+                    )
+                    .join("")
+            }
+          </div>
+        </div>
+      `;
+
+      // Sync target select values
+      switches.forEach((fs, idx) => {
+        const sel = body.querySelector<HTMLSelectElement>(`[data-fs-target="${idx}"]`);
+        if (sel && fs.target_slot !== null) sel.value = String(fs.target_slot);
+      });
+
+      body.querySelectorAll<HTMLInputElement>("[data-fs-label]").forEach((inp) => {
+        inp.addEventListener("change", () => {
+          switches[parseInt(inp.dataset.fsLabel!, 10)].label = inp.value;
+          saveSwitches();
+        });
+      });
+      body.querySelectorAll<HTMLSelectElement>("[data-fs-color]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          switches[parseInt(sel.dataset.fsColor!, 10)].color = sel.value;
+          saveSwitches();
+          render();
+        });
+      });
+      body.querySelectorAll<HTMLSelectElement>("[data-fs-mode]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          switches[parseInt(sel.dataset.fsMode!, 10)].mode = sel.value;
+          saveSwitches();
+          render();
+        });
+      });
+      body.querySelectorAll<HTMLSelectElement>("[data-fs-target]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          switches[parseInt(sel.dataset.fsTarget!, 10)].target_slot = sel.value === "" ? null : parseInt(sel.value, 10);
+          saveSwitches();
+        });
+      });
+      body.querySelectorAll<HTMLButtonElement>(".scene-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const fi = parseInt(chip.dataset.fs!, 10);
+          const si = chip.dataset.slot!;
+          const cur: SceneSlotState = switches[fi].scene_slots[si] || "no_change";
+          const next: SceneSlotState = cur === "no_change" ? "on" : cur === "on" ? "off" : "no_change";
+          switches[fi].scene_slots[si] = next;
+          saveSwitches();
+          render();
+        });
+      });
+
+      body.querySelector("#midiPortSel")?.addEventListener("change", async (e) => {
+        const val = (e.target as HTMLSelectElement).value;
+        await apiPost("/api/midi/connect", { port: val });
+        showToast(val ? `Connected MIDI: ${val}` : "MIDI disconnected", true);
+      });
+
+      body.querySelector("#cancelLearn")?.addEventListener("click", () => {
+        apiPost("/api/midi/learn/cancel");
+      });
+
+      body.querySelectorAll<HTMLButtonElement>("[data-learn]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const target = JSON.parse(b.dataset.learn!);
+          await apiPost("/api/midi/learn/start", { target });
+          showToast("MIDI Learn armed — move pedal or press footswitch…", true);
+        });
+      });
+
+      body.querySelectorAll<HTMLButtonElement>("[data-del-midi]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          await apiPost("/api/midi/binding/delete", { id: b.dataset.delMidi! });
+        });
+      });
+    };
+
+    render();
+  });
+}
+
+// ---- 5. Searchable NAM / IR Capture Browser Modal ----
+export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav", currentPath: string | null) {
+  let allFiles: CaptureFileEntry[] = [];
+  let defaultDir = "";
+  try {
+    const res = await getIrFiles();
+    allFiles = res.files.filter((f) => f.kind === kind);
+    defaultDir = res.dir;
+  } catch {
+    allFiles = [];
+  }
+
+  let query = "";
+  const title = kind === "nam" ? "Choose Neural Amp Modeler Capture (.nam)" : "Choose Cabinet Impulse Response (.wav)";
+
+  openModalShell(title, (body, close) => {
+    body.innerHTML = `
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="search" class="input-field" id="capQ" placeholder="Search ${allFiles.length} ${kind.toUpperCase()} files by amp or folder…" style="flex:1" />
+        ${currentPath ? `<button type="button" class="btn danger" id="capClear">Clear Capture</button>` : ""}
+      </div>
+      <div class="label-xs" id="capCount"></div>
+      <div class="plugin-list" id="capList"></div>
+    `;
+
+    const qEl = body.querySelector("#capQ") as HTMLInputElement;
+    const countEl = body.querySelector("#capCount") as HTMLElement;
+    const listEl = body.querySelector("#capList") as HTMLElement;
+
+    const renderList = () => {
+      const q = query.trim().toLowerCase();
+      const filtered = allFiles.filter((f) => !q || `${f.name} ${f.folder}`.toLowerCase().includes(q));
+      countEl.textContent = filtered.length > 0
+        ? `Showing ${filtered.length} of ${allFiles.length} .${kind} files`
+        : `No .${kind} files found. Drop files into ${defaultDir} (or paste a full path).`;
+
+      listEl.innerHTML = filtered
+        .slice(0, 150)
+        .map(
+          (f) => `<button type="button" class="plugin-card" data-path="${escapeHtml(f.path)}" style="--cat:${kind === "nam" ? "#ef4444" : "#f97316"};${f.path === currentPath ? "border-color:var(--accent)" : ""}">
+            <span class="p-meta">
+              <div class="p-name">${escapeHtml(f.name)}</div>
+              <div class="p-sub">${escapeHtml(f.folder)}</div>
+            </span>
+            <span class="pill builtin">${kind.toUpperCase()}</span>
+          </button>`,
+        )
+        .join("");
+
+      listEl.querySelectorAll<HTMLButtonElement>(".plugin-card").forEach((card) => {
+        card.addEventListener("click", async () => {
+          card.disabled = true;
+          try {
+            await apiPost("/api/chain/slot/file", { slot, path: card.dataset.path! });
+            showToast(`Loaded ${card.querySelector(".p-name")?.textContent}`, true);
+            close();
+          } finally {
+            card.disabled = false;
+          }
+        });
+      });
+    };
+
+    qEl.addEventListener("input", () => {
+      query = qEl.value;
+      renderList();
+    });
+
+    body.querySelector("#capClear")?.addEventListener("click", async () => {
+      await apiPost("/api/chain/slot/file", { slot, path: "" });
+      showToast("Cleared capture (using built-in model)", true);
+      close();
+    });
+
+    renderList();
+    window.setTimeout(() => qEl.focus(), 30);
+  });
+}
+
+// ---- 6. 3-Column Setlist Manager Modal (HeadRush Control style) ----
+export function openSetlistManagerModal(initialState: FullStateDto) {
+  let setlists = JSON.parse(JSON.stringify(initialState.setlists)) as FullStateDto["setlists"];
+  const rigs = initialState.rigs;
+  let activeSetlistId = initialState.active_setlist_id;
+  let selectedId: string | null =
+    (activeSetlistId && setlists.some((s) => s.id === activeSetlistId) ? activeSetlistId : null) ??
+    setlists[0]?.id ??
+    null;
+  let libQuery = "";
+
+  openModalShell("Setlist Manager", (body) => {
+    const getSelected = () => setlists.find((s) => s.id === selectedId) || null;
+
+    const persist = async (sl: FullStateDto["setlists"][number]) => {
+      const saved = await apiPost<FullStateDto["setlists"][number]>("/api/setlists/save", sl);
+      const idx = setlists.findIndex((x) => x.id === sl.id || x.id === saved.id);
+      if (idx >= 0) setlists[idx] = saved;
+      else setlists.push(saved);
+      selectedId = saved.id;
+      render();
+    };
+
+    const render = () => {
+      const sel = getSelected();
+      const q = libQuery.trim().toLowerCase();
+      const filteredRigs = rigs.filter((r) => !q || r.name.toLowerCase().includes(q));
+
+      body.innerHTML = `
+        <div class="sl-grid">
+          <div class="sl-col">
+            <div class="sl-col-head">
+              <span class="label-xs">Setlists (${setlists.length})</span>
+              <button type="button" class="btn primary" id="slNew" style="padding:4px 9px;font-size:12px">+ New</button>
+            </div>
+            <div class="sl-list">
+              ${
+                setlists.length === 0
+                  ? `<div class="label-xs" style="padding:10px">No setlists yet.</div>`
+                  : setlists
+                      .map(
+                        (sl) => `<div class="sl-item ${sl.id === selectedId ? "active" : ""}" data-sl-pick="${sl.id}">
+                          <div style="min-width:0;flex:1">
+                            <div style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(sl.name)}</div>
+                            <div style="font-size:11px;color:var(--muted)">${sl.rig_ids.length} rigs${sl.id === activeSetlistId ? " · Active" : ""}</div>
+                          </div>
+                        </div>`,
+                      )
+                      .join("")
+              }
+            </div>
+            ${
+              sel
+                ? `<div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--line)">
+                    <button type="button" class="btn ${sel.id === activeSetlistId ? "primary" : ""}" id="slUse" style="padding:5px 8px;font-size:11px;flex:1;justify-content:center">${sel.id === activeSetlistId ? "Active Setlist" : "Load Setlist"}</button>
+                    <button type="button" class="btn" id="slRename" style="padding:5px 8px;font-size:11px">Rename</button>
+                    <button type="button" class="btn danger" id="slDelete" style="padding:5px 8px;font-size:11px">Delete</button>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          <div class="sl-col">
+            <div class="sl-col-head">
+              <span class="label-xs">${sel ? `${escapeHtml(sel.name)} (${sel.rig_ids.length})` : "Select a setlist"}</span>
+            </div>
+            <div class="sl-list">
+              ${
+                !sel
+                  ? `<div class="label-xs" style="padding:10px">Create or pick a setlist on the left.</div>`
+                  : sel.rig_ids.length === 0
+                    ? `<div class="label-xs" style="padding:10px">Empty setlist — click + Add from the rig library →</div>`
+                    : sel.rig_ids
+                        .map((rid, idx) => {
+                          const rig = rigs.find((r) => r.id === rid);
+                          if (!rig) return "";
+                          return `<div class="sl-item">
+                            <span class="label-xs" style="width:18px;text-align:right">${idx + 1}</span>
+                            <span class="color-dot" style="width:10px;height:10px;background:${escapeHtml(rig.color)};color:${escapeHtml(rig.color)};flex:none"></span>
+                            <span style="flex:1;min-width:0;font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(rig.name)}</span>
+                            <button type="button" class="btn" data-up="${idx}" ${idx === 0 ? "disabled" : ""} style="padding:2px 6px;font-size:11px" title="Move up">↑</button>
+                            <button type="button" class="btn" data-dn="${idx}" ${idx === sel.rig_ids.length - 1 ? "disabled" : ""} style="padding:2px 6px;font-size:11px" title="Move down">↓</button>
+                            <button type="button" class="btn danger" data-rm="${idx}" style="padding:2px 6px;font-size:11px" title="Remove">×</button>
+                          </div>`;
+                        })
+                        .join("")
+              }
+            </div>
+          </div>
+
+          <div class="sl-col">
+            <div class="sl-col-head">
+              <span class="label-xs">Rig Library (${rigs.length})</span>
+            </div>
+            <input type="search" class="input-field" id="slLibQ" value="${escapeHtml(libQuery)}" placeholder="Search rigs to add…" style="padding:5px 8px;font-size:12px" />
+            <div class="sl-list">
+              ${filteredRigs
+                .map(
+                  (r) => `<div class="sl-item">
+                    <span class="color-dot" style="width:10px;height:10px;background:${escapeHtml(r.color)};color:${escapeHtml(r.color)};flex:none"></span>
+                    <span style="flex:1;min-width:0;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)}</span>
+                    <button type="button" class="btn" data-add-rig="${r.id}" ${sel ? "" : "disabled"} style="padding:3px 8px;font-size:11px">+ Add</button>
+                  </div>`,
+                )
+                .join("")}
+            </div>
+          </div>
+        </div>
+      `;
+
+      body.querySelectorAll<HTMLElement>("[data-sl-pick]").forEach((row) => {
+        row.addEventListener("click", () => {
+          selectedId = row.dataset.slPick!;
+          render();
+        });
+      });
+
+      body.querySelector("#slNew")?.addEventListener("click", () => {
+        openPromptModal(
+          "New Setlist",
+          { label: "Setlist name", defaultValue: "Live Set", confirmText: "Create" },
+          async (name) => {
+            await persist({ id: "", name, rig_ids: [] });
+            showToast(`Created setlist "${name}"`, true);
+          },
+        );
+      });
+
+      body.querySelector("#slUse")?.addEventListener("click", async () => {
+        if (!sel) return;
+        activeSetlistId = sel.id;
+        await apiPost("/api/setlists/select", { id: sel.id });
+        showToast(`Loaded setlist "${sel.name}"`, true);
+        render();
+      });
+
+      body.querySelector("#slRename")?.addEventListener("click", () => {
+        if (!sel) return;
+        openPromptModal(
+          "Rename Setlist",
+          { label: "Setlist name", defaultValue: sel.name, confirmText: "Rename" },
+          async (name) => {
+            sel.name = name;
+            await persist(sel);
+          },
+        );
+      });
+
+      body.querySelector("#slDelete")?.addEventListener("click", () => {
+        if (!sel) return;
+        openConfirmModal(
+          "Delete Setlist",
+          `Delete setlist "${sel.name}"? (Your rigs will not be deleted.)`,
+          { confirmText: "Delete", danger: true },
+          async () => {
+            await apiPost("/api/setlists/delete", { id: sel.id });
+            setlists = setlists.filter((x) => x.id !== sel.id);
+            if (activeSetlistId === sel.id) activeSetlistId = null;
+            selectedId = setlists[0]?.id ?? null;
+            render();
+          },
+        );
+      });
+
+      body.querySelectorAll<HTMLButtonElement>("[data-up]").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (!sel) return;
+          const idx = parseInt(b.dataset.up!, 10);
+          if (idx > 0) {
+            [sel.rig_ids[idx - 1], sel.rig_ids[idx]] = [sel.rig_ids[idx], sel.rig_ids[idx - 1]];
+            persist(sel);
+          }
+        });
+      });
+
+      body.querySelectorAll<HTMLButtonElement>("[data-dn]").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (!sel) return;
+          const idx = parseInt(b.dataset.dn!, 10);
+          if (idx + 1 < sel.rig_ids.length) {
+            [sel.rig_ids[idx + 1], sel.rig_ids[idx]] = [sel.rig_ids[idx], sel.rig_ids[idx + 1]];
+            persist(sel);
+          }
+        });
+      });
+
+      body.querySelectorAll<HTMLButtonElement>("[data-rm]").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (!sel) return;
+          const idx = parseInt(b.dataset.rm!, 10);
+          sel.rig_ids.splice(idx, 1);
+          persist(sel);
+        });
+      });
+
+      body.querySelectorAll<HTMLButtonElement>("[data-add-rig]").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (!sel) return;
+          sel.rig_ids.push(b.dataset.addRig!);
+          persist(sel);
+        });
+      });
+
+      const qInput = body.querySelector<HTMLInputElement>("#slLibQ");
+      qInput?.addEventListener("input", () => {
+        libQuery = qInput.value;
+        render();
+        const nextQ = body.querySelector<HTMLInputElement>("#slLibQ");
+        if (nextQ) {
+          nextQ.focus();
+          nextQ.setSelectionRange(nextQ.value.length, nextQ.value.length);
+        }
+      });
+    };
+
+    render();
+  });
+}

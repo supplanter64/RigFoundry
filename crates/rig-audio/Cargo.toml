@@ -1,0 +1,16 @@
+[package]
+name = "rig-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rig-core = { path = "../rig-core" }
+rig-dsp = { path = "../rig-dsp" }
+anyhow.workspace = true
+cpal = "0.15"
+midir = "0.10"
+parking_lot.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+tracing.workspace = true

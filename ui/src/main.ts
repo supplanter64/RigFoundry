@@ -1,0 +1,1111 @@
+import { apiPost, connectWs, getState, showToast } from "./api/client";
+import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
+import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
+import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, type KnobElement } from "./knobs";
+import { openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openGlobalEqModal, openPluginPicker, openPromptModal, openSetlistManagerModal } from "./modals";
+import { TunerOverlay } from "./tuner";
+import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
+
+const RIG_COLORS = ["#3ddc97", "#3b82f6", "#f59e0b", "#ef4444", "#ec4899", "#a855f7", "#06b6d4", "#84cc16"];
+
+let state: FullStateDto | null = null;
+let selected: ChainSelection = { kind: "slot", slot: 0 };
+let ctrlMode: "auto" | "knobs" | "sliders" = "auto";
+let paramQuery = "";
+let showAllParams = false;
+let drawerOpen = false;
+let openPop: null | "color" | "history" | "rigMenu" | "tempo" | "lan" = null;
+let wsConnected = false;
+let tapTimes: number[] = [];
+const tuner = new TunerOverlay();
+
+const app = document.getElementById("app") as HTMLElement;
+
+function effectiveCtrlMode(): "knobs" | "sliders" {
+  if (ctrlMode === "auto") return window.innerWidth < 680 ? "sliders" : "knobs";
+  return ctrlMode;
+}
+
+function applyTheme(theme: string) {
+  if (theme === "dark") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", theme);
+}
+
+function dbToMeterPct(db: number): number {
+  return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+}
+
+function updateTelemetryDom(t: TelemetryFrame) {
+  const inFill = document.getElementById("meterIn");
+  const outFill = document.getElementById("meterOut");
+  const gateLed = document.getElementById("gateLed");
+  const cpuEl = document.getElementById("cpuStat");
+  const connText = document.getElementById("connText");
+  if (inFill) inFill.style.width = `${dbToMeterPct(t.input_rms_db).toFixed(1)}%`;
+  if (outFill) outFill.style.width = `${dbToMeterPct(t.output_rms_db).toFixed(1)}%`;
+  if (gateLed) gateLed.classList.toggle("open", t.gate_open);
+  if (cpuEl) cpuEl.textContent = `${t.cpu_percent.toFixed(1)}% CPU · ${t.latency_ms.toFixed(1)} ms`;
+  if (connText) {
+    connText.textContent = t.audio_running
+      ? `Live · ${(t.sample_rate / 1000).toFixed(1)}k/${t.buffer_size}`
+      : "Audio Idle";
+  }
+  tuner.update(t.tuner);
+}
+
+async function refresh() {
+  try {
+    const next = await getState();
+    state = next;
+    applyTheme(next.config.theme || "dark");
+    // Ensure selected slot points to a valid block if initial slot is empty
+    if (selected.kind === "slot" && !next.rig.slots[selected.slot]) {
+      const firstPop = next.rig.slots.findIndex((s) => s !== null);
+      if (firstPop >= 0) selected = { kind: "slot", slot: firstPop };
+    }
+    render();
+  } catch (e) {
+    app.innerHTML = `<div class="empty-cta" style="margin-top:80px">
+      <h2>Connecting to RigBuilder Engine…</h2>
+      <div style="font-size:13px">${escapeHtml(String(e))}</div>
+      <button type="button" class="btn primary" onclick="location.reload()">Retry</button>
+    </div>`;
+  }
+}
+
+let pendingRefresh = false;
+let suppressEchoUntil = 0;
+let echoSyncTimer: number | null = null;
+
+function scheduleSyncWhenIdle(delayMs = 260) {
+  if (echoSyncTimer) window.clearTimeout(echoSyncTimer);
+  echoSyncTimer = window.setTimeout(() => {
+    echoSyncTimer = null;
+    if (pendingRefresh && !isAnyControlDragging()) {
+      pendingRefresh = false;
+      refresh();
+    }
+  }, delayMs);
+}
+
+onAllDragsEnded(() => {
+  if (pendingRefresh) {
+    scheduleSyncWhenIdle(70);
+  }
+});
+
+// True leading+trailing throttle so audio reacts continuously while dragging (never debounced!)
+function makeThrottle<T extends unknown[]>(fn: (...args: T) => void, intervalMs: number) {
+  let lastRun = 0;
+  let timer: number | null = null;
+  let latestArgs: T | null = null;
+
+  return (...args: T) => {
+    const now = performance.now();
+    suppressEchoUntil = now + 220;
+    latestArgs = args;
+    const remaining = intervalMs - (now - lastRun);
+    if (remaining <= 0) {
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      lastRun = now;
+      fn(...args);
+      latestArgs = null;
+    } else if (!timer) {
+      timer = window.setTimeout(() => {
+        timer = null;
+        lastRun = performance.now();
+        if (latestArgs) {
+          const a = latestArgs;
+          latestArgs = null;
+          suppressEchoUntil = lastRun + 220;
+          fn(...a);
+        }
+      }, remaining);
+    }
+  };
+}
+
+const sendParamNow = makeThrottle((slot: number, param_index: number, value: number) => {
+  apiPost("/api/chain/slot/param", { slot, param_index, value }).catch(() => {});
+}, 25);
+
+function sendParamThrottled(slot: number, param_index: number, value: number) {
+  if (state?.rig.slots[slot]) {
+    state.rig.slots[slot]!.params[String(param_index)] = value;
+  }
+  sendParamNow(slot, param_index, value);
+}
+
+const sendStripThrottled = makeThrottle((slot: number, strip: SlotBlock["strip"]) => {
+  if (state?.rig.slots[slot]) {
+    state.rig.slots[slot]!.strip = { ...strip };
+  }
+  apiPost("/api/chain/slot/strip", { slot, strip }).catch(() => {});
+}, 25);
+
+const sendIoThrottled = makeThrottle((endpoint: string, payload: unknown) => {
+  apiPost(endpoint, payload).catch(() => {});
+}, 25);
+
+function render() {
+  if (!state) return;
+  const s = state;
+  const rig = s.rig;
+  const activeSetlist = s.setlists.find((sl) => sl.id === s.active_setlist_id);
+  const themeLabel = s.config.theme === "contrast" ? "Contrast" : s.config.theme === "sunlight" ? "Sunlight" : "Dark";
+
+  app.innerHTML = `
+    <header class="topbar">
+      <div class="rig-head">
+        <button type="button" class="step-btn" id="prevRig" title="Previous rig (←)">‹</button>
+        <div class="pop-wrap">
+          <button type="button" class="color-dot-btn" id="colorBtn" title="Rig color tag">
+            <span class="color-dot" style="background:${escapeHtml(rig.color)};color:${escapeHtml(rig.color)}"></span>
+          </button>
+          <div class="popover left" id="colorPop" ${openPop === "color" ? "" : "hidden"} style="min-width:190px">
+            <div class="label-xs" style="margin-bottom:8px">Rig Color</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              ${RIG_COLORS.map((c) => `<button type="button" data-pick-color="${c}" style="width:24px;height:24px;border-radius:50%;border:2px solid ${c === rig.color ? "#fff" : "transparent"};background:${c};cursor:pointer"></button>`).join("")}
+            </div>
+          </div>
+        </div>
+
+        <button type="button" class="rig-pick" id="openDrawer" title="Open Rigs & Setlists">
+          <span class="label-xs">${escapeHtml(activeSetlist ? activeSetlist.name : "All Rigs")}</span>
+          <h1>${escapeHtml(rig.name)}</h1>
+        </button>
+        <button type="button" class="step-btn" id="nextRig" title="Next rig (→)">›</button>
+
+        ${s.history.dirty ? `<span class="dirty-badge">● edited</span>` : ""}
+
+        <div class="undo-group">
+          <button type="button" id="undoBtn" ${s.history.can_undo ? "" : "disabled"} title="Undo (⌘Z)">↶</button>
+          <button type="button" id="redoBtn" ${s.history.can_redo ? "" : "disabled"} title="Redo (⇧⌘Z)">↷</button>
+          <button type="button" id="compareBtn" class="${s.history.comparing_original ? "active" : ""}" ${s.history.dirty || s.history.comparing_original ? "" : "disabled"} title="A/B compare edited tone vs saved original">${s.history.comparing_original ? "Orig" : "A/B"}</button>
+          <div class="pop-wrap">
+            <button type="button" id="histBtn" title="Edit history">▾</button>
+            <div class="popover left" id="histPop" ${openPop === "history" ? "" : "hidden"} style="width:260px;max-height:300px;overflow-y:auto">
+              <div class="label-xs" style="margin-bottom:8px">Edit History (${s.history.entries.length})</div>
+              <div style="display:flex;flex-direction:column;gap:4px">
+                ${s.history.entries
+                  .slice()
+                  .reverse()
+                  .map(
+                    (e) => `<button type="button" class="btn ${e.is_current ? "primary" : ""}" style="justify-content:flex-start;font-size:12px;padding:5px 8px" data-jump="${e.index}">${escapeHtml(e.label)}</button>`,
+                  )
+                  .join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <button type="button" class="btn" id="saveRig">Save</button>
+        <button type="button" class="btn" id="saveRigAs">Save as…</button>
+
+        <div class="pop-wrap">
+          <button type="button" class="btn" id="rigMenuBtn" title="More rig actions">⋯</button>
+          <div class="popover left" id="rigMenuPop" ${openPop === "rigMenu" ? "" : "hidden"} style="min-width:195px;display:${openPop === "rigMenu" ? "flex" : "none"};flex-direction:column;gap:5px">
+            <button type="button" class="btn" id="actNewRig">+ New Rig</button>
+            <button type="button" class="btn" id="actRenameRig">Rename Rig…</button>
+            <button type="button" class="btn" id="actExportRig">Export Rig (.rig.json)</button>
+            <button type="button" class="btn" id="actImportRig">Import Rig (.json)…</button>
+            <button type="button" class="btn danger" id="actDeleteRig">Delete Rig…</button>
+          </div>
+          <input id="importRigFile" type="file" accept=".json,application/json" hidden />
+        </div>
+      </div>
+
+      <div class="top-right">
+        <a href="/perform" class="btn">Perform</a>
+        <button type="button" class="btn" id="assignBtn">Assign / MIDI</button>
+        <button type="button" class="btn ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn">${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}</button>
+        <button type="button" class="btn ${s.config.global_eq.enabled ? "active-pill" : ""}" id="eqBtn">EQ</button>
+        <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn">Tuner</button>
+
+        <div class="pop-wrap">
+          <button type="button" class="tempo-btn" id="tempoBtn" title="Tap tempo / BPM">
+            <span class="label-xs">Tempo</span>
+            <strong>${rig.tempo_bpm.toFixed(1)} BPM</strong>
+          </button>
+          <div class="popover" id="tempoPop" ${openPop === "tempo" ? "" : "hidden"} style="width:240px">
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <button type="button" class="btn primary" id="tapPad" style="justify-content:center;padding:14px;font-size:15px">TAP TEMPO</button>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="btn" id="bpmDec">−1</button>
+                <input type="number" class="input-field" id="bpmInput" min="30" max="260" step="0.5" value="${rig.tempo_bpm}" style="flex:1;text-align:center" />
+                <button type="button" class="btn" id="bpmInc">+1</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="pop-wrap">
+          <button type="button" class="conn-pill ${wsConnected ? "" : "off"}" id="lanBtn" title="Audio engine & LAN iPad remote">
+            <span class="dot"></span>
+            <span id="connText">Live</span>
+          </button>
+          <div class="popover" id="lanPop" ${openPop === "lan" ? "" : "hidden"} style="width:330px">
+            <div style="display:flex;flex-direction:column;gap:12px">
+              <div class="label-xs">iPad / Phone LAN Remote (Perform Mode)</div>
+              <div style="display:grid;grid-template-columns:132px 1fr;gap:12px;align-items:center">
+                <div class="qr-box">${s.lan.qr_perform_svg}</div>
+                <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+                  <div style="font-size:12px;color:var(--muted)">Scan on your iPad or phone on the same Wi-Fi:</div>
+                  <a href="${escapeHtml(s.lan.perform_url)}" target="_blank" style="color:var(--accent);font-size:12px;word-break:break-all">${escapeHtml(s.lan.perform_url)}</a>
+                  <button type="button" class="btn" id="copyLanUrl" style="font-size:12px;padding:5px 8px">Copy URL</button>
+                </div>
+              </div>
+              <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:12px">
+                <span style="color:var(--muted)">Built-in Test Pluck</span>
+                <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px">${s.test_tone ? "Stop Test Tone" : "Play Test Guitar"}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="editor-main">
+      <section class="panel">
+        <div class="chain-tools">
+          <div class="meter-strip">
+            <span class="meter-bar-wrap">IN <span class="meter-track"><span class="meter-fill" id="meterIn"></span></span></span>
+            <span class="meter-bar-wrap">GATE <span class="gate-led" id="gateLed"></span></span>
+            <span class="meter-bar-wrap">OUT <span class="meter-track"><span class="meter-fill" id="meterOut"></span></span></span>
+            <span id="cpuStat">0.0% CPU</span>
+          </div>
+
+          <span class="label-xs" style="opacity:.75">Drag blocks to reorder · Click LED or double-click to bypass</span>
+          <span class="spacer"></span>
+
+          <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone" title="Audition your chain with a built-in plucked guitar tone">${s.test_tone ? "■ Test Guitar" : "▶ Test Guitar"}</button>
+
+          <div class="seg" id="ctrlSeg">
+            <button type="button" data-cm="auto" class="${ctrlMode === "auto" ? "active" : ""}">Auto</button>
+            <button type="button" data-cm="knobs" class="${ctrlMode === "knobs" ? "active" : ""}">Knobs</button>
+            <button type="button" data-cm="sliders" class="${ctrlMode === "sliders" ? "active" : ""}">Sliders</button>
+          </div>
+          <button type="button" class="btn" id="themeBtn">◐ ${themeLabel}</button>
+        </div>
+
+        <div class="chain-scroll" id="chainScroll">
+          <div id="chainHost"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="blockEditor"></section>
+    </main>
+
+    ${drawerOpen ? renderDrawerHtml(s) : ""}
+  `;
+
+  // Smooth mouse-wheel horizontal scrolling over the signal chain
+  const chainScroll = document.getElementById("chainScroll");
+  chainScroll?.addEventListener(
+    "wheel",
+    (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && chainScroll.scrollWidth > chainScroll.clientWidth) {
+        e.preventDefault();
+        chainScroll.scrollLeft += e.deltaY;
+      }
+    },
+    { passive: false },
+  );
+
+  // Render SVG signal chain
+  const chainHost = document.getElementById("chainHost") as HTMLElement;
+  renderSignalChain(chainHost, rig, selected, {
+    onSelect: (sel) => {
+      selected = sel;
+      paramQuery = "";
+      showAllParams = false;
+      render();
+    },
+    onToggleBypass: (slot, nextEnabled) => {
+      if (state?.rig.slots[slot]) {
+        state.rig.slots[slot]!.enabled = nextEnabled;
+        render();
+      }
+      apiPost("/api/chain/slot/bypass", { slot, enabled: nextEnabled });
+    },
+    onMoveSlot: (from, to, targetLane) => {
+      selected = { kind: "slot", slot: to };
+      if (state) {
+        if (from !== to) {
+          const tmp = state.rig.slots[from];
+          state.rig.slots[from] = state.rig.slots[to];
+          state.rig.slots[to] = tmp;
+        }
+        if (targetLane !== undefined && state.rig.slots[to]) {
+          state.rig.slots[to]!.lane = targetLane;
+        }
+        render();
+      }
+      apiPost("/api/chain/slot/move", { from, to, lane: targetLane });
+    },
+    onEmptySlotClick: (slot, lane) => {
+      selected = { kind: "slot", slot };
+      openPluginPicker(slot, () => refresh(), lane);
+    },
+    onInsertInSplit: async (insertAt, lane) => {
+      const res = await apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/add", { insert_at: insertAt, lane });
+      selected = { kind: "slot", slot: res.slot };
+      openPluginPicker(res.slot, () => refresh(), lane);
+    },
+    onAddSlot: () => {
+      apiPost("/api/chain/slot/add", {});
+    },
+  });
+
+  // Render Block / IO Editor panel
+  renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);
+
+  wireHeaderEvents(s);
+}
+
+function renderDrawerHtml(s: FullStateDto): string {
+  const activeSl = s.setlists.find((x) => x.id === s.active_setlist_id);
+  const rigList = activeSl
+    ? activeSl.rig_ids.map((id) => s.rigs.find((r) => r.id === id)).filter((x): x is NonNullable<typeof x> => !!x)
+    : s.rigs;
+
+  return `
+    <div class="scrim" id="drawerScrim"></div>
+    <aside class="drawer">
+      <div style="display:flex;gap:8px;align-items:center">
+        <select class="select-field" id="setlistSel" style="flex:1">
+          <option value="">All Rigs (${s.rigs.length})</option>
+          ${s.setlists.map((sl) => `<option value="${sl.id}" ${s.active_setlist_id === sl.id ? "selected" : ""}>${escapeHtml(sl.name)} (${sl.rig_ids.length})</option>`).join("")}
+        </select>
+        <button type="button" class="btn" id="manageSetlistsBtn" title="Create, rename, delete, and reorder setlists">Manage</button>
+        <button type="button" class="btn" id="closeDrawer">✕</button>
+      </div>
+      <input type="search" class="input-field" id="rigSearch" placeholder="Filter rigs…" />
+      <ol class="rig-list" id="rigListEl">
+        ${rigList
+          .map(
+            (r) => `<li class="rig-row ${r.id === s.rig.id ? "current" : ""}" data-rig-id="${r.id}">
+              <span class="color-dot" style="background:${escapeHtml(r.color)};color:${escapeHtml(r.color)}"></span>
+              <div style="flex:1;min-width:0">
+                <div style="font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)}</div>
+                <div style="font-size:11px;color:var(--muted)">${r.slot_count} blocks · ${r.tempo_bpm.toFixed(0)} BPM</div>
+              </div>
+            </li>`,
+          )
+          .join("")}
+      </ol>
+      <div style="display:flex;gap:8px">
+        <button type="button" class="btn primary" id="drawerNewRig" style="flex:1;justify-content:center">+ New Rig</button>
+      </div>
+    </aside>
+  `;
+}
+
+function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
+  const mode = effectiveCtrlMode();
+  const rig = s.rig;
+
+  if (selected.kind === "in") {
+    const inp = { ...rig.input };
+    el.innerHTML = `
+      <div class="ed-head">
+        <div class="ed-title">
+          <div class="ed-icon" style="--cat:#3ddc97">IN</div>
+          <div><h2>Rig Input &amp; Noise Gate</h2><div class="ed-sub">Hi-Z Guitar Pre-Processing</div></div>
+        </div>
+        <div class="ed-actions">
+          <button type="button" class="btn ${inp.mono_to_stereo ? "primary" : ""}" id="inMonoBtn">Mono → Stereo: ${inp.mono_to_stereo ? "ON" : "OFF"}</button>
+          <button type="button" class="btn on-btn ${inp.gate_enabled ? "is-on" : "is-off"}" id="inGateBtn">Gate: ${inp.gate_enabled ? "ON" : "OFF"}</button>
+        </div>
+      </div>
+      <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="inKnobs"></div>
+    `;
+    const grid = el.querySelector("#inKnobs") as HTMLElement;
+    const push = () => sendIoThrottled("/api/io/input", inp);
+    grid.appendChild(createKnobControl({
+      label: "Input Gain",
+      norm: (inp.gain_db + 18) / 36,
+      defaultNorm: 0.5,
+      formatValue: (n) => `${(-18 + n * 36).toFixed(1)} dB`,
+      mode,
+      onChange: (n) => { inp.gain_db = -18 + n * 36; push(); },
+    }));
+    grid.appendChild(createKnobControl({
+      label: "Gate Thresh",
+      norm: (inp.gate_threshold_db + 90) / 80,
+      defaultNorm: (-58 + 90) / 80,
+      formatValue: (n) => `${(-90 + n * 80).toFixed(0)} dB`,
+      mode,
+      onChange: (n) => { inp.gate_threshold_db = -90 + n * 80; push(); },
+    }));
+    grid.appendChild(createKnobControl({
+      label: "Gate Release",
+      norm: (inp.gate_release_ms - 10) / 490,
+      defaultNorm: 70 / 490,
+      formatValue: (n) => `${Math.round(10 + n * 490)} ms`,
+      mode,
+      onChange: (n) => { inp.gate_release_ms = 10 + n * 490; push(); },
+    }));
+    el.querySelector("#inMonoBtn")?.addEventListener("click", () => {
+      inp.mono_to_stereo = !inp.mono_to_stereo;
+      apiPost("/api/io/input", inp);
+    });
+    el.querySelector("#inGateBtn")?.addEventListener("click", () => {
+      inp.gate_enabled = !inp.gate_enabled;
+      apiPost("/api/io/input", inp);
+    });
+    return;
+  }
+
+  if (selected.kind === "mix") {
+    const mix = { ...rig.mix };
+    el.innerHTML = `
+      <div class="ed-head">
+        <div class="ed-title">
+          <div class="ed-icon" style="--cat:#3b82f6">MIX</div>
+          <div><h2>Parallel Path Mixer</h2><div class="ed-sub">Balances Split Path A &amp; Path B</div></div>
+        </div>
+        <div class="ed-actions">
+          <button type="button" class="btn ${mix.invert_b ? "warn-pill" : ""}" id="mixInvB">Phase B Invert: ${mix.invert_b ? "ON" : "OFF"}</button>
+        </div>
+      </div>
+      <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="mixKnobs"></div>
+    `;
+    const grid = el.querySelector("#mixKnobs") as HTMLElement;
+    const push = () => sendIoThrottled("/api/io/mix", mix);
+    grid.appendChild(createKnobControl({
+      label: "Path A Level",
+      norm: (mix.level_a_db + 48) / 54,
+      defaultNorm: 48 / 54,
+      formatValue: (n) => `${(-48 + n * 54).toFixed(1)} dB`,
+      mode,
+      onChange: (n) => { mix.level_a_db = -48 + n * 54; push(); },
+    }));
+    grid.appendChild(createKnobControl({
+      label: "Path A Pan",
+      norm: (mix.pan_a + 1) / 2,
+      defaultNorm: 0.5,
+      formatValue: (n) => { const p = Math.round((n * 2 - 1) * 100); return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`; },
+      mode,
+      onChange: (n) => { mix.pan_a = n * 2 - 1; push(); },
+    }));
+    grid.appendChild(createKnobControl({
+      label: "Path B Level",
+      norm: (mix.level_b_db + 48) / 54,
+      defaultNorm: 48 / 54,
+      formatValue: (n) => `${(-48 + n * 54).toFixed(1)} dB`,
+      mode,
+      onChange: (n) => { mix.level_b_db = -48 + n * 54; push(); },
+    }));
+    grid.appendChild(createKnobControl({
+      label: "Path B Pan",
+      norm: (mix.pan_b + 1) / 2,
+      defaultNorm: 0.5,
+      formatValue: (n) => { const p = Math.round((n * 2 - 1) * 100); return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`; },
+      mode,
+      onChange: (n) => { mix.pan_b = n * 2 - 1; push(); },
+    }));
+    el.querySelector("#mixInvB")?.addEventListener("click", () => {
+      mix.invert_b = !mix.invert_b;
+      apiPost("/api/io/mix", mix);
+    });
+    return;
+  }
+
+  if (selected.kind === "out") {
+    const out = { ...rig.output };
+    el.innerHTML = `
+      <div class="ed-head">
+        <div class="ed-title">
+          <div class="ed-icon" style="--cat:#3ddc97">OUT</div>
+          <div><h2>Rig Output Stage</h2><div class="ed-sub">Master Level, Balance &amp; Clip Guard</div></div>
+        </div>
+        <div class="ed-actions">
+          <button type="button" class="btn ${out.limiter_enabled ? "primary" : ""}" id="outLimBtn">Soft Clip Guard: ${out.limiter_enabled ? "ON" : "OFF"}</button>
+        </div>
+      </div>
+      <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="outKnobs"></div>
+    `;
+    const grid = el.querySelector("#outKnobs") as HTMLElement;
+    const push = () => sendIoThrottled("/api/io/output", out);
+    grid.appendChild(createKnobControl({
+      label: "Rig Level",
+      norm: (out.level_db + 24) / 36,
+      defaultNorm: 24 / 36,
+      formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
+      mode,
+      onChange: (n) => { out.level_db = -24 + n * 36; push(); },
+    }));
+    grid.appendChild(createKnobControl({
+      label: "Balance",
+      norm: (out.pan + 1) / 2,
+      defaultNorm: 0.5,
+      formatValue: (n) => { const p = Math.round((n * 2 - 1) * 100); return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`; },
+      mode,
+      onChange: (n) => { out.pan = n * 2 - 1; push(); },
+    }));
+    el.querySelector("#outLimBtn")?.addEventListener("click", () => {
+      out.limiter_enabled = !out.limiter_enabled;
+      apiPost("/api/io/output", out);
+    });
+    return;
+  }
+
+  // Slot selected
+  const slot = selected.slot;
+  const block = rig.slots[slot];
+  const rt = s.slot_runtimes[slot];
+
+  if (!block) {
+    el.innerHTML = `
+      <div class="empty-cta">
+        <div class="label-xs">Slot ${slot + 1} is empty</div>
+        <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
+      </div>
+    `;
+    el.querySelector("#addSlotBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh()));
+    return;
+  }
+
+  const catColor = blockAccentColor(block.plugin_uid, block.category);
+  const presets = rt?.presets || [];
+  const allParams = rt?.params || [];
+  const pinnedSet = new Set(block.pinned_params || []);
+  const inSplit = isSlotInsideSplit(rig, slot);
+  const isSplitBlock = block.plugin_uid === "builtin:split";
+  const isMixBlock = block.plugin_uid === "builtin:mix";
+  const maxSlotIdx = rig.slots.length - 1;
+
+  // Filter & order parameters (pinned first; collapse huge plugin param lists behind search / "Show all")
+  const q = paramQuery.trim().toLowerCase();
+  let visibleParams = allParams;
+  if (q) {
+    visibleParams = allParams.filter((p) => p.name.toLowerCase().includes(q));
+  } else if (!showAllParams && allParams.length > 16) {
+    const pinnedList = allParams.filter((p) => pinnedSet.has(p.index));
+    visibleParams = pinnedList.length > 0 ? pinnedList : allParams.slice(0, 16);
+  } else {
+    visibleParams = [
+      ...allParams.filter((p) => pinnedSet.has(p.index)),
+      ...allParams.filter((p) => !pinnedSet.has(p.index)),
+    ];
+  }
+
+  const isFileBlock = block.plugin_uid === "builtin:ir_cab" || block.plugin_uid === "builtin:nam";
+
+  el.innerHTML = `
+    <div class="ed-head">
+      <div class="ed-title">
+        <div class="ed-icon" style="--cat:${catColor}">${blockGlyphSvg(block.plugin_uid, block.category)}</div>
+        <div>
+          <h2>${escapeHtml(block.name)}</h2>
+          <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[block.category]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
+        </div>
+      </div>
+      <div class="ed-actions">
+        ${
+          inSplit
+            ? `<div class="seg" id="laneSeg" title="Assign this block to Path A or Path B">
+                <button type="button" data-lane="0" class="${block.lane === 0 ? "active" : ""}">Path A</button>
+                <button type="button" data-lane="1" class="${block.lane === 1 ? "active" : ""}">Path B</button>
+              </div>`
+            : ""
+        }
+        ${
+          presets.length > 0
+            ? `<select class="select-field" id="presetSel" title="Factory plugin preset">
+                <option value="">Preset${block.preset_name ? `: ${escapeHtml(block.preset_name)}` : "s…"}</option>
+                ${presets.map((p) => `<option value="${p.preset_number}">${escapeHtml(p.name)}</option>`).join("")}
+              </select>`
+            : ""
+        }
+        ${rt?.has_gui ? `<button type="button" class="btn primary" id="openGuiBtn">Open Plugin UI</button>` : ""}
+        <button type="button" class="btn" id="moveLeftBtn" ${slot === 0 ? "disabled" : ""} title="Move block left">‹</button>
+        <button type="button" class="btn" id="moveRightBtn" ${slot >= maxSlotIdx ? "disabled" : ""} title="Move block right">›</button>
+        <button type="button" class="btn" id="changeBlockBtn">Change Plugin</button>
+        <button type="button" class="btn danger" id="removeBlockBtn">Remove</button>
+        <button type="button" class="btn on-btn ${block.enabled ? "is-on" : "is-off"}" id="toggleSlotBtn">${block.enabled ? "On" : "Bypassed"}</button>
+      </div>
+    </div>
+
+    ${
+      isSplitBlock
+        ? (() => {
+            const mVal = Math.round((block.params["0"] ?? 0) * 3);
+            const modes = ["Y-Split", "A/B Balance", "Crossover", "L / R Split"];
+            return `<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap">
+              <span class="label-xs">Split Mode</span>
+              <div class="seg" id="splitModeSeg">
+                ${modes.map((name, idx) => `<button type="button" data-sm="${idx}" class="${mVal === idx ? "active" : ""}">${name}</button>`).join("")}
+              </div>
+            </div>`;
+          })()
+        : ""
+    }
+
+    ${
+      isFileBlock
+        ? `<div style="display:flex;gap:8px;align-items:center;margin-bottom:14px;padding:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap">
+            <span class="label-xs">${block.plugin_uid === "builtin:ir_cab" ? "Impulse Response (.wav)" : "NAM Capture (.nam)"}</span>
+            <input type="text" class="input-field" id="slotFilePath" value="${escapeHtml(block.file_path || "")}" placeholder="${block.plugin_uid === "builtin:ir_cab" ? "/path/to/cab-ir.wav" : "/path/to/amp-capture.nam"}" style="flex:1;min-width:220px" />
+            <button type="button" class="btn" id="loadSlotFile">Load Path</button>
+            <button type="button" class="btn primary" id="browseIrBtn">${block.plugin_uid === "builtin:nam" ? "Browse .nam Captures…" : "Browse .wav IRs…"}</button>
+          </div>`
+        : ""
+    }
+
+    <div class="section-bar">
+      <span class="section-title">Parameters (${allParams.length})</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        ${
+          allParams.length > 8
+            ? `<input type="search" class="input-field" id="paramFilter" value="${escapeHtml(paramQuery)}" placeholder="Filter ${allParams.length} params…" style="padding:4px 9px;font-size:12px;width:180px" />`
+            : ""
+        }
+        ${
+          allParams.length > 16 && !q
+            ? `<button type="button" class="btn" id="toggleAllParams" style="padding:4px 9px;font-size:11px">${showAllParams ? `Show Pinned (${pinnedSet.size || 16})` : `Show All (${allParams.length})`}</button>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="paramGrid"></div>
+
+    <div class="strip-divider">
+      <div class="section-bar" style="margin-top:0">
+        <span class="section-title">Slot EQ &amp; Mix Strip</span>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn ${block.strip.eq_enabled ? "primary" : ""}" id="stripEqBtn" style="padding:4px 10px;font-size:12px">EQ: ${block.strip.eq_enabled ? "On" : "Off"}</button>
+          <button type="button" class="btn ${block.strip.phase_l ? "warn-pill" : ""}" id="stripPhL" style="padding:4px 10px;font-size:12px">Phase L: ${block.strip.phase_l ? "Inv" : "Norm"}</button>
+          <button type="button" class="btn ${block.strip.phase_r ? "warn-pill" : ""}" id="stripPhR" style="padding:4px 10px;font-size:12px">Phase R: ${block.strip.phase_r ? "Inv" : "Norm"}</button>
+        </div>
+      </div>
+      <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="stripGrid"></div>
+    </div>
+  `;
+
+  // Populate plugin parameters
+  const paramGrid = el.querySelector("#paramGrid") as HTMLElement;
+  const splitModeLabels = ["Y-Split", "A/B Bal", "Crossover", "L / R"];
+  if (visibleParams.length === 0) {
+    paramGrid.innerHTML = `<div class="label-xs" style="grid-column:1/-1;padding:12px 0">No parameters match filter.</div>`;
+  } else {
+    for (const p of visibleParams) {
+      // Skip Mode knob on Signal Splitter since it has dedicated mode pills above
+      if (isSplitBlock && p.index === 0) continue;
+      const liveVal = block.params[String(p.index)] ?? p.value;
+      const knob = createKnobControl({
+        label: p.name,
+        norm: liveVal,
+        defaultNorm: p.default_value,
+        formatValue: (n) => {
+          if (isSplitBlock && p.index === 0) return splitModeLabels[Math.round(n * 3)] || "Y-Split";
+          if (isMixBlock && (p.index === 1 || p.index === 3)) {
+            const pan = Math.round((n * 2 - 1) * 100);
+            return pan === 0 ? "C" : pan < 0 ? `L${-pan}` : `R${pan}`;
+          }
+          if (p.is_toggle) return n >= 0.5 ? "On" : "Off";
+          const scaled = p.min + (p.max - p.min) * n;
+          const num = Math.abs(p.max - p.min) >= 50 ? Math.round(scaled).toString() : scaled.toFixed(1);
+          return p.unit ? `${num} ${p.unit}` : `${Math.round(n * 100)} %`;
+        },
+        mode,
+        pinned: pinnedSet.has(p.index),
+        onChange: (n) => sendParamThrottled(slot, p.index, n),
+        onTogglePin: () => {
+          const next = new Set(pinnedSet);
+          if (next.has(p.index)) next.delete(p.index);
+          else next.add(p.index);
+          apiPost("/api/chain/slot/pin", { slot, pinned_params: Array.from(next) });
+        },
+        onMidiLearn: () => {
+          apiPost("/api/midi/learn/start", {
+            target: { type: "slot_param", slot, param_index: p.index, min: 0.0, max: 1.0 },
+          }).then(() => showToast(`MIDI Learn armed for ${p.name} — move pedal/CC…`, true));
+        },
+      });
+      knob.dataset.paramSlot = String(slot);
+      knob.dataset.paramIndex = String(p.index);
+      paramGrid.appendChild(knob);
+    }
+  }
+
+  // Populate Slot EQ & Mix Strip knobs
+  const strip = { ...block.strip };
+  const stripGrid = el.querySelector("#stripGrid") as HTMLElement;
+  const pushStrip = () => sendStripThrottled(slot, strip);
+  stripGrid.appendChild(createKnobControl({
+    label: "Mix",
+    norm: strip.mix,
+    defaultNorm: 1.0,
+    formatValue: (n) => `${Math.round(n * 100)} %`,
+    mode,
+    onChange: (n) => { strip.mix = n; pushStrip(); },
+  }));
+  stripGrid.appendChild(createKnobControl({
+    label: "Level",
+    norm: (strip.level_db + 24) / 36,
+    defaultNorm: 24 / 36,
+    formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
+    mode,
+    onChange: (n) => { strip.level_db = -24 + n * 36; pushStrip(); },
+  }));
+  stripGrid.appendChild(createKnobControl({
+    label: "Low Cut",
+    norm: (strip.low_cut_hz - 20) / 480,
+    defaultNorm: 0,
+    formatValue: (n) => `${Math.round(20 + n * 480)} Hz`,
+    mode,
+    onChange: (n) => { strip.low_cut_hz = 20 + n * 480; pushStrip(); },
+  }));
+  stripGrid.appendChild(createKnobControl({
+    label: "High Cut",
+    norm: (strip.high_cut_hz - 1500) / 18500,
+    defaultNorm: 1,
+    formatValue: (n) => `${Math.round(1500 + n * 18500)} Hz`,
+    mode,
+    onChange: (n) => { strip.high_cut_hz = 1500 + n * 18500; pushStrip(); },
+  }));
+  stripGrid.appendChild(createKnobControl({
+    label: "Mid Freq",
+    norm: (strip.mid_freq_hz - 100) / 7900,
+    defaultNorm: 700 / 7900,
+    formatValue: (n) => `${Math.round(100 + n * 7900)} Hz`,
+    mode,
+    onChange: (n) => { strip.mid_freq_hz = 100 + n * 7900; pushStrip(); },
+  }));
+  stripGrid.appendChild(createKnobControl({
+    label: "Mid Gain",
+    norm: (strip.mid_gain_db + 12) / 24,
+    defaultNorm: 0.5,
+    formatValue: (n) => `${(-12 + n * 24).toFixed(1)} dB`,
+    mode,
+    onChange: (n) => { strip.mid_gain_db = -12 + n * 24; pushStrip(); },
+  }));
+  stripGrid.appendChild(createKnobControl({
+    label: "Mid Q",
+    norm: (strip.mid_q - 0.3) / 5.7,
+    defaultNorm: 0.4 / 5.7,
+    formatValue: (n) => (0.3 + n * 5.7).toFixed(2),
+    mode,
+    onChange: (n) => { strip.mid_q = 0.3 + n * 5.7; pushStrip(); },
+  }));
+
+  // Wire block editor buttons
+  el.querySelectorAll<HTMLButtonElement>("#laneSeg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      const lane = parseInt(b.dataset.lane!, 10);
+      block.lane = lane;
+      render();
+      apiPost("/api/chain/slot/lane", { slot, lane });
+    });
+  });
+  el.querySelectorAll<HTMLButtonElement>("#splitModeSeg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      const norm = parseInt(b.dataset.sm!, 10) / 3;
+      block.params["0"] = norm;
+      render();
+      apiPost("/api/chain/slot/param", { slot, param_index: 0, value: norm });
+    });
+  });
+  el.querySelector("#openGuiBtn")?.addEventListener("click", () => {
+    apiPost("/api/chain/slot/gui", { slot }).then(() => showToast(`Opened ${block.name} window`, true));
+  });
+  el.querySelector("#moveLeftBtn")?.addEventListener("click", () => {
+    if (slot > 0) {
+      selected = { kind: "slot", slot: slot - 1 };
+      apiPost("/api/chain/slot/move", { from: slot, to: slot - 1 });
+    }
+  });
+  el.querySelector("#moveRightBtn")?.addEventListener("click", () => {
+    if (slot < maxSlotIdx) {
+      selected = { kind: "slot", slot: slot + 1 };
+      apiPost("/api/chain/slot/move", { from: slot, to: slot + 1 });
+    }
+  });
+  el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane));
+  el.querySelector("#removeBlockBtn")?.addEventListener("click", () => apiPost("/api/chain/slot/remove", { slot }));
+  el.querySelector("#toggleSlotBtn")?.addEventListener("click", () => {
+    const nextEnabled = !block.enabled;
+    block.enabled = nextEnabled;
+    render();
+    apiPost("/api/chain/slot/bypass", { slot, enabled: nextEnabled });
+  });
+
+  el.querySelector<HTMLSelectElement>("#presetSel")?.addEventListener("change", (e) => {
+    const sel = e.target as HTMLSelectElement;
+    if (!sel.value) return;
+    const preset_number = parseInt(sel.value, 10);
+    const preset_name = sel.options[sel.selectedIndex]?.text || null;
+    apiPost("/api/chain/slot/preset", { slot, preset_number, preset_name });
+  });
+
+  el.querySelector<HTMLInputElement>("#paramFilter")?.addEventListener("input", (e) => {
+    paramQuery = (e.target as HTMLInputElement).value;
+    renderBlockEditor(el, s);
+    const inp = el.querySelector<HTMLInputElement>("#paramFilter");
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  });
+
+  el.querySelector("#toggleAllParams")?.addEventListener("click", () => {
+    showAllParams = !showAllParams;
+    renderBlockEditor(el, s);
+  });
+
+  el.querySelector("#stripEqBtn")?.addEventListener("click", () => {
+    strip.eq_enabled = !strip.eq_enabled;
+    apiPost("/api/chain/slot/strip", { slot, strip });
+  });
+  el.querySelector("#stripPhL")?.addEventListener("click", () => {
+    strip.phase_l = !strip.phase_l;
+    apiPost("/api/chain/slot/strip", { slot, strip });
+  });
+  el.querySelector("#stripPhR")?.addEventListener("click", () => {
+    strip.phase_r = !strip.phase_r;
+    apiPost("/api/chain/slot/strip", { slot, strip });
+  });
+
+  el.querySelector("#loadSlotFile")?.addEventListener("click", () => {
+    const path = (el.querySelector("#slotFilePath") as HTMLInputElement)?.value.trim();
+    if (path) apiPost("/api/chain/slot/file", { slot, path }).then(() => showToast("Loaded audio file", true));
+  });
+  el.querySelector("#browseIrBtn")?.addEventListener("click", () => {
+    const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
+    openCaptureBrowserModal(slot, kind, block.file_path || null);
+  });
+}
+
+function wireHeaderEvents(s: FullStateDto) {
+  const togglePop = (name: typeof openPop) => {
+    openPop = openPop === name ? null : name;
+    render();
+  };
+
+  document.getElementById("prevRig")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: -1 }));
+  document.getElementById("nextRig")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: 1 }));
+  document.getElementById("openDrawer")?.addEventListener("click", () => { drawerOpen = true; openPop = null; render(); });
+  document.getElementById("colorBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("color"); });
+  document.getElementById("histBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("history"); });
+  document.getElementById("rigMenuBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("rigMenu"); });
+  document.getElementById("tempoBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("tempo"); });
+  document.getElementById("lanBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("lan"); });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-pick-color]").forEach((b) => {
+    b.addEventListener("click", () => {
+      openPop = null;
+      apiPost("/api/rigs/color", { color: b.dataset.pickColor! });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((b) => {
+    b.addEventListener("click", () => {
+      openPop = null;
+      apiPost("/api/history/jump", { index: parseInt(b.dataset.jump!, 10) });
+    });
+  });
+
+  document.getElementById("undoBtn")?.addEventListener("click", () => apiPost("/api/history/undo"));
+  document.getElementById("redoBtn")?.addEventListener("click", () => apiPost("/api/history/redo"));
+  document.getElementById("compareBtn")?.addEventListener("click", () => apiPost("/api/history/compare"));
+  document.getElementById("saveRig")?.addEventListener("click", () => apiPost("/api/rigs/save"));
+  document.getElementById("saveRigAs")?.addEventListener("click", () => {
+    openPromptModal(
+      "Save Rig As",
+      { label: "New rig name", defaultValue: `${s.rig.name} Copy`, confirmText: "Save Rig" },
+      (name) => apiPost("/api/rigs/save-as", { name }).then(() => undefined),
+    );
+  });
+
+  document.getElementById("actNewRig")?.addEventListener("click", () => {
+    openPop = null;
+    render();
+    openPromptModal(
+      "Create New Rig",
+      { label: "Rig name", defaultValue: "My New Rig", confirmText: "Create" },
+      (name) => apiPost("/api/rigs/new", { name }).then(() => undefined),
+    );
+  });
+  document.getElementById("actRenameRig")?.addEventListener("click", () => {
+    openPop = null;
+    render();
+    openPromptModal(
+      "Rename Rig",
+      { label: "Rig name", defaultValue: s.rig.name, confirmText: "Rename" },
+      (name) => apiPost("/api/rigs/rename", { id: s.rig.id, name }).then(() => undefined),
+    );
+  });
+  document.getElementById("actExportRig")?.addEventListener("click", () => {
+    openPop = null;
+    const blob = new Blob([JSON.stringify(s.rig, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${s.rig.name.replace(/[^a-z0-9_-]+/gi, "_")}.rig.json`;
+    a.click();
+  });
+  document.getElementById("actImportRig")?.addEventListener("click", () => {
+    openPop = null;
+    (document.getElementById("importRigFile") as HTMLInputElement)?.click();
+  });
+  document.getElementById("importRigFile")?.addEventListener("change", async (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const txt = await file.text();
+    apiPost("/api/rigs/import", JSON.parse(txt));
+  });
+  document.getElementById("actDeleteRig")?.addEventListener("click", () => {
+    openPop = null;
+    render();
+    openConfirmModal(
+      "Delete Rig",
+      `Delete rig "${s.rig.name}"? This cannot be undone.`,
+      { confirmText: "Delete", danger: true },
+      () => apiPost("/api/rigs/delete", { id: s.rig.id }).then(() => undefined),
+    );
+  });
+
+  document.getElementById("assignBtn")?.addEventListener("click", () => openAssignModal(s));
+  document.getElementById("settingsBtn")?.addEventListener("click", () => openAudioSettingsModal(s));
+  document.getElementById("eqBtn")?.addEventListener("click", () => openGlobalEqModal(s));
+  document.getElementById("tunerBtn")?.addEventListener("click", () => { tuner.toggle(); render(); });
+
+  // Tap Tempo
+  document.getElementById("tapPad")?.addEventListener("click", () => {
+    const now = performance.now();
+    if (tapTimes.length > 0 && now - tapTimes[tapTimes.length - 1] > 2200) tapTimes = [];
+    tapTimes.push(now);
+    if (tapTimes.length > 6) tapTimes.shift();
+    if (tapTimes.length >= 2) {
+      const span = tapTimes[tapTimes.length - 1] - tapTimes[0];
+      const avg = span / (tapTimes.length - 1);
+      const bpm = Math.round((60000 / avg) * 10) / 10;
+      apiPost("/api/rigs/tempo", { bpm });
+    }
+  });
+  document.getElementById("bpmDec")?.addEventListener("click", () => apiPost("/api/rigs/tempo", { bpm: s.rig.tempo_bpm - 1 }));
+  document.getElementById("bpmInc")?.addEventListener("click", () => apiPost("/api/rigs/tempo", { bpm: s.rig.tempo_bpm + 1 }));
+  document.getElementById("bpmInput")?.addEventListener("change", (e) => {
+    apiPost("/api/rigs/tempo", { bpm: parseFloat((e.target as HTMLInputElement).value) || 120 });
+  });
+
+  document.getElementById("copyLanUrl")?.addEventListener("click", () => {
+    navigator.clipboard?.writeText(s.lan.perform_url);
+    showToast("Copied Perform LAN URL", true);
+  });
+
+  const toggleTest = () => apiPost("/api/audio/test-tone", { active: !s.test_tone });
+  document.getElementById("toggleTestTone")?.addEventListener("click", toggleTest);
+  document.getElementById("quickTestTone")?.addEventListener("click", toggleTest);
+
+  document.querySelectorAll<HTMLButtonElement>("#ctrlSeg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      ctrlMode = b.dataset.cm as typeof ctrlMode;
+      render();
+    });
+  });
+
+  document.getElementById("themeBtn")?.addEventListener("click", () => {
+    const order = ["dark", "contrast", "sunlight"];
+    const next = order[(order.indexOf(s.config.theme || "dark") + 1) % order.length];
+    apiPost("/api/config/theme", { theme: next });
+  });
+
+  // Drawer events
+  document.getElementById("drawerScrim")?.addEventListener("click", () => { drawerOpen = false; render(); });
+  document.getElementById("closeDrawer")?.addEventListener("click", () => { drawerOpen = false; render(); });
+  document.getElementById("drawerNewRig")?.addEventListener("click", () => {
+    drawerOpen = false;
+    render();
+    openPromptModal(
+      "Create New Rig",
+      { label: "Rig name", defaultValue: "My New Rig", confirmText: "Create" },
+      (name) => apiPost("/api/rigs/new", { name }).then(() => undefined),
+    );
+  });
+  document.getElementById("setlistSel")?.addEventListener("change", (e) => {
+    const v = (e.target as HTMLSelectElement).value;
+    apiPost("/api/setlists/select", { id: v || null });
+  });
+  document.getElementById("manageSetlistsBtn")?.addEventListener("click", () => {
+    drawerOpen = false;
+    render();
+    openSetlistManagerModal(s);
+  });
+  document.getElementById("rigSearch")?.addEventListener("input", (e) => {
+    const q = (e.target as HTMLInputElement).value.toLowerCase();
+    document.querySelectorAll<HTMLElement>("#rigListEl .rig-row").forEach((row) => {
+      row.style.display = row.textContent?.toLowerCase().includes(q) ? "" : "none";
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-rig-id]").forEach((row) => {
+    row.addEventListener("click", () => {
+      drawerOpen = false;
+      apiPost("/api/rigs/load", { id: row.dataset.rigId! });
+    });
+  });
+}
+
+// Global click outside popover & keyboard shortcuts
+document.addEventListener("click", (e) => {
+  if (openPop && !(e.target as HTMLElement).closest(".pop-wrap")) {
+    openPop = null;
+    render();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if ((e.target as HTMLElement)?.matches("input, textarea, select")) return;
+  if (e.key === "Escape") {
+    if (tuner.isOpen()) { tuner.close(); render(); return; }
+    if (drawerOpen || openPop) { drawerOpen = false; openPop = null; render(); }
+  } else if (e.key === "t" || e.key === "T") {
+    tuner.toggle();
+    render();
+  } else if (e.key === "ArrowLeft") {
+    apiPost("/api/rigs/step", { delta: -1 });
+  } else if (e.key === "ArrowRight") {
+    apiPost("/api/rigs/step", { delta: 1 });
+  } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    apiPost(e.shiftKey ? "/api/history/redo" : "/api/history/undo");
+  }
+});
+
+connectWs({
+  onStateChanged: () => {
+    // Never tear down the DOM while the user is actively dragging a knob or slider!
+    if (isAnyControlDragging()) {
+      pendingRefresh = true;
+      return;
+    }
+    // Skip redundant full re-render on immediate echo of our own continuous drag write
+    if (performance.now() < suppressEchoUntil) {
+      pendingRefresh = true;
+      scheduleSyncWhenIdle(260);
+      return;
+    }
+    refresh();
+  },
+  onParamSync: (slot, updates) => {
+    if (!state?.rig.slots[slot]) return;
+    for (const [idx, val] of updates) {
+      state.rig.slots[slot]!.params[String(idx)] = val;
+      if (selected.kind === "slot" && selected.slot === slot) {
+        const el = document.querySelector<KnobElement>(
+          `[data-param-slot="${slot}"][data-param-index="${idx}"]`,
+        );
+        el?.setExternalValue?.(val);
+      }
+    }
+  },
+  onTelemetry: (t) => updateTelemetryDom(t),
+  onConnectionChange: (c) => {
+    wsConnected = c;
+    document.getElementById("lanBtn")?.classList.toggle("off", !c);
+  },
+});
+
+refresh();

@@ -1,0 +1,16 @@
+[package]
+name = "rig-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rig-core = { path = "../rig-core" }
+anyhow.workspace = true
+parking_lot.workspace = true
+rtrb.workspace = true
+rustfft = "6.4"
+hound = "3.5"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

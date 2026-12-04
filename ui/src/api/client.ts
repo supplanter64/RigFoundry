@@ -1,0 +1,119 @@
+import type { FullStateDto, MidiEventMsg, PluginDescriptor, TelemetryFrame } from "../types";
+
+// Detect whether we are inside Tauri's bundled app (tauri:// or https://tauri.localhost)
+// vs. Vite dev server / LAN browser where relative /api & /ws hit the server directly.
+function resolveBaseUrl(): string {
+  const proto = window.location.protocol;
+  const host = window.location.hostname;
+  if (proto === "tauri:" || host === "tauri.localhost") {
+    return "http://127.0.0.1:8787";
+  }
+  return "";
+}
+
+const BASE = resolveBaseUrl();
+
+export function showToast(msg: string, ok = false) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = ok ? "toast ok" : "toast";
+  el.hidden = false;
+  window.clearTimeout((el as unknown as { _t?: number })._t);
+  (el as unknown as { _t?: number })._t = window.setTimeout(() => {
+    el.hidden = true;
+  }, 3200);
+}
+
+export async function apiGet<T>(path: string): Promise<T> {
+  const res = await fetch(`${BASE}${path}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data as T;
+}
+
+export async function apiPost<T = { ok: boolean }>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body !== undefined ? JSON.stringify(body) : "{}",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = data.error || `HTTP ${res.status}`;
+    showToast(err, false);
+    throw new Error(err);
+  }
+  return data as T;
+}
+
+export const getState = () => apiGet<FullStateDto>("/api/state");
+export const getAudioDevices = () => apiGet<FullStateDto["audio_devices"]>("/api/audio/devices");
+export const getPlugins = () => apiGet<PluginDescriptor[]>("/api/plugins");
+export const rescanPlugins = () => apiPost<PluginDescriptor[]>("/api/plugins/rescan");
+export interface CaptureFileEntry {
+  name: string;
+  folder: string;
+  kind: "nam" | "wav";
+  path: string;
+}
+
+export const getIrFiles = () => apiGet<{ files: CaptureFileEntry[]; dir: string }>("/api/ir-files");
+
+export interface WsCallbacks {
+  onStateChanged: () => void;
+  onParamSync?: (slot: number, updates: [number, number][]) => void;
+  onTelemetry: (t: TelemetryFrame) => void;
+  onMidi?: (m: MidiEventMsg) => void;
+  onConnectionChange?: (connected: boolean) => void;
+}
+
+export function connectWs(cb: WsCallbacks): () => void {
+  let closed = false;
+  let ws: WebSocket | null = null;
+  let retryTimer: number | null = null;
+
+  const open = () => {
+    if (closed) return;
+    let wsUrl: string;
+    if (BASE) {
+      wsUrl = BASE.replace(/^http/, "ws") + "/ws";
+    } else {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      wsUrl = `${proto}//${window.location.host}/ws`;
+    }
+
+    ws = new WebSocket(wsUrl);
+    ws.onopen = () => cb.onConnectionChange?.(true);
+    ws.onclose = () => {
+      cb.onConnectionChange?.(false);
+      if (!closed) retryTimer = window.setTimeout(open, 1200);
+    };
+    ws.onerror = () => ws?.close();
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "telemetry") {
+          cb.onTelemetry(msg as TelemetryFrame);
+        } else if (msg.type === "param_sync") {
+          cb.onParamSync?.(msg.slot as number, msg.updates as [number, number][]);
+        } else if (msg.type === "state_changed") {
+          cb.onStateChanged();
+        } else if (msg.type === "midi_event") {
+          cb.onMidi?.(msg as MidiEventMsg);
+        } else if (msg.type === "toast") {
+          showToast(msg.message, !!msg.ok);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+  };
+
+  open();
+  return () => {
+    closed = true;
+    if (retryTimer) window.clearTimeout(retryTimer);
+    ws?.close();
+  };
+}

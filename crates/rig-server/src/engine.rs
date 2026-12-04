@@ -1,0 +1,1485 @@
+use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
+use qrcode::{render::svg, QrCode};
+use rig_audio::{AudioDevices, AudioEngine, AudioStreamConfig, MidiEventMsg, MidiManager, MidiPortInfo};
+use rig_core::{
+    AppConfig, FootswitchAssignment, GlobalEqConfig, HistoryEntry, InputConfig, MidiBinding,
+    MidiTarget, MixConfig, OutputConfig, ParameterDescriptor, PluginDescriptor, PluginFormat,
+    PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist, SlotBlock,
+    SlotStrip, Storage, TelemetryFrame, MAX_SLOTS,
+};
+use rig_dsp::{compute_eq_curve, DspCommand, SharedProcessor, SlotRole};
+use rig_plugins::PluginHost;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+pub type MainThreadRunner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotRuntimeDto {
+    pub slot: usize,
+    pub params: Vec<ParameterDescriptor>,
+    pub presets: Vec<PluginPresetInfo>,
+    pub has_gui: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistorySummaryDto {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub dirty: bool,
+    pub comparing_original: bool,
+    pub entries: Vec<HistoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanInfoDto {
+    pub enabled: bool,
+    pub port: u16,
+    pub host_ip: String,
+    pub editor_url: String,
+    pub perform_url: String,
+    pub qr_perform_svg: String,
+    pub qr_editor_svg: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullStateDto {
+    pub rig: Rig,
+    pub slot_runtimes: Vec<Option<SlotRuntimeDto>>,
+    pub rigs: Vec<RigSummaryDto>,
+    pub setlists: Vec<Setlist>,
+    pub active_setlist_id: Option<String>,
+    pub history: HistorySummaryDto,
+    pub config: AppConfig,
+    pub audio_devices: AudioDevices,
+    pub midi_ports: Vec<MidiPortInfo>,
+    pub midi_connected: Option<String>,
+    pub midi_learn_target: Option<MidiTarget>,
+    pub last_midi: Option<MidiEventMsg>,
+    pub tuner_active: bool,
+    pub test_tone: bool,
+    pub active_scene: Option<usize>,
+    pub lan: LanInfoDto,
+    pub eq_curve: Vec<(f32, f32)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RigSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub tempo_bpm: f32,
+    pub routing: RoutingTopology,
+    pub slot_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    StateChanged,
+    ParamSync { slot: usize, updates: Vec<(usize, f32)> },
+    Telemetry(TelemetryFrame),
+    MidiEvent(MidiEventMsg),
+    Toast { message: String, ok: bool },
+}
+
+pub struct RigEngine {
+    pub storage: Storage,
+    pub config: Mutex<AppConfig>,
+    pub plugin_host: Arc<PluginHost>,
+    audio: Mutex<AudioEngine>,
+    midi: Mutex<MidiManager>,
+    rigs: Mutex<Vec<Rig>>,
+    setlists: Mutex<Vec<Setlist>>,
+    active_rig: Mutex<Rig>,
+    active_setlist_id: Mutex<Option<String>>,
+    history: Mutex<RigHistory>,
+    slot_processors: Mutex<Vec<Option<SharedProcessor>>>,
+    tuner_active: AtomicBool,
+    active_scene: Mutex<Option<usize>>,
+    midi_learn_target: Arc<Mutex<Option<MidiTarget>>>,
+    last_midi: Arc<Mutex<Option<MidiEventMsg>>>,
+    events_tx: broadcast::Sender<ServerEvent>,
+    main_thread_runner: Mutex<Option<MainThreadRunner>>,
+}
+
+impl RigEngine {
+    pub fn new(storage: Storage) -> Result<Arc<Self>> {
+        let mut cfg = storage.load_config();
+        let starter_rig = storage.ensure_starter_data()?;
+        let rigs = storage.list_rigs()?;
+        let setlists = storage.list_setlists()?;
+        let cached_plugins = storage.load_plugin_catalog();
+        let plugin_host = Arc::new(PluginHost::new(cached_plugins));
+
+        let initial_rig = cfg
+            .last_rig_id
+            .as_deref()
+            .and_then(|id| rigs.iter().find(|r| r.id == id).cloned())
+            .unwrap_or(starter_rig);
+
+        let initial_setlist = cfg
+            .last_setlist_id
+            .clone()
+            .filter(|id| setlists.iter().any(|s| &s.id == id))
+            .or_else(|| setlists.first().map(|s| s.id.clone()));
+
+        cfg.last_rig_id = Some(initial_rig.id.clone());
+        cfg.last_setlist_id = initial_setlist.clone();
+
+        let audio_cfg = AudioStreamConfig {
+            input_device: cfg.input_device.clone(),
+            output_device: cfg.output_device.clone(),
+            input_channel: cfg.input_channel,
+            sample_rate: cfg.sample_rate,
+            buffer_size: cfg.buffer_size,
+        };
+        let audio = match AudioEngine::start(audio_cfg) {
+            Ok(a) => a,
+            Err(e) => {
+                warn!("AudioEngine failed to start ({}); running in dummy mode", e);
+                AudioEngine::dummy()
+            }
+        };
+
+        let (events_tx, _) = broadcast::channel(128);
+        let engine = Arc::new(Self {
+            storage,
+            config: Mutex::new(cfg.clone()),
+            plugin_host,
+            audio: Mutex::new(audio),
+            midi: Mutex::new(MidiManager::default()),
+            rigs: Mutex::new(rigs),
+            setlists: Mutex::new(setlists),
+            active_rig: Mutex::new(initial_rig.clone()),
+            active_setlist_id: Mutex::new(initial_setlist),
+            history: Mutex::new(RigHistory::new(initial_rig.clone())),
+            slot_processors: Mutex::new(vec![None; MAX_SLOTS]),
+            tuner_active: AtomicBool::new(false),
+            active_scene: Mutex::new(None),
+            midi_learn_target: Arc::new(Mutex::new(None)),
+            last_midi: Arc::new(Mutex::new(None)),
+            events_tx,
+            main_thread_runner: Mutex::new(None),
+        });
+
+        // Apply initial rig & global EQ to DSP graph
+        engine.apply_rig_to_dsp(&initial_rig);
+        {
+            let h = engine.audio.lock().handle.clone();
+            h.send(DspCommand::SetGlobalEq(cfg.global_eq.clone()));
+        }
+
+        // Auto-connect MIDI if configured
+        if cfg.midi_input_port.is_some() {
+            let _ = engine.connect_midi(cfg.midi_input_port.clone());
+        }
+
+        Ok(engine)
+    }
+
+    pub fn set_main_thread_runner(&self, runner: MainThreadRunner) {
+        *self.main_thread_runner.lock() = Some(runner);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn emit_state_changed(&self) {
+        let _ = self.events_tx.send(ServerEvent::StateChanged);
+    }
+
+    pub fn emit_toast(&self, message: impl Into<String>, ok: bool) {
+        let _ = self.events_tx.send(ServerEvent::Toast {
+            message: message.into(),
+            ok,
+        });
+    }
+
+    /// Non-blocking poll of loaded AU/VST3 plugins so knobs turned inside floating native
+    /// plugin windows sync live back to RigBuilder's inline knobs and connected iPads.
+    pub fn poll_external_plugin_params(&self) {
+        let external_slots: Vec<(usize, Vec<usize>, HashMap<usize, f32>)> = {
+            let rig = self.active_rig.lock();
+            rig.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let b = s.as_ref()?;
+                    if b.format == PluginFormat::Builtin {
+                        return None;
+                    }
+                    let mut indices: Vec<usize> = b.params.keys().copied().collect();
+                    indices.sort_unstable();
+                    Some((i, indices, b.params.clone()))
+                })
+                .collect()
+        };
+
+        if external_slots.is_empty() {
+            return;
+        }
+
+        let mut all_deltas: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        {
+            let procs = self.slot_processors.lock();
+            for (slot, indices, cached) in external_slots {
+                let Some(Some(proc_arc)) = procs.get(slot) else {
+                    continue;
+                };
+                // Never contend with audio thread: skip this tick if locked.
+                let Some(guard) = proc_arc.try_lock() else {
+                    continue;
+                };
+                let mut changed = Vec::new();
+                for idx in indices {
+                    let live = guard.get_param(idx).clamp(0.0, 1.0);
+                    let prev = cached.get(&idx).copied().unwrap_or(live);
+                    if (live - prev).abs() > 0.0025 {
+                        changed.push((idx, live));
+                    }
+                }
+                if !changed.is_empty() {
+                    all_deltas.push((slot, changed));
+                }
+            }
+        }
+
+        if all_deltas.is_empty() {
+            return;
+        }
+
+        {
+            let mut rig = self.active_rig.lock();
+            for (slot, updates) in &all_deltas {
+                if let Some(Some(b)) = rig.slots.get_mut(*slot) {
+                    for &(idx, val) in updates {
+                        b.params.insert(idx, val);
+                    }
+                }
+            }
+        }
+
+        for (slot, updates) in all_deltas {
+            let _ = self.events_tx.send(ServerEvent::ParamSync { slot, updates });
+        }
+    }
+
+    pub fn telemetry(&self) -> TelemetryFrame {
+        let handle = self.audio.lock().handle.clone();
+        let snap = handle.telemetry.snapshot();
+        TelemetryFrame {
+            input_rms_db: snap.in_rms_db,
+            input_peak_db: snap.in_peak_db,
+            output_rms_db: snap.out_rms_db,
+            output_peak_db: snap.out_peak_db,
+            gate_open: snap.gate_open,
+            cpu_percent: snap.cpu_percent,
+            xruns: snap.xruns,
+            sample_rate: handle.sample_rate(),
+            buffer_size: handle.buffer_size(),
+            latency_ms: handle.latency_ms(),
+            audio_running: handle.is_running(),
+            tuner: snap.tuner,
+        }
+    }
+
+    pub fn full_state(&self) -> FullStateDto {
+        let rig = self.active_rig.lock().clone();
+        let procs = self.slot_processors.lock();
+        let slot_runtimes: Vec<Option<SlotRuntimeDto>> = procs
+            .iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.as_ref().map(|arc| {
+                    let g = arc.lock();
+                    SlotRuntimeDto {
+                        slot: i,
+                        params: g.parameters(),
+                        presets: g.presets(),
+                        has_gui: g.supports_native_gui(),
+                    }
+                })
+            })
+            .collect();
+        drop(procs);
+
+        let rigs: Vec<RigSummaryDto> = self
+            .rigs
+            .lock()
+            .iter()
+            .map(|r| RigSummaryDto {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                color: r.color.clone(),
+                tempo_bpm: r.tempo_bpm,
+                routing: r.routing,
+                slot_count: r.slots.iter().filter(|s| s.is_some()).count(),
+            })
+            .collect();
+
+        let hist = self.history.lock();
+        let history = HistorySummaryDto {
+            can_undo: hist.can_undo(),
+            can_redo: hist.can_redo(),
+            dirty: hist.is_dirty(),
+            comparing_original: hist.is_comparing_original(),
+            entries: hist.entries(),
+        };
+        drop(hist);
+
+        let cfg = self.config.lock().clone();
+        let handle = self.audio.lock().handle.clone();
+        let sr = handle.sample_rate() as f32;
+        let eq_curve = compute_eq_curve(&cfg.global_eq, sr, 96);
+        let lan = build_lan_info(&cfg);
+
+        FullStateDto {
+            rig,
+            slot_runtimes,
+            rigs,
+            setlists: self.setlists.lock().clone(),
+            active_setlist_id: self.active_setlist_id.lock().clone(),
+            history,
+            config: cfg,
+            audio_devices: AudioDevices { inputs: Vec::new(), outputs: Vec::new() },
+            midi_ports: MidiManager::list_ports(),
+            midi_connected: self.midi.lock().connected_port.clone(),
+            midi_learn_target: self.midi_learn_target.lock().clone(),
+            last_midi: self.last_midi.lock().clone(),
+            tuner_active: self.tuner_active.load(Ordering::Relaxed),
+            test_tone: handle.test_tone_enabled(),
+            active_scene: *self.active_scene.lock(),
+            lan,
+            eq_curve,
+        }
+    }
+
+    /// Loads every slot's processor for a rig and pushes it to the real-time DSP graph.
+    fn apply_rig_to_dsp(&self, rig: &Rig) {
+        let handle = self.audio.lock().handle.clone();
+        let sr = handle.sample_rate() as f64;
+        let max_bs = handle.buffer_size() as usize;
+
+        handle.send(DspCommand::SetRouting(rig.routing));
+        handle.send(DspCommand::SetSlotCount(rig.slots.len()));
+        handle.send(DspCommand::SetInput(rig.input.clone()));
+        handle.send(DspCommand::SetMix(rig.mix.clone()));
+        handle.send(DspCommand::SetOutput(rig.output.clone()));
+
+        let mut procs = self.slot_processors.lock();
+        for slot_idx in 0..MAX_SLOTS {
+            let slot_opt = rig.slots.get(slot_idx).and_then(|s| s.as_ref());
+            // Close any open native GUI on previous slot
+            if let Some(ref prev) = procs[slot_idx] {
+                if let Some(runner) = self.main_thread_runner.lock().clone() {
+                    let prev_clone = prev.clone();
+                    runner(Box::new(move || {
+                        prev_clone.lock().close_native_gui();
+                    }));
+                }
+            }
+
+            if let Some(block) = slot_opt {
+                match self.plugin_host.load_processor(&block.plugin_uid, sr, max_bs) {
+                    Ok((_, mut proc)) => {
+                        if let Some(ref state_b64) = block.state_b64 {
+                            let _ = proc.set_state_b64(state_b64);
+                        }
+                        if let Some(ref fp) = block.file_path {
+                            let _ = proc.set_file(fp);
+                        }
+                        for (&pidx, &val) in &block.params {
+                            proc.set_param(pidx, val);
+                        }
+                        let mut routing_params = [0.0_f32; 5];
+                        for p in proc.parameters() {
+                            if p.index < 5 {
+                                routing_params[p.index] = p.value;
+                            }
+                        }
+                        let shared: SharedProcessor = Arc::new(Mutex::new(proc));
+                        procs[slot_idx] = Some(shared.clone());
+                        handle.send(DspCommand::SetSlotProcessor {
+                            slot: slot_idx,
+                            processor: Some(shared),
+                            role: SlotRole::from_uid(&block.plugin_uid),
+                            lane: block.lane,
+                            enabled: block.enabled,
+                            strip: block.strip.clone(),
+                            routing_params,
+                        });
+                    }
+                    Err(e) => {
+                        warn!("Failed to load slot {} ({}): {}", slot_idx, block.name, e);
+                        procs[slot_idx] = None;
+                        handle.send(DspCommand::SetSlotProcessor {
+                            slot: slot_idx,
+                            processor: None,
+                            role: SlotRole::Normal,
+                            lane: 0,
+                            enabled: false,
+                            strip: block.strip.clone(),
+                            routing_params: [0.0; 5],
+                        });
+                    }
+                }
+            } else {
+                procs[slot_idx] = None;
+                handle.send(DspCommand::SetSlotProcessor {
+                    slot: slot_idx,
+                    processor: None,
+                    role: SlotRole::Normal,
+                    lane: 0,
+                    enabled: false,
+                    strip: SlotStrip::default(),
+                    routing_params: [0.0; 5],
+                });
+            }
+        }
+    }
+
+    /// Capture live opaque binary states & params from loaded AU/VST3 plugins into `active_rig`.
+    fn capture_live_states_into_rig(&self, rig: &mut Rig) {
+        let procs = self.slot_processors.lock();
+        for (i, slot_opt) in rig.slots.iter_mut().enumerate().take(MAX_SLOTS) {
+            if let (Some(block), Some(proc_arc)) = (slot_opt.as_mut(), procs[i].as_ref()) {
+                let g = proc_arc.lock();
+                if let Ok(Some(b64)) = g.get_state_b64() {
+                    block.state_b64 = Some(b64);
+                }
+                for p in g.parameters() {
+                    block.params.insert(p.index, p.value);
+                }
+            }
+        }
+    }
+
+    pub fn load_rig_by_id(&self, id: &str) -> Result<()> {
+        let rig = self.storage.load_rig(id)?;
+        self.apply_rig_to_dsp(&rig);
+        *self.active_rig.lock() = rig.clone();
+        *self.history.lock() = RigHistory::new(rig.clone());
+        *self.active_scene.lock() = None;
+        {
+            let mut cfg = self.config.lock();
+            cfg.last_rig_id = Some(rig.id.clone());
+            let _ = self.storage.save_config(&cfg);
+        }
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn step_rig(&self, delta: isize) -> Result<()> {
+        let ordered_ids = self.current_ordered_rig_ids();
+        if ordered_ids.is_empty() {
+            return Ok(());
+        }
+        let curr_id = self.active_rig.lock().id.clone();
+        let pos = ordered_ids.iter().position(|id| id == &curr_id).unwrap_or(0) as isize;
+        let len = ordered_ids.len() as isize;
+        let next = (pos + delta).rem_euclid(len) as usize;
+        self.load_rig_by_id(&ordered_ids[next])
+    }
+
+    fn current_ordered_rig_ids(&self) -> Vec<String> {
+        let sl_id = self.active_setlist_id.lock().clone();
+        if let Some(id) = sl_id {
+            if let Some(sl) = self.setlists.lock().iter().find(|s| s.id == id) {
+                if !sl.rig_ids.is_empty() {
+                    return sl.rig_ids.clone();
+                }
+            }
+        }
+        self.rigs.lock().iter().map(|r| r.id.clone()).collect()
+    }
+
+    pub fn save_current_rig(&self) -> Result<()> {
+        let mut rig = self.active_rig.lock().clone();
+        self.capture_live_states_into_rig(&mut rig);
+        self.storage.save_rig(&mut rig)?;
+        *self.active_rig.lock() = rig.clone();
+        self.history.lock().mark_saved(rig.clone());
+        *self.rigs.lock() = self.storage.list_rigs()?;
+        self.emit_state_changed();
+        self.emit_toast(format!("Saved \"{}\"", rig.name), true);
+        Ok(())
+    }
+
+    pub fn save_rig_as(&self, new_name: String) -> Result<Rig> {
+        let name = new_name.trim();
+        if name.is_empty() {
+            return Err(anyhow!("Rig name cannot be empty"));
+        }
+        let mut rig = self.active_rig.lock().clone();
+        self.capture_live_states_into_rig(&mut rig);
+        rig.id = Uuid::new_v4().to_string();
+        rig.name = name.to_string();
+        self.storage.save_rig(&mut rig)?;
+        *self.active_rig.lock() = rig.clone();
+        *self.history.lock() = RigHistory::new(rig.clone());
+        *self.rigs.lock() = self.storage.list_rigs()?;
+        self.emit_state_changed();
+        self.emit_toast(format!("Saved as \"{}\"", rig.name), true);
+        Ok(rig)
+    }
+
+    pub fn create_new_rig(&self, name: String) -> Result<Rig> {
+        let clean = if name.trim().is_empty() {
+            "New Rig".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let mut rig = Rig::new_empty(clean);
+        self.storage.save_rig(&mut rig)?;
+        *self.rigs.lock() = self.storage.list_rigs()?;
+        self.load_rig_by_id(&rig.id)?;
+        self.emit_toast(format!("Created \"{}\"", rig.name), true);
+        Ok(rig)
+    }
+
+    pub fn rename_rig(&self, id: &str, name: String) -> Result<()> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(anyhow!("Name cannot be empty"));
+        }
+        let mut rig = self.storage.load_rig(id)?;
+        rig.name = clean.to_string();
+        self.storage.save_rig(&mut rig)?;
+        if self.active_rig.lock().id == id {
+            self.active_rig.lock().name = clean.to_string();
+        }
+        *self.rigs.lock() = self.storage.list_rigs()?;
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn delete_rig(&self, id: &str) -> Result<()> {
+        self.storage.delete_rig(id)?;
+        let remaining = self.storage.list_rigs()?;
+        let was_active = self.active_rig.lock().id == id;
+        *self.rigs.lock() = remaining.clone();
+        if was_active {
+            if let Some(first) = remaining.first() {
+                self.load_rig_by_id(&first.id)?;
+            } else {
+                self.create_new_rig("Default Rig".into())?;
+            }
+        } else {
+            self.emit_state_changed();
+        }
+        Ok(())
+    }
+
+    pub fn import_rig(&self, mut rig: Rig) -> Result<Rig> {
+        rig.id = Uuid::new_v4().to_string();
+        rig.normalize();
+        self.storage.save_rig(&mut rig)?;
+        *self.rigs.lock() = self.storage.list_rigs()?;
+        self.load_rig_by_id(&rig.id)?;
+        self.emit_toast(format!("Imported \"{}\"", rig.name), true);
+        Ok(rig)
+    }
+
+    pub fn save_setlist(&self, mut sl: Setlist) -> Result<Setlist> {
+        if sl.id.is_empty() {
+            sl.id = Uuid::new_v4().to_string();
+        }
+        self.storage.save_setlist(&sl)?;
+        *self.setlists.lock() = self.storage.list_setlists()?;
+        self.emit_state_changed();
+        Ok(sl)
+    }
+
+    pub fn delete_setlist(&self, id: &str) -> Result<()> {
+        self.storage.delete_setlist(id)?;
+        *self.setlists.lock() = self.storage.list_setlists()?;
+        let mut active = self.active_setlist_id.lock();
+        if active.as_deref() == Some(id) {
+            *active = None;
+        }
+        drop(active);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn select_setlist(&self, id: Option<String>) {
+        *self.active_setlist_id.lock() = id.clone();
+        let mut cfg = self.config.lock();
+        cfg.last_setlist_id = id;
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+    }
+
+    // ---- Signal Chain & Block Operations ----
+
+    pub fn load_plugin_into_slot(&self, slot: usize, uid: &str, lane_override: Option<u8>) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot index out of range"));
+        }
+        let handle = self.audio.lock().handle.clone();
+        let sr = handle.sample_rate() as f64;
+        let max_bs = handle.buffer_size() as usize;
+
+        let (desc, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+        let params_vec = proc.parameters();
+        let initial_params: HashMap<usize, f32> = params_vec
+            .iter()
+            .map(|p| (p.index, p.value))
+            .collect();
+        let mut routing_params = [0.0_f32; 5];
+        for p in &params_vec {
+            if p.index < 5 {
+                routing_params[p.index] = p.value;
+            }
+        }
+        let pinned_params: Vec<usize> = (0..initial_params.len().min(8)).collect();
+        let state_b64 = proc.get_state_b64().ok().flatten();
+
+        let role = SlotRole::from_uid(&desc.uid);
+        let lane = if role == SlotRole::Normal {
+            lane_override.unwrap_or(0).min(1)
+        } else {
+            0
+        };
+
+        let shared: SharedProcessor = Arc::new(Mutex::new(proc));
+        let strip = SlotStrip::default();
+
+        // Close previous GUI if open
+        if let Some(prev) = self.slot_processors.lock()[slot].take() {
+            if let Some(runner) = self.main_thread_runner.lock().clone() {
+                runner(Box::new(move || prev.lock().close_native_gui()));
+            }
+        }
+        self.slot_processors.lock()[slot] = Some(shared.clone());
+
+        handle.send(DspCommand::SetSlotProcessor {
+            slot,
+            processor: Some(shared),
+            role,
+            lane,
+            enabled: true,
+            strip: strip.clone(),
+            routing_params,
+        });
+
+        let block = SlotBlock {
+            plugin_uid: desc.uid.clone(),
+            name: desc.name.clone(),
+            manufacturer: desc.manufacturer.clone(),
+            format: desc.format,
+            category: desc.category,
+            enabled: true,
+            lane,
+            strip,
+            params: initial_params,
+            pinned_params,
+            state_b64,
+            file_path: None,
+            preset_name: None,
+        };
+
+        let mut auto_mix_slot: Option<usize> = None;
+        {
+            let mut rig = self.active_rig.lock();
+            if slot >= rig.slots.len() {
+                rig.slots.resize(slot + 1, None);
+                handle.send(DspCommand::SetSlotCount(rig.slots.len()));
+            }
+            rig.slots[slot] = Some(block);
+
+            // Convenience: when placing a Signal Splitter with no Signal Mixer after it yet,
+            // auto-pair a Signal Mixer a couple slots ahead so the parallel A/B lanes appear immediately!
+            if role == SlotRole::Split {
+                let has_mix_after = rig.slots[slot + 1..]
+                    .iter()
+                    .any(|s| s.as_ref().map(|b| b.is_mix()).unwrap_or(false));
+                if !has_mix_after {
+                    let preferred = (slot + 3).min(rig.slots.len().saturating_sub(1));
+                    let candidate = (preferred..rig.slots.len())
+                        .find(|&i| rig.slots[i].is_none())
+                        .or_else(|| (slot + 1..rig.slots.len()).rev().find(|&i| rig.slots[i].is_none()));
+                    auto_mix_slot = candidate;
+                }
+            }
+        }
+
+        if let Some(mix_idx) = auto_mix_slot {
+            // Recursively install companion Signal Mixer
+            let _ = self.load_plugin_into_slot(mix_idx, "builtin:mix", Some(0));
+            return Ok(());
+        }
+
+        let snap = self.active_rig.lock().clone();
+        self.history.lock().push(format!("Add {} (Slot {})", desc.name, slot + 1), None, snap);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn remove_slot(&self, slot: usize) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        if let Some(prev) = self.slot_processors.lock()[slot].take() {
+            if let Some(runner) = self.main_thread_runner.lock().clone() {
+                runner(Box::new(move || prev.lock().close_native_gui()));
+            }
+        }
+        let handle = self.audio.lock().handle.clone();
+        handle.send(DspCommand::SetSlotProcessor {
+            slot,
+            processor: None,
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: false,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        });
+
+        let mut rig = self.active_rig.lock();
+        let old_name = rig.slots.get(slot).and_then(|s| s.as_ref()).map(|b| b.name.clone()).unwrap_or_default();
+        if let Some(entry) = rig.slots.get_mut(slot) {
+            *entry = None;
+        }
+        let snap = rig.clone();
+        drop(rig);
+
+        self.history.lock().push(format!("Remove {} (Slot {})", old_name, slot + 1), None, snap);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn move_slot(&self, from: usize, to: usize, target_lane: Option<u8>) -> Result<()> {
+        let slot_len = self.active_rig.lock().slots.len();
+        if from >= slot_len || to >= slot_len {
+            return Ok(());
+        }
+        if from != to {
+            self.slot_processors.lock().swap(from, to);
+            self.audio.lock().handle.send(DspCommand::SwapSlots(from, to));
+            self.active_rig.lock().slots.swap(from, to);
+        }
+
+        if let Some(lane) = target_lane {
+            let l = lane.min(1);
+            let mut rig = self.active_rig.lock();
+            if let Some(Some(b)) = rig.slots.get_mut(to) {
+                if !b.is_split() && !b.is_mix() {
+                    b.lane = l;
+                    self.audio.lock().handle.send(DspCommand::SetSlotLane { slot: to, lane: l });
+                }
+            }
+        }
+
+        let snap = self.active_rig.lock().clone();
+        self.history.lock().push(
+            if from == to {
+                format!("Move Slot {} to Path {}", to + 1, if target_lane.unwrap_or(0) == 1 { "B" } else { "A" })
+            } else {
+                format!("Move Slot {} ↔ {}", from + 1, to + 1)
+            },
+            None,
+            snap,
+        );
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_slot_lane(&self, slot: usize, lane: u8) -> Result<()> {
+        let l = lane.min(1);
+        let mut rig = self.active_rig.lock();
+        let Some(Some(b)) = rig.slots.get_mut(slot) else {
+            return Ok(());
+        };
+        if b.is_split() || b.is_mix() {
+            return Ok(());
+        }
+        b.lane = l;
+        let name = b.name.clone();
+        let snap = rig.clone();
+        drop(rig);
+
+        self.audio.lock().handle.send(DspCommand::SetSlotLane { slot, lane: l });
+        self.history.lock().push(format!("{} → Path {}", name, if l == 1 { "B" } else { "A" }), None, snap);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn add_slot(&self, lane_hint: Option<u8>, insert_at: Option<usize>) -> Result<usize> {
+        let mut rig = self.active_rig.lock();
+        if rig.slots.len() >= MAX_SLOTS {
+            return Err(anyhow!("Maximum of {} slots reached", MAX_SLOTS));
+        }
+        let idx = if let Some(pos) = insert_at {
+            let p = pos.min(rig.slots.len());
+            rig.slots.insert(p, None);
+            // Shift processors to stay aligned with inserted empty slot
+            let mut procs = self.slot_processors.lock();
+            procs.insert(p, None);
+            procs.truncate(MAX_SLOTS);
+            p
+        } else {
+            rig.slots.push(None);
+            rig.slots.len() - 1
+        };
+        let _ = lane_hint;
+        let snap = rig.clone();
+        drop(rig);
+
+        // Re-sync slot positions cleanly to DSP graph
+        self.sync_slot_layout_to_dsp(&snap);
+        self.history.lock().push(format!("Add Slot {} ({} total)", idx + 1, snap.slots.len()), None, snap);
+        self.emit_state_changed();
+        Ok(idx)
+    }
+
+    fn sync_slot_layout_to_dsp(&self, rig: &Rig) {
+        let handle = self.audio.lock().handle.clone();
+        handle.send(DspCommand::SetSlotCount(rig.slots.len()));
+        let procs = self.slot_processors.lock();
+        for slot_idx in 0..rig.slots.len().min(MAX_SLOTS) {
+            if let (Some(block), Some(shared)) = (rig.slots[slot_idx].as_ref(), procs[slot_idx].as_ref()) {
+                let mut routing_params = [0.0_f32; 5];
+                for (&k, &v) in &block.params {
+                    if k < 5 { routing_params[k] = v; }
+                }
+                handle.send(DspCommand::SetSlotProcessor {
+                    slot: slot_idx,
+                    processor: Some(shared.clone()),
+                    role: SlotRole::from_uid(&block.plugin_uid),
+                    lane: block.lane,
+                    enabled: block.enabled,
+                    strip: block.strip.clone(),
+                    routing_params,
+                });
+            } else {
+                handle.send(DspCommand::SetSlotProcessor {
+                    slot: slot_idx,
+                    processor: None,
+                    role: SlotRole::Normal,
+                    lane: 0,
+                    enabled: false,
+                    strip: SlotStrip::default(),
+                    routing_params: [0.0; 5],
+                });
+            }
+        }
+    }
+
+    pub fn set_slot_enabled(&self, slot: usize, enabled: bool) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        self.audio.lock().handle.send(DspCommand::SetSlotEnabled { slot, enabled });
+        let mut rig = self.active_rig.lock();
+        let name = if let Some(b) = rig.slots[slot].as_mut() {
+            b.enabled = enabled;
+            b.name.clone()
+        } else {
+            return Ok(());
+        };
+        let snap = rig.clone();
+        drop(rig);
+
+        self.history.lock().push(
+            format!("{} {}", if enabled { "Enable" } else { "Bypass" }, name),
+            None,
+            snap,
+        );
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_slot_param(&self, slot: usize, param_index: usize, value: f32) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let v = value.clamp(0.0, 1.0);
+        self.audio.lock().handle.send(DspCommand::SetSlotParam {
+            slot,
+            param_index,
+            value: v,
+        });
+
+        let mut rig = self.active_rig.lock();
+        let label = if let Some(b) = rig.slots[slot].as_mut() {
+            b.params.insert(param_index, v);
+            format!("{} param {}", b.name, param_index)
+        } else {
+            return Ok(());
+        };
+        let snap = rig.clone();
+        drop(rig);
+
+        self.history.lock().push(
+            label,
+            Some(format!("param:{}:{}", slot, param_index)),
+            snap,
+        );
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_slot_strip(&self, slot: usize, strip: SlotStrip) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        self.audio.lock().handle.send(DspCommand::SetSlotStrip {
+            slot,
+            strip: strip.clone(),
+        });
+        let mut rig = self.active_rig.lock();
+        if let Some(b) = rig.slots[slot].as_mut() {
+            b.strip = strip;
+        }
+        let snap = rig.clone();
+        drop(rig);
+
+        self.history.lock().push(
+            format!("Slot {} Mix/EQ", slot + 1),
+            Some(format!("strip:{}", slot)),
+            snap,
+        );
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_slot_pinned(&self, slot: usize, pinned: Vec<usize>) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let mut rig = self.active_rig.lock();
+        if let Some(b) = rig.slots[slot].as_mut() {
+            b.pinned_params = pinned;
+        }
+        drop(rig);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn load_slot_preset(&self, slot: usize, preset_number: i32, preset_name: Option<String>) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let proc_arc = self.slot_processors.lock()[slot]
+            .clone()
+            .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
+        let (params_map, state_b64) = {
+            let mut g = proc_arc.lock();
+            g.load_preset(preset_number)?;
+            let map = g.parameters().into_iter().map(|p| (p.index, p.value)).collect::<HashMap<_, _>>();
+            let st = g.get_state_b64().ok().flatten();
+            (map, st)
+        };
+        let mut rig = self.active_rig.lock();
+        if let Some(b) = rig.slots[slot].as_mut() {
+            b.params = params_map;
+            b.state_b64 = state_b64;
+            b.preset_name = preset_name.clone();
+        }
+        let snap = rig.clone();
+        drop(rig);
+
+        self.history.lock().push(
+            format!("Preset {}", preset_name.unwrap_or_else(|| format!("#{}", preset_number))),
+            None,
+            snap,
+        );
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_slot_file(&self, slot: usize, path: String) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let proc_arc = self.slot_processors.lock()[slot]
+            .clone()
+            .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
+        proc_arc.lock().set_file(&path)?;
+
+        let mut rig = self.active_rig.lock();
+        if let Some(b) = rig.slots[slot].as_mut() {
+            b.file_path = Some(path.clone());
+        }
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push(format!("Load file (Slot {})", slot + 1), None, snap);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn open_slot_gui(&self, slot: usize) -> Result<()> {
+        if slot >= MAX_SLOTS {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let proc_arc = self.slot_processors.lock()[slot]
+            .clone()
+            .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
+        let title = self
+            .active_rig
+            .lock()
+            .slots[slot]
+            .as_ref()
+            .map(|b| format!("{} — Slot {}", b.name, slot + 1))
+            .unwrap_or_else(|| format!("Plugin — Slot {}", slot + 1));
+
+        if !proc_arc.lock().supports_native_gui() {
+            return Err(anyhow!(
+                "This built-in DSP block uses RigBuilder's inline controls below."
+            ));
+        }
+
+        if let Some(runner) = self.main_thread_runner.lock().clone() {
+            runner(Box::new(move || {
+                if let Err(e) = proc_arc.lock().open_native_gui(&title) {
+                    warn!("open_native_gui failed: {}", e);
+                }
+            }));
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "Native plugin windows require running inside the RigBuilder desktop app (Tauri)"
+            ))
+        }
+    }
+
+    pub fn set_routing(&self, topology: RoutingTopology) {
+        self.audio.lock().handle.send(DspCommand::SetRouting(topology));
+        let mut rig = self.active_rig.lock();
+        rig.routing = topology;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push(format!("Routing {:?}", topology), None, snap);
+        self.emit_state_changed();
+    }
+
+    pub fn set_input(&self, input: InputConfig) {
+        self.audio.lock().handle.send(DspCommand::SetInput(input.clone()));
+        let mut rig = self.active_rig.lock();
+        rig.input = input;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push("Input / Gate", Some("input".into()), snap);
+        self.emit_state_changed();
+    }
+
+    pub fn set_mix(&self, mix: MixConfig) {
+        self.audio.lock().handle.send(DspCommand::SetMix(mix.clone()));
+        let mut rig = self.active_rig.lock();
+        rig.mix = mix;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push("Split Mix", Some("mix".into()), snap);
+        self.emit_state_changed();
+    }
+
+    pub fn set_output(&self, output: OutputConfig) {
+        self.audio.lock().handle.send(DspCommand::SetOutput(output.clone()));
+        let mut rig = self.active_rig.lock();
+        rig.output = output;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push("Output", Some("output".into()), snap);
+        self.emit_state_changed();
+    }
+
+    pub fn set_global_eq(&self, eq: GlobalEqConfig) {
+        self.audio.lock().handle.send(DspCommand::SetGlobalEq(eq.clone()));
+        let mut cfg = self.config.lock();
+        cfg.global_eq = eq;
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+    }
+
+    pub fn set_tempo(&self, bpm: f32) {
+        let clamped = bpm.clamp(30.0, 260.0);
+        let mut rig = self.active_rig.lock();
+        rig.tempo_bpm = (clamped * 10.0).round() / 10.0;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push(format!("Tempo {:.1} BPM", clamped), Some("tempo".into()), snap);
+        self.emit_state_changed();
+    }
+
+    pub fn set_rig_color(&self, color: String) {
+        let mut rig = self.active_rig.lock();
+        rig.color = color;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push("Rig color", None, snap);
+        self.emit_state_changed();
+    }
+
+    pub fn set_footswitches(&self, fs: Vec<FootswitchAssignment>) {
+        let mut rig = self.active_rig.lock();
+        rig.footswitches = fs;
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push("Footswitch assignments", None, snap);
+        self.emit_state_changed();
+    }
+
+    pub fn trigger_footswitch(&self, index: usize) {
+        let fs_opt = self.active_rig.lock().footswitches.get(index).cloned();
+        let Some(fs) = fs_opt else { return; };
+
+        match fs.mode.as_str() {
+            "stomp" => {
+                if let Some(slot) = fs.target_slot {
+                    let cur = self
+                        .active_rig
+                        .lock()
+                        .slots
+                        .get(slot)
+                        .and_then(|s| s.as_ref())
+                        .map(|b| b.enabled)
+                        .unwrap_or(false);
+                    let _ = self.set_slot_enabled(slot, !cur);
+                }
+            }
+            "scene" => {
+                let handle = self.audio.lock().handle.clone();
+                let mut rig = self.active_rig.lock();
+                for (&slot, &state) in &fs.scene_slots {
+                    if let Some(Some(block)) = rig.slots.get_mut(slot) {
+                        match state {
+                            SceneSlotState::On => {
+                                block.enabled = true;
+                                handle.send(DspCommand::SetSlotEnabled { slot, enabled: true });
+                            }
+                            SceneSlotState::Off => {
+                                block.enabled = false;
+                                handle.send(DspCommand::SetSlotEnabled { slot, enabled: false });
+                            }
+                            SceneSlotState::NoChange => {}
+                        }
+                    }
+                }
+                drop(rig);
+                *self.active_scene.lock() = Some(index);
+                self.emit_state_changed();
+            }
+            _ => {}
+        }
+    }
+
+    // ---- History (Undo / Redo / A-B Compare) ----
+
+    pub fn undo(&self) {
+        if let Some(rig) = self.history.lock().undo() {
+            self.apply_rig_to_dsp(&rig);
+            *self.active_rig.lock() = rig;
+            self.emit_state_changed();
+        }
+    }
+
+    pub fn redo(&self) {
+        if let Some(rig) = self.history.lock().redo() {
+            self.apply_rig_to_dsp(&rig);
+            *self.active_rig.lock() = rig;
+            self.emit_state_changed();
+        }
+    }
+
+    pub fn jump_history(&self, index: usize) {
+        if let Some(rig) = self.history.lock().jump(index) {
+            self.apply_rig_to_dsp(&rig);
+            *self.active_rig.lock() = rig;
+            self.emit_state_changed();
+        }
+    }
+
+    pub fn toggle_compare(&self) {
+        let rig = self.history.lock().toggle_compare();
+        self.apply_rig_to_dsp(&rig);
+        *self.active_rig.lock() = rig;
+        self.emit_state_changed();
+    }
+
+    // ---- Plugin Catalog ----
+
+    pub fn catalog(&self) -> Vec<PluginDescriptor> {
+        self.plugin_host.catalog()
+    }
+
+    pub fn rescan_plugins(&self) -> Result<Vec<PluginDescriptor>> {
+        let external = self.plugin_host.rescan()?;
+        self.storage.save_plugin_catalog(&external)?;
+        let au_count = external.iter().filter(|p| p.format == PluginFormat::Au).count();
+        let vst3_count = external.iter().filter(|p| p.format == PluginFormat::Vst3).count();
+        self.emit_toast(format!("Found {} AU & {} VST3 plugins", au_count, vst3_count), true);
+        self.emit_state_changed();
+        Ok(self.plugin_host.catalog())
+    }
+
+    // ---- Audio / Tuner / Theme ----
+
+    pub fn reconfigure_audio(&self, stream_cfg: AudioStreamConfig) -> Result<()> {
+        let new_audio = AudioEngine::start(stream_cfg.clone())?;
+        let is_running = new_audio.handle.is_running();
+        *self.audio.lock() = new_audio;
+        let rig = self.active_rig.lock().clone();
+        self.apply_rig_to_dsp(&rig);
+        let eq = self.config.lock().global_eq.clone();
+        self.audio.lock().handle.send(DspCommand::SetGlobalEq(eq));
+
+        let mut cfg = self.config.lock();
+        cfg.input_device = stream_cfg.input_device;
+        cfg.output_device = stream_cfg.output_device;
+        cfg.input_channel = stream_cfg.input_channel;
+        cfg.sample_rate = stream_cfg.sample_rate;
+        cfg.buffer_size = stream_cfg.buffer_size;
+        self.storage.save_config(&cfg)?;
+        drop(cfg);
+
+        self.emit_state_changed();
+        self.emit_toast(
+            if is_running { "Audio engine started" } else { "Audio engine stopped (standby)" },
+            true,
+        );
+        Ok(())
+    }
+
+    pub fn stop_audio(&self) -> Result<()> {
+        let cfg = self.config.lock().clone();
+        *self.audio.lock() = AudioEngine::dummy_with_config(cfg.sample_rate, cfg.buffer_size);
+        self.emit_state_changed();
+        self.emit_toast("Audio engine stopped", true);
+        Ok(())
+    }
+
+    pub fn set_tuner_active(&self, active: bool) {
+        self.tuner_active.store(active, Ordering::Relaxed);
+        self.audio.lock().handle.send(DspCommand::SetTunerActive(active));
+        self.emit_state_changed();
+    }
+
+    pub fn set_test_tone(&self, active: bool) {
+        self.audio.lock().handle.set_test_tone(active);
+        self.emit_state_changed();
+    }
+
+    pub fn set_theme(&self, theme: String) {
+        let mut cfg = self.config.lock();
+        cfg.theme = theme;
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+    }
+
+    // ---- MIDI & MIDI Learn ----
+
+    pub fn connect_midi(self: &Arc<Self>, port_name: Option<String>) -> Result<()> {
+        let engine_weak = Arc::downgrade(self);
+        {
+            let mut midi = self.midi.lock();
+            if port_name.as_deref() == Some("") {
+                midi.disconnect();
+            } else {
+                midi.connect(port_name.as_deref(), move |ev| {
+                    if let Some(eng) = engine_weak.upgrade() {
+                        eng.handle_midi_event(ev);
+                    }
+                })?;
+            }
+        }
+        let mut cfg = self.config.lock();
+        cfg.midi_input_port = self.midi.lock().connected_port.clone();
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn start_midi_learn(&self, target: MidiTarget) {
+        *self.midi_learn_target.lock() = Some(target);
+        self.emit_state_changed();
+    }
+
+    pub fn cancel_midi_learn(&self) {
+        *self.midi_learn_target.lock() = None;
+        self.emit_state_changed();
+    }
+
+    pub fn delete_midi_binding(&self, id: &str) {
+        let mut cfg = self.config.lock();
+        cfg.midi_bindings.retain(|b| b.id != id);
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+    }
+
+    pub fn handle_midi_event(&self, ev: MidiEventMsg) {
+        *self.last_midi.lock() = Some(ev.clone());
+        let _ = self.events_tx.send(ServerEvent::MidiEvent(ev.clone()));
+
+        // If MIDI Learn is armed, capture this trigger!
+        if let Some(target) = self.midi_learn_target.lock().take() {
+            let binding = MidiBinding {
+                id: Uuid::new_v4().to_string(),
+                label: format!("{} → {:?}", ev.description, target),
+                trigger: ev.trigger.clone(),
+                target,
+            };
+            let mut cfg = self.config.lock();
+            cfg.midi_bindings.retain(|b| b.trigger != binding.trigger);
+            cfg.midi_bindings.push(binding.clone());
+            let _ = self.storage.save_config(&cfg);
+            drop(cfg);
+            info!("MIDI Learned: {}", binding.label);
+            self.emit_toast(format!("MIDI Learned: {}", ev.description), true);
+            self.emit_state_changed();
+            return;
+        }
+
+        // Dispatch matching bindings
+        let bindings = self.config.lock().midi_bindings.clone();
+        for b in bindings {
+            if b.trigger != ev.trigger {
+                continue;
+            }
+            match b.target {
+                MidiTarget::RigPrev if ev.raw_value > 0 => {
+                    let _ = self.step_rig(-1);
+                }
+                MidiTarget::RigNext if ev.raw_value > 0 => {
+                    let _ = self.step_rig(1);
+                }
+                MidiTarget::Footswitch { index } if ev.raw_value > 0 => {
+                    self.trigger_footswitch(index);
+                }
+                MidiTarget::SlotBypass { slot } if ev.raw_value > 0 => {
+                    let cur = self
+                        .active_rig
+                        .lock()
+                        .slots
+                        .get(slot)
+                        .and_then(|s| s.as_ref())
+                        .map(|bl| bl.enabled)
+                        .unwrap_or(false);
+                    let _ = self.set_slot_enabled(slot, !cur);
+                }
+                MidiTarget::SlotParam { slot, param_index, min, max } => {
+                    let scaled = min + (max - min) * ev.value;
+                    let _ = self.set_slot_param(slot, param_index, scaled);
+                }
+                MidiTarget::TunerToggle if ev.raw_value > 0 => {
+                    let cur = self.tuner_active.load(Ordering::Relaxed);
+                    self.set_tuner_active(!cur);
+                }
+                MidiTarget::OutputLevel { min_db, max_db } => {
+                    let mut out = self.active_rig.lock().output.clone();
+                    out.level_db = min_db + (max_db - min_db) * ev.value;
+                    self.set_output(out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn list_ir_files(&self) -> Vec<serde_json::Value> {
+        let mut files: Vec<serde_json::Value> = Vec::new();
+        let mut search_dirs: Vec<PathBuf> = vec![
+            self.storage.irs_dir(),
+            self.storage.nam_dir(),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            for rel in [
+                "Documents/NAM",
+                "Documents/IRs",
+                "Music/NAM",
+                "Music/IRs",
+                "Code/HeadRush/HeadRushFlexPrime/Neural Amp Modeler",
+                "Code/HeadRush/HeadRushFlexPrime/Impulse Responses",
+                "Code/HeadRush/HeadRushCore/Neural Amp Modeler",
+                "Code/HeadRush/HeadRushCore/Impulse Responses",
+            ] {
+                let p = home.join(rel);
+                if p.exists() {
+                    search_dirs.push(p);
+                }
+            }
+        }
+
+        fn walk(dir: &PathBuf, depth: usize, out: &mut Vec<serde_json::Value>) {
+            if depth > 4 || out.len() > 2000 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else { return; };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, depth + 1, out);
+                } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    let low = ext.to_lowercase();
+                    if low == "wav" || low == "nam" {
+                        let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        let folder = p
+                            .parent()
+                            .and_then(|d| d.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        out.push(serde_json::json!({
+                            "name": name,
+                            "folder": folder,
+                            "kind": low,
+                            "path": p.to_string_lossy().to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        for dir in search_dirs {
+            walk(&dir, 0, &mut files);
+        }
+        files.sort_by(|a, b| {
+            let an = a["name"].as_str().unwrap_or("").to_lowercase();
+            let bn = b["name"].as_str().unwrap_or("").to_lowercase();
+            an.cmp(&bn)
+        });
+        files
+    }
+}
+
+fn build_lan_info(cfg: &AppConfig) -> LanInfoDto {
+    let ip = local_ip_address::local_ip()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".into());
+    let editor_url = format!("http://{}:{}/", ip, cfg.lan_port);
+    let perform_url = format!("http://{}:{}/perform", ip, cfg.lan_port);
+    LanInfoDto {
+        enabled: cfg.lan_enabled,
+        port: cfg.lan_port,
+        host_ip: ip,
+        qr_perform_svg: render_qr_svg(&perform_url),
+        qr_editor_svg: render_qr_svg(&editor_url),
+        editor_url,
+        perform_url,
+    }
+}
+
+fn render_qr_svg(data: &str) -> String {
+    match QrCode::new(data.as_bytes()) {
+        Ok(code) => code
+            .render::<svg::Color>()
+            .min_dimensions(120, 120)
+            .dark_color(svg::Color("#0e0f11"))
+            .light_color(svg::Color("#ffffff"))
+            .build(),
+        Err(_) => String::new(),
+    }
+}
