@@ -185,6 +185,86 @@ fn test_engine_rig_lifecycle_and_scenes() {
     assert_eq!(engine.full_state().rig.slots.len(), 1);
     assert!(engine.delete_slot(0).is_err());
 
+    // Expression Pedal Auto-Engage: instant engage, delayed bypass, and cancel-on-return
+    engine.set_slot_enabled(0, false).unwrap();
+    assert!(!engine.full_state().rig.slots[0].as_ref().unwrap().enabled);
+    let mut ae_pedal = rig_core::ExpressionPedalAssignment::default_pedal(0);
+    ae_pedal.mode = "slot_param".into();
+    ae_pedal.target_slot = Some(0);
+    ae_pedal.target_param = Some(0);
+    ae_pedal.min_value = 0.0;
+    ae_pedal.max_value = 1.0;
+    ae_pedal.auto_engage = true;
+    ae_pedal.auto_engage_mode = "heel_down".into();
+    ae_pedal.auto_engage_position = 0.05;
+    ae_pedal.auto_engage_delay_ms = 60;
+    let cur_fs = engine.full_state().rig.footswitches;
+    engine.set_footswitches_and_pedals(cur_fs, Some(vec![ae_pedal]));
+    // Move above park zone -> instant engage
+    engine.apply_expression_pedal(0, 0.5, false);
+    assert!(engine.full_state().rig.slots[0].as_ref().unwrap().enabled);
+    // Park at heel -> stays engaged until delay elapses
+    engine.apply_expression_pedal(0, 0.02, false);
+    engine.poll_expression_auto_engage();
+    assert!(engine.full_state().rig.slots[0].as_ref().unwrap().enabled);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    engine.poll_expression_auto_engage();
+    assert!(!engine.full_state().rig.slots[0].as_ref().unwrap().enabled);
+
+    // MIDI Program Change (PC) auto-recall & explicit Rig / Setlist bindings (including PC 0)
+    let rig_a = engine.save_rig_as("PC Rig A".into()).unwrap();
+    let rig_b = engine.save_rig_as("PC Rig B".into()).unwrap();
+    let sl = rig_core::Setlist {
+        id: "sl-pc-test".into(),
+        name: "MIDI Gig Set".into(),
+        rig_ids: vec![rig_a.id.clone(), rig_b.id.clone()],
+    };
+    engine.save_setlist(sl.clone()).unwrap();
+    engine.select_setlist(Some(sl.id.clone()));
+    engine.set_midi_pc_config("setlist".into(), 2);
+
+    // Ch 1 PC 0 ignored when channel filter is Ch 2
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::ProgramChange { channel: 1, program: 0 },
+        value: 1.0,
+        raw_value: 0,
+        description: "Ch 1 PC 0".into(),
+    });
+    assert_eq!(engine.full_state().rig.id, rig_b.id);
+
+    // Ch 2 PC 0 recalls first rig in setlist (rig_a)
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::ProgramChange { channel: 2, program: 0 },
+        value: 1.0,
+        raw_value: 0,
+        description: "Ch 2 PC 0".into(),
+    });
+    assert_eq!(engine.full_state().rig.id, rig_a.id);
+
+    // Explicit PC binding overrides auto-PC & Setlist recall works via PC
+    engine.add_midi_binding(
+        rig_core::MidiTrigger::ProgramChange { channel: 1, program: 5 },
+        rig_core::MidiTarget::LoadRig { rig_id: rig_b.id.clone() },
+    );
+    engine.add_midi_binding(
+        rig_core::MidiTrigger::ProgramChange { channel: 1, program: 6 },
+        rig_core::MidiTarget::SelectSetlist { setlist_id: None },
+    );
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::ProgramChange { channel: 1, program: 5 },
+        value: 1.0,
+        raw_value: 5,
+        description: "Ch 1 PC 5".into(),
+    });
+    assert_eq!(engine.full_state().rig.id, rig_b.id);
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::ProgramChange { channel: 1, program: 6 },
+        value: 1.0,
+        raw_value: 6,
+        description: "Ch 1 PC 6".into(),
+    });
+    assert_eq!(engine.full_state().active_setlist_id, None);
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

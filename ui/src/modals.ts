@@ -1582,6 +1582,10 @@ export function openAssignModal(initialState: FullStateDto) {
           min_value: -48,
           max_value: 0,
           value: 1,
+          auto_engage: false,
+          auto_engage_mode: "heel_down",
+          auto_engage_position: 0.05,
+          auto_engage_delay_ms: 300,
         }
       : {
           index: idx,
@@ -1593,6 +1597,10 @@ export function openAssignModal(initialState: FullStateDto) {
           min_value: 0,
           max_value: 1,
           value: 0.5,
+          auto_engage: false,
+          auto_engage_mode: "heel_down",
+          auto_engage_position: 0.05,
+          auto_engage_delay_ms: 300,
         };
 
   const findBindingBadge = (matchType: string, idx: number): string | null => {
@@ -1778,12 +1786,51 @@ export function openAssignModal(initialState: FullStateDto) {
                                         min="${isVol ? -48 : 0}" max="${isVol ? 12 : 100}" step="${isVol ? 0.5 : 1}"
                                         style="width:68px;padding:3px 6px;font-size:12px;text-align:center" />
                                     </label>
-                                    <div style="display:flex;align-items:center;gap:6px;flex:1;min-width:130px">
-                                      <input type="range" data-ep-test="${idx}" min="0" max="1" step="0.005" value="${ep.value}"
-                                        style="flex:1;accent-color:${escapeHtml(ep.color)}" title="Sweep pedal live (Heel → Toe)" />
-                                      <strong data-ep-readout="${idx}" style="font-size:11px;min-width:48px;text-align:right;font-variant-numeric:tabular-nums">${liveReadout}</strong>
-                                    </div>
-                                  </div>`
+                                      <div style="display:flex;align-items:center;gap:6px;flex:1;min-width:130px">
+                                        <input type="range" data-ep-test="${idx}" min="0" max="1" step="0.005" value="${ep.value}"
+                                          style="flex:1;accent-color:${escapeHtml(ep.color)}" title="Sweep pedal live (Heel → Toe)" />
+                                        <strong data-ep-readout="${idx}" style="font-size:11px;min-width:48px;text-align:right;font-variant-numeric:tabular-nums">${liveReadout}</strong>
+                                      </div>
+                                    </div>`
+                                : ""
+                            }
+
+                            ${
+                              isParam
+                                ? (() => {
+                                    const aeOn = !!ep.auto_engage;
+                                    const aeMode = ep.auto_engage_mode === "toe_down" ? "toe_down" : "heel_down";
+                                    const aePosPct = Math.round((ep.auto_engage_position ?? 0.05) * 100);
+                                    const aeDelay = ep.auto_engage_delay_ms ?? 300;
+                                    return `
+                                      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:6px;border-top:1px dashed var(--line)">
+                                        <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;color:${aeOn ? "var(--accent)" : "var(--muted)"};cursor:pointer">
+                                          <input type="checkbox" data-ep-ae="${idx}" ${aeOn ? "checked" : ""} />
+                                          Auto-Engage Block
+                                        </label>
+                                        ${
+                                          aeOn
+                                            ? `<select class="select-field" data-ep-ae-mode="${idx}" style="padding:3px 6px;font-size:11px">
+                                                 <option value="heel_down" ${aeMode === "heel_down" ? "selected" : ""}>Bypass at Heel</option>
+                                                 <option value="toe_down" ${aeMode === "toe_down" ? "selected" : ""}>Bypass at Toe</option>
+                                               </select>
+                                               <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--muted)" title="Pedal threshold % where block bypasses">
+                                                 <span>Park</span>
+                                                 <input type="number" class="input-field" data-ep-ae-pos="${idx}" value="${aePosPct}" min="0" max="100" step="1"
+                                                   style="width:52px;padding:2px 5px;font-size:11px;text-align:center" />
+                                                 <span>%</span>
+                                               </label>
+                                               <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--muted)" title="Delay before bypassing after returning to park zone">
+                                                 <span>Delay</span>
+                                                 <input type="number" class="input-field" data-ep-ae-delay="${idx}" value="${aeDelay}" min="0" max="2000" step="50"
+                                                   style="width:62px;padding:2px 5px;font-size:11px;text-align:center" />
+                                                 <span>ms</span>
+                                               </label>`
+                                            : ""
+                                        }
+                                      </div>
+                                    `;
+                                  })()
                                 : ""
                             }
                           </div>
@@ -1804,6 +1851,47 @@ export function openAssignModal(initialState: FullStateDto) {
                 </select>
                 ${state.midi_learn_target ? `<button type="button" class="btn warn-pill" id="cancelLearn">Listening… Click to Cancel</button>` : ""}
               </div>
+            </div>
+
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:9px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;margin-bottom:10px">
+              <span class="label-xs">Program Change (PC) Auto-Recall</span>
+              <select class="select-field" id="midiPcMode" style="padding:4px 8px;font-size:12px">
+                <option value="setlist" ${(state.config.midi_pc_mode || "setlist") === "setlist" ? "selected" : ""}>Active Setlist (PC 0..127 → Slot order)</option>
+                <option value="all_rigs" ${state.config.midi_pc_mode === "all_rigs" ? "selected" : ""}>All Rigs (PC 0..127 → Rig order)</option>
+                <option value="bindings_only" ${state.config.midi_pc_mode === "bindings_only" ? "selected" : ""}>Explicit Bindings Only</option>
+              </select>
+              <select class="select-field" id="midiPcChan" style="padding:4px 8px;font-size:12px" title="MIDI channel filter for auto PC recall">
+                <option value="0" ${(state.config.midi_pc_channel || 0) === 0 ? "selected" : ""}>Any Channel (Omni)</option>
+                ${Array.from({ length: 16 }, (_, i) => i + 1)
+                  .map((ch) => `<option value="${ch}" ${state.config.midi_pc_channel === ch ? "selected" : ""}>Ch ${ch}</option>`)
+                  .join("")}
+              </select>
+            </div>
+
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:9px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;margin-bottom:10px">
+              <span class="label-xs">Bind Rig / Setlist</span>
+              <select class="select-field" id="pcTargetKind" style="padding:4px 8px;font-size:12px">
+                <option value="load_rig">Load Rig</option>
+                <option value="select_setlist">Select Setlist</option>
+              </select>
+              <select class="select-field" id="pcRigSel" style="padding:4px 8px;font-size:12px;max-width:210px">
+                ${state.rigs.map((r) => `<option value="${escapeHtml(r.id)}" ${r.id === state.rig.id ? "selected" : ""}>${escapeHtml(r.name)}</option>`).join("")}
+              </select>
+              <select class="select-field" id="pcSetlistSel" style="padding:4px 8px;font-size:12px;max-width:210px;display:none">
+                <option value="">All Rigs</option>
+                ${state.setlists.map((sl) => `<option value="${escapeHtml(sl.id)}">${escapeHtml(sl.name)}</option>`).join("")}
+              </select>
+              <select class="select-field" id="pcBindChan" style="padding:4px 6px;font-size:12px" title="MIDI Channel">
+                ${Array.from({ length: 16 }, (_, i) => i + 1)
+                  .map((ch) => `<option value="${ch}">Ch ${ch}</option>`)
+                  .join("")}
+              </select>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted)">
+                <span>PC</span>
+                <input type="number" class="input-field" id="pcBindNum" value="0" min="0" max="127" style="width:62px;padding:4px 6px;font-size:12px;text-align:center" />
+              </label>
+              <button type="button" class="btn primary" id="pcBindAddBtn" style="padding:5px 10px;font-size:12px">+ Bind PC</button>
+              <button type="button" class="btn" id="pcBindLearnBtn" style="padding:5px 10px;font-size:12px" title="Press a PC/CC/Note on your MIDI controller to learn">Learn MIDI</button>
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
@@ -1996,6 +2084,107 @@ export function openAssignModal(initialState: FullStateDto) {
           };
           inp.addEventListener("input", () => updateSweep(true));
           inp.addEventListener("change", () => updateSweep(false));
+        });
+
+        // Expression pedal Auto-Engage controls
+        body.querySelectorAll<HTMLInputElement>("[data-ep-ae]").forEach((cb) => {
+          cb.addEventListener("change", () => {
+            const idx = parseInt(cb.dataset.epAe!, 10);
+            pedals[idx].auto_engage = cb.checked;
+            if (pedals[idx].auto_engage_mode !== "heel_down" && pedals[idx].auto_engage_mode !== "toe_down") {
+              pedals[idx].auto_engage_mode = "heel_down";
+            }
+            if (pedals[idx].auto_engage_position === undefined) {
+              pedals[idx].auto_engage_position = 0.05;
+            }
+            if (pedals[idx].auto_engage_delay_ms === undefined) {
+              pedals[idx].auto_engage_delay_ms = 300;
+            }
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-ep-ae-mode]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            const idx = parseInt(sel.dataset.epAeMode!, 10);
+            const nextMode = sel.value === "toe_down" ? "toe_down" : "heel_down";
+            pedals[idx].auto_engage_mode = nextMode;
+            // Flip default park threshold sensibly when switching heel <-> toe
+            const curPos = pedals[idx].auto_engage_position ?? 0.05;
+            if (nextMode === "toe_down" && curPos < 0.5) pedals[idx].auto_engage_position = 0.95;
+            if (nextMode === "heel_down" && curPos > 0.5) pedals[idx].auto_engage_position = 0.05;
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLInputElement>("[data-ep-ae-pos]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            const idx = parseInt(inp.dataset.epAePos!, 10);
+            const v = parseFloat(inp.value);
+            if (!Number.isFinite(v)) return;
+            pedals[idx].auto_engage_position = Math.max(0, Math.min(100, v)) / 100;
+            saveAll();
+          });
+        });
+        body.querySelectorAll<HTMLInputElement>("[data-ep-ae-delay]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            const idx = parseInt(inp.dataset.epAeDelay!, 10);
+            const v = parseInt(inp.value, 10);
+            if (!Number.isFinite(v)) return;
+            pedals[idx].auto_engage_delay_ms = Math.max(0, Math.min(2000, v));
+            saveAll();
+          });
+        });
+
+        // MIDI Program Change auto-recall & explicit Rig/Setlist PC binding controls
+        const syncPcConfig = async () => {
+          const mode = body.querySelector<HTMLSelectElement>("#midiPcMode")?.value || "setlist";
+          const channel = parseInt(body.querySelector<HTMLSelectElement>("#midiPcChan")?.value || "0", 10) || 0;
+          await apiPost("/api/midi/pc-config", { mode, channel });
+          state = await getState();
+          showToast(
+            mode === "bindings_only"
+              ? "MIDI PC auto-recall disabled (explicit bindings only)"
+              : `MIDI PC auto-recall: ${mode === "setlist" ? "Active Setlist" : "All Rigs"} (${channel === 0 ? "Omni" : `Ch ${channel}`})`,
+            true,
+          );
+        };
+        body.querySelector("#midiPcMode")?.addEventListener("change", syncPcConfig);
+        body.querySelector("#midiPcChan")?.addEventListener("change", syncPcConfig);
+
+        const pcKindSel = body.querySelector<HTMLSelectElement>("#pcTargetKind");
+        const pcRigSel = body.querySelector<HTMLSelectElement>("#pcRigSel");
+        const pcSlSel = body.querySelector<HTMLSelectElement>("#pcSetlistSel");
+        pcKindSel?.addEventListener("change", () => {
+          const isSl = pcKindSel.value === "select_setlist";
+          if (pcRigSel) pcRigSel.style.display = isSl ? "none" : "";
+          if (pcSlSel) pcSlSel.style.display = isSl ? "" : "none";
+        });
+
+        const buildPcTarget = () => {
+          if (pcKindSel?.value === "select_setlist") {
+            const val = pcSlSel?.value || "";
+            return { type: "select_setlist", setlist_id: val || null };
+          }
+          return { type: "load_rig", rig_id: pcRigSel?.value || state.rig.id };
+        };
+
+        body.querySelector("#pcBindAddBtn")?.addEventListener("click", async () => {
+          const channel = Math.max(1, Math.min(16, parseInt(body.querySelector<HTMLSelectElement>("#pcBindChan")?.value || "1", 10) || 1));
+          const program = Math.max(0, Math.min(127, parseInt(body.querySelector<HTMLInputElement>("#pcBindNum")?.value || "0", 10) || 0));
+          await apiPost("/api/midi/binding/add", {
+            trigger: { kind: "program_change", channel, program },
+            target: buildPcTarget(),
+          });
+          state = await getState();
+          render();
+        });
+
+        body.querySelector("#pcBindLearnBtn")?.addEventListener("click", async () => {
+          await apiPost("/api/midi/learn/start", { target: buildPcTarget() });
+          state = await getState();
+          showToast("MIDI Learn armed — send Program Change, CC, or Note from your controller…", true);
+          render();
         });
 
         // MIDI controls

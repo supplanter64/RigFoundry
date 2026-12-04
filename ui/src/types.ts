@@ -153,6 +153,10 @@ export interface ExpressionPedalAssignment {
   min_value: number;
   max_value: number;
   value: number;
+  auto_engage?: boolean;
+  auto_engage_mode?: "heel_down" | "toe_down" | string;
+  auto_engage_position?: number;
+  auto_engage_delay_ms?: number;
 }
 
 export interface Rig {
@@ -251,6 +255,8 @@ export interface AppConfig {
   global_eq: GlobalEqConfig;
   global_eq_presets?: GlobalEqPreset[];
   midi_bindings: MidiBinding[];
+  midi_pc_mode?: "setlist" | "all_rigs" | "bindings_only" | string;
+  midi_pc_channel?: number;
   last_rig_id: string | null;
   last_setlist_id: string | null;
   test_wav_path?: string | null;

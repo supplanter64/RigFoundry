@@ -536,6 +536,18 @@ fn default_exp_value() -> f32 {
     1.0
 }
 
+fn default_auto_engage_mode() -> String {
+    "heel_down".into()
+}
+
+fn default_auto_engage_position() -> f32 {
+    0.05
+}
+
+fn default_auto_engage_delay_ms() -> u32 {
+    300
+}
+
 /// Expression pedal assignment (0 to 2 pedals per rig: EXP 1, EXP 2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExpressionPedalAssignment {
@@ -556,6 +568,18 @@ pub struct ExpressionPedalAssignment {
     /// Last normalized pedal position (0.0 = heel, 1.0 = toe).
     #[serde(default = "default_exp_value")]
     pub value: f32,
+    /// Automatically engage target slot when leaving the park zone, and bypass after returning.
+    #[serde(default)]
+    pub auto_engage: bool,
+    /// "heel_down" (bypass at heel <= position) or "toe_down" (bypass at toe >= position).
+    #[serde(default = "default_auto_engage_mode")]
+    pub auto_engage_mode: String,
+    /// Normalized threshold (0.0..=1.0, e.g. 0.05 for heel-down or 0.95 for toe-down).
+    #[serde(default = "default_auto_engage_position")]
+    pub auto_engage_position: f32,
+    /// Delay in milliseconds before bypassing after entering the park zone (0..=2000).
+    #[serde(default = "default_auto_engage_delay_ms")]
+    pub auto_engage_delay_ms: u32,
 }
 
 impl ExpressionPedalAssignment {
@@ -571,6 +595,10 @@ impl ExpressionPedalAssignment {
                 min_value: -48.0,
                 max_value: 0.0,
                 value: 1.0,
+                auto_engage: false,
+                auto_engage_mode: default_auto_engage_mode(),
+                auto_engage_position: default_auto_engage_position(),
+                auto_engage_delay_ms: default_auto_engage_delay_ms(),
             }
         } else {
             Self {
@@ -583,6 +611,10 @@ impl ExpressionPedalAssignment {
                 min_value: 0.0,
                 max_value: 1.0,
                 value: 0.5,
+                auto_engage: false,
+                auto_engage_mode: default_auto_engage_mode(),
+                auto_engage_position: default_auto_engage_position(),
+                auto_engage_delay_ms: default_auto_engage_delay_ms(),
             }
         }
     }
@@ -594,6 +626,8 @@ impl ExpressionPedalAssignment {
 pub enum MidiTarget {
     RigPrev,
     RigNext,
+    LoadRig { rig_id: String },
+    SelectSetlist { setlist_id: Option<String> },
     Footswitch { index: usize },
     ExpressionPedal { index: usize },
     SlotBypass { slot: usize },
@@ -685,6 +719,11 @@ impl Rig {
         for (i, ep) in self.expression_pedals.iter_mut().enumerate() {
             ep.index = i;
             ep.value = ep.value.clamp(0.0, 1.0);
+            ep.auto_engage_position = ep.auto_engage_position.clamp(0.0, 1.0);
+            ep.auto_engage_delay_ms = ep.auto_engage_delay_ms.min(2000);
+            if ep.auto_engage_mode != "heel_down" && ep.auto_engage_mode != "toe_down" {
+                ep.auto_engage_mode = default_auto_engage_mode();
+            }
         }
         self.tempo_bpm = self.tempo_bpm.clamp(30.0, 260.0);
     }
@@ -696,6 +735,10 @@ pub struct Setlist {
     pub id: String,
     pub name: String,
     pub rig_ids: Vec<String>,
+}
+
+fn default_midi_pc_mode() -> String {
+    "setlist".into()
 }
 
 /// Persistent application settings (`config.json`).
@@ -716,6 +759,12 @@ pub struct AppConfig {
     pub global_eq_presets: Vec<GlobalEqPreset>,
     #[serde(default)]
     pub midi_bindings: Vec<MidiBinding>,
+    /// Program Change auto-recall mode: "setlist", "all_rigs", or "bindings_only".
+    #[serde(default = "default_midi_pc_mode")]
+    pub midi_pc_mode: String,
+    /// MIDI channel filter for Program Change auto-recall (0 = Omni, 1..=16 = specific channel).
+    #[serde(default)]
+    pub midi_pc_channel: u8,
     pub last_rig_id: Option<String>,
     pub last_setlist_id: Option<String>,
     #[serde(default)]
@@ -744,6 +793,8 @@ impl Default for AppConfig {
             global_eq: GlobalEqConfig::default(),
             global_eq_presets: Vec::new(),
             midi_bindings: Vec::new(),
+            midi_pc_mode: default_midi_pc_mode(),
+            midi_pc_channel: 0,
             last_rig_id: None,
             last_setlist_id: None,
             test_wav_path: None,

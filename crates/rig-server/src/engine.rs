@@ -7,7 +7,7 @@ use rig_audio::{
 };
 use rig_core::{
     AppConfig, ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, GlobalEqPreset,
-    HistoryEntry, InputConfig, MidiBinding, MidiTarget, MixConfig, OutputConfig,
+    HistoryEntry, InputConfig, MidiBinding, MidiTarget, MidiTrigger, MixConfig, OutputConfig,
     ParameterDescriptor, ParamOverride, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
     RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame,
     MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
@@ -147,6 +147,7 @@ pub struct RigEngine {
     main_thread_runner: Mutex<Option<MainThreadRunner>>,
     recent_host_param_writes: Mutex<HashMap<(usize, usize), std::time::Instant>>,
     di_recording_buf: Mutex<Option<(u32, Vec<f32>, Vec<f32>)>>,
+    exp_parked_since: Mutex<[Option<std::time::Instant>; MAX_EXPRESSION_PEDALS]>,
 }
 
 impl RigEngine {
@@ -216,6 +217,7 @@ impl RigEngine {
             main_thread_runner: Mutex::new(None),
             recent_host_param_writes: Mutex::new(HashMap::new()),
             di_recording_buf: Mutex::new(None),
+            exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
         });
 
         // Apply initial rig & global EQ to DSP graph
@@ -967,6 +969,7 @@ impl RigEngine {
 
     pub fn load_rig_by_id(&self, id: &str) -> Result<()> {
         let rig = self.storage.load_rig(id)?;
+        *self.exp_parked_since.lock() = [None; MAX_EXPRESSION_PEDALS];
         self.apply_rig_to_dsp(&rig);
         *self.active_rig.lock() = rig.clone();
         *self.history.lock() = RigHistory::new(rig.clone());
@@ -2053,8 +2056,14 @@ impl RigEngine {
             for (i, ep) in eps.iter_mut().enumerate() {
                 ep.index = i;
                 ep.value = ep.value.clamp(0.0, 1.0);
+                ep.auto_engage_position = ep.auto_engage_position.clamp(0.0, 1.0);
+                ep.auto_engage_delay_ms = ep.auto_engage_delay_ms.min(2000);
+                if ep.auto_engage_mode != "heel_down" && ep.auto_engage_mode != "toe_down" {
+                    ep.auto_engage_mode = "heel_down".into();
+                }
             }
             rig.expression_pedals = eps;
+            *self.exp_parked_since.lock() = [None; MAX_EXPRESSION_PEDALS];
         }
         let snap = rig.clone();
         drop(rig);
@@ -2111,11 +2120,37 @@ impl RigEngine {
                             b.params.insert(param_index, scaled);
                         }
                     }
+                    let mut auto_bypass_changed = false;
+                    if ep.auto_engage && index < MAX_EXPRESSION_PEDALS {
+                        let pos = ep.auto_engage_position.clamp(0.0, 1.0);
+                        let (in_park, clearly_active) = if ep.auto_engage_mode == "toe_down" {
+                            (v >= pos, v < (pos - 0.015).max(0.01))
+                        } else {
+                            (v <= pos, v > (pos + 0.015).min(0.99))
+                        };
+                        if clearly_active {
+                            self.exp_parked_since.lock()[index] = None;
+                            if self.set_slot_enabled_fast(slot, true) {
+                                auto_bypass_changed = true;
+                            }
+                        } else if in_park {
+                            if ep.auto_engage_delay_ms == 0 {
+                                self.exp_parked_since.lock()[index] = None;
+                                if self.set_slot_enabled_fast(slot, false) {
+                                    auto_bypass_changed = true;
+                                }
+                            } else {
+                                let mut parked = self.exp_parked_since.lock();
+                                parked[index].get_or_insert_with(std::time::Instant::now);
+                            }
+                        }
+                    }
+
                     let _ = self.events_tx.send(ServerEvent::ParamSync {
                         slot,
                         updates: vec![(param_index, scaled)],
                     });
-                    if emit_state {
+                    if emit_state || auto_bypass_changed {
                         self.emit_state_changed();
                     }
                 }
@@ -2125,6 +2160,78 @@ impl RigEngine {
                     self.emit_state_changed();
                 }
             }
+        }
+    }
+
+    /// Fast, non-history bypass flip used by Expression Pedal Auto-Engage.
+    /// Returns `true` if the slot's enabled state actually changed.
+    fn set_slot_enabled_fast(&self, slot: usize, enabled: bool) -> bool {
+        let changed = {
+            let mut rig = self.active_rig.lock();
+            match rig.slots.get_mut(slot).and_then(|s| s.as_mut()) {
+                Some(b) if b.enabled != enabled => {
+                    b.enabled = enabled;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.audio
+                .lock()
+                .handle
+                .send(DspCommand::SetSlotEnabled { slot, enabled });
+        }
+        changed
+    }
+
+    /// Called every 50 ms on a background task to fire delayed Expression Pedal Auto-Engage bypasses.
+    /// No-op when no pedal is waiting in its park zone.
+    pub fn poll_expression_auto_engage(&self) {
+        let now = std::time::Instant::now();
+        let pending = {
+            let parked = self.exp_parked_since.lock();
+            if parked.iter().all(|p| p.is_none()) {
+                return;
+            }
+            *parked
+        };
+
+        let mut any_changed = false;
+        for (index, since_opt) in pending.into_iter().enumerate() {
+            let Some(since) = since_opt else { continue; };
+            let ep_opt = self.active_rig.lock().expression_pedals.get(index).cloned();
+            let Some(ep) = ep_opt else {
+                self.exp_parked_since.lock()[index] = None;
+                continue;
+            };
+            if !ep.auto_engage || ep.mode != "slot_param" {
+                self.exp_parked_since.lock()[index] = None;
+                continue;
+            }
+            let Some(slot) = ep.target_slot else {
+                self.exp_parked_since.lock()[index] = None;
+                continue;
+            };
+            let pos = ep.auto_engage_position.clamp(0.0, 1.0);
+            let still_parked = if ep.auto_engage_mode == "toe_down" {
+                ep.value >= pos
+            } else {
+                ep.value <= pos
+            };
+            if !still_parked {
+                self.exp_parked_since.lock()[index] = None;
+                continue;
+            }
+            if now.duration_since(since) >= std::time::Duration::from_millis(ep.auto_engage_delay_ms as u64) {
+                self.exp_parked_since.lock()[index] = None;
+                if self.set_slot_enabled_fast(slot, false) {
+                    any_changed = true;
+                }
+            }
+        }
+        if any_changed {
+            self.emit_state_changed();
         }
     }
 
@@ -2524,25 +2631,94 @@ impl RigEngine {
         self.emit_state_changed();
     }
 
+    pub fn set_midi_pc_config(&self, mode: String, channel: u8) {
+        let clean_mode = match mode.as_str() {
+            "setlist" | "all_rigs" | "bindings_only" => mode,
+            _ => "setlist".into(),
+        };
+        let mut cfg = self.config.lock();
+        cfg.midi_pc_mode = clean_mode;
+        cfg.midi_pc_channel = channel.min(16);
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+    }
+
+    fn describe_midi_target(&self, target: &MidiTarget) -> String {
+        match target {
+            MidiTarget::RigPrev => "Prev Rig".to_string(),
+            MidiTarget::RigNext => "Next Rig".to_string(),
+            MidiTarget::LoadRig { rig_id } => {
+                let name = self
+                    .rigs
+                    .lock()
+                    .iter()
+                    .find(|r| &r.id == rig_id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "Rig".to_string());
+                format!("Rig: {}", name)
+            }
+            MidiTarget::SelectSetlist { setlist_id } => {
+                let name = match setlist_id {
+                    Some(id) => self
+                        .setlists
+                        .lock()
+                        .iter()
+                        .find(|s| &s.id == id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| "Setlist".to_string()),
+                    None => "All Rigs".to_string(),
+                };
+                format!("Setlist: {}", name)
+            }
+            MidiTarget::Footswitch { index } => format!("FS {}", index + 1),
+            MidiTarget::ExpressionPedal { index } => format!("EXP {}", index + 1),
+            MidiTarget::SlotBypass { slot } => format!("Slot {} Bypass", slot + 1),
+            MidiTarget::SlotParam { slot, param_index, .. } => {
+                format!("Slot {} Param {}", slot + 1, param_index + 1)
+            }
+            MidiTarget::TapTempo => "Tap Tempo".to_string(),
+            MidiTarget::TunerToggle => "Tuner".to_string(),
+            MidiTarget::OutputLevel { .. } => "Master Volume".to_string(),
+        }
+    }
+
+    fn describe_midi_trigger(trigger: &MidiTrigger) -> String {
+        match trigger {
+            MidiTrigger::Cc { channel, controller } => format!("Ch {} CC {}", channel, controller),
+            MidiTrigger::Note { channel, note } => format!("Ch {} Note {}", channel, note),
+            MidiTrigger::ProgramChange { channel, program } => {
+                format!("Ch {} PC {}", channel, program)
+            }
+        }
+    }
+
+    pub fn add_midi_binding(&self, trigger: MidiTrigger, target: MidiTarget) -> MidiBinding {
+        let target_desc = self.describe_midi_target(&target);
+        let trig_desc = Self::describe_midi_trigger(&trigger);
+        let binding = MidiBinding {
+            id: Uuid::new_v4().to_string(),
+            label: format!("{} → {}", trig_desc, target_desc),
+            trigger,
+            target,
+        };
+        let mut cfg = self.config.lock();
+        cfg.midi_bindings.retain(|b| b.trigger != binding.trigger);
+        cfg.midi_bindings.push(binding.clone());
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_toast(format!("MIDI Bound: {}", binding.label), true);
+        self.emit_state_changed();
+        binding
+    }
+
     pub fn handle_midi_event(&self, ev: MidiEventMsg) {
         *self.last_midi.lock() = Some(ev.clone());
         let _ = self.events_tx.send(ServerEvent::MidiEvent(ev.clone()));
 
         // If MIDI Learn is armed, capture this trigger!
         if let Some(target) = self.midi_learn_target.lock().take() {
-            let target_desc = match &target {
-                MidiTarget::RigPrev => "Prev Rig".to_string(),
-                MidiTarget::RigNext => "Next Rig".to_string(),
-                MidiTarget::Footswitch { index } => format!("FS {}", index + 1),
-                MidiTarget::ExpressionPedal { index } => format!("EXP {}", index + 1),
-                MidiTarget::SlotBypass { slot } => format!("Slot {} Bypass", slot + 1),
-                MidiTarget::SlotParam { slot, param_index, .. } => {
-                    format!("Slot {} Param {}", slot + 1, param_index + 1)
-                }
-                MidiTarget::TapTempo => "Tap Tempo".to_string(),
-                MidiTarget::TunerToggle => "Tuner".to_string(),
-                MidiTarget::OutputLevel { .. } => "Master Volume".to_string(),
-            };
+            let target_desc = self.describe_midi_target(&target);
             let binding = MidiBinding {
                 id: Uuid::new_v4().to_string(),
                 label: format!("{} → {}", ev.description, target_desc),
@@ -2560,26 +2736,56 @@ impl RigEngine {
             return;
         }
 
-        // Dispatch matching bindings
-        let bindings = self.config.lock().midi_bindings.clone();
+        // Dispatch matching explicit bindings first
+        let (bindings, pc_mode, pc_channel) = {
+            let cfg = self.config.lock();
+            (
+                cfg.midi_bindings.clone(),
+                cfg.midi_pc_mode.clone(),
+                cfg.midi_pc_channel,
+            )
+        };
+        // Program Change messages can legitimately carry program 0 (raw_value == 0).
+        let is_pressed = matches!(ev.trigger, MidiTrigger::ProgramChange { .. }) || ev.raw_value > 0;
+        let mut matched_any = false;
         for b in bindings {
             if b.trigger != ev.trigger {
                 continue;
             }
+            matched_any = true;
             match b.target {
-                MidiTarget::RigPrev if ev.raw_value > 0 => {
+                MidiTarget::RigPrev if is_pressed => {
                     let _ = self.step_rig(-1);
                 }
-                MidiTarget::RigNext if ev.raw_value > 0 => {
+                MidiTarget::RigNext if is_pressed => {
                     let _ = self.step_rig(1);
                 }
-                MidiTarget::Footswitch { index } if ev.raw_value > 0 => {
+                MidiTarget::LoadRig { rig_id } if is_pressed => {
+                    if self.active_rig.lock().id != rig_id {
+                        let _ = self.load_rig_by_id(&rig_id);
+                    }
+                }
+                MidiTarget::SelectSetlist { setlist_id } if is_pressed => {
+                    self.select_setlist(setlist_id.clone());
+                    let sl_name = match setlist_id {
+                        Some(id) => self
+                            .setlists
+                            .lock()
+                            .iter()
+                            .find(|s| s.id == id)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_else(|| "Setlist".to_string()),
+                        None => "All Rigs".to_string(),
+                    };
+                    self.emit_toast(format!("MIDI Setlist → {}", sl_name), true);
+                }
+                MidiTarget::Footswitch { index } if is_pressed => {
                     self.trigger_footswitch(index);
                 }
                 MidiTarget::ExpressionPedal { index } => {
                     self.apply_expression_pedal(index, ev.value, false);
                 }
-                MidiTarget::SlotBypass { slot } if ev.raw_value > 0 => {
+                MidiTarget::SlotBypass { slot } if is_pressed => {
                     let cur = self
                         .active_rig
                         .lock()
@@ -2594,7 +2800,7 @@ impl RigEngine {
                     let scaled = min + (max - min) * ev.value;
                     let _ = self.set_slot_param(slot, param_index, scaled);
                 }
-                MidiTarget::TunerToggle if ev.raw_value > 0 => {
+                MidiTarget::TunerToggle if is_pressed => {
                     let cur = self.tuner_active.load(Ordering::Relaxed);
                     self.set_tuner_active(!cur);
                 }
@@ -2604,6 +2810,28 @@ impl RigEngine {
                     self.set_output(out);
                 }
                 _ => {}
+            }
+        }
+
+        // Automatic Program Change → Setlist / All Rigs recall when no explicit binding matched
+        if !matched_any {
+            if let MidiTrigger::ProgramChange { channel, program } = ev.trigger {
+                let chan_ok = pc_channel == 0 || pc_channel == channel;
+                if chan_ok && pc_mode != "bindings_only" {
+                    let target_id = if pc_mode == "all_rigs" {
+                        self.rigs.lock().get(program as usize).map(|r| r.id.clone())
+                    } else {
+                        self.current_ordered_rig_ids().get(program as usize).cloned()
+                    };
+                    if let Some(rig_id) = target_id {
+                        if self.active_rig.lock().id != rig_id {
+                            if self.load_rig_by_id(&rig_id).is_ok() {
+                                let rig_name = self.active_rig.lock().name.clone();
+                                self.emit_toast(format!("MIDI PC {} → {}", program, rig_name), true);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

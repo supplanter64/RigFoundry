@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use rig_audio::{AudioStreamConfig, TestGuitarStyle};
 use rig_core::{
     ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, InputConfig, MidiTarget,
-    MixConfig, OutputConfig, Rig, RoutingTopology, Setlist, SlotStrip,
+    MidiTrigger, MixConfig, OutputConfig, Rig, RoutingTopology, Setlist, SlotStrip,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -105,6 +105,8 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
             post(upload_test_wav).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/midi/connect", post(connect_midi))
+        .route("/api/midi/pc-config", post(set_midi_pc_config))
+        .route("/api/midi/binding/add", post(add_midi_binding))
         .route("/api/midi/learn/start", post(start_midi_learn))
         .route("/api/midi/learn/cancel", post(cancel_midi_learn))
         .route("/api/midi/binding/delete", post(delete_midi_binding))
@@ -147,13 +149,14 @@ pub async fn serve_with_listener(
         }
     });
 
-    // Drain lock-free dry DI recording ring buffer every 50 ms when recording is active (no-op when idle).
+    // Drain lock-free dry DI recording ring buffer & check expression auto-engage timers every 50 ms.
     let rec_eng = engine.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         loop {
             tick.tick().await;
             rec_eng.drain_di_recording();
+            rec_eng.poll_expression_auto_engage();
         }
     });
 
@@ -679,6 +682,29 @@ async fn cancel_midi_learn(State(eng): State<Arc<RigEngine>>) -> ApiResult {
 async fn delete_midi_binding(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
     eng.delete_midi_binding(&req.id);
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MidiPcConfigReq {
+    mode: String,
+    #[serde(default)]
+    channel: u8,
+}
+
+async fn set_midi_pc_config(State(eng): State<Arc<RigEngine>>, Json(req): Json<MidiPcConfigReq>) -> ApiResult {
+    eng.set_midi_pc_config(req.mode, req.channel);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct AddMidiBindingReq {
+    trigger: MidiTrigger,
+    target: MidiTarget,
+}
+
+async fn add_midi_binding(State(eng): State<Arc<RigEngine>>, Json(req): Json<AddMidiBindingReq>) -> ApiResult {
+    let binding = eng.add_midi_binding(req.trigger, req.target);
+    Ok(Json(json!({ "ok": true, "binding": binding })))
 }
 
 #[derive(Deserialize)]

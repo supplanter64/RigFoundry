@@ -148,14 +148,18 @@ function render() {
                 ${pedals
                   .map((ep, idx) => {
                     const pct = Math.round(Math.max(0, Math.min(1, ep.value)) * 100);
+                    const hasAe = !!ep.auto_engage && ep.mode === "slot_param" && ep.target_slot !== null;
+                    const aeEngaged = hasAe ? !!rig.slots[ep.target_slot!]?.enabled : false;
+                    const aePosPct = Math.round((ep.auto_engage_position ?? 0.05) * 100);
                     return `
                       <div class="exp-treadle" data-exp="${idx}" style="--c:${escapeHtml(ep.color)}">
                         <div class="exp-head">
-                          <span class="exp-badge">EXP ${idx + 1}</span>
+                          <span class="exp-badge">EXP ${idx + 1}${hasAe ? ` <span class="exp-ae-pill ${aeEngaged ? "on" : ""}">${aeEngaged ? "AUTO ON" : "AUTO OFF"}</span>` : ""}</span>
                           <strong class="exp-readout" data-exp-val="${idx}">${escapeHtml(expReadout(ep))}</strong>
                         </div>
                         <div class="exp-track" data-exp-track="${idx}" title="Drag up/down (Toe/Heel)">
                           <div class="exp-fill" data-exp-fill="${idx}" style="height:${pct}%"></div>
+                          ${hasAe ? `<div class="exp-ae-mark" style="bottom:${aePosPct}%" title="Auto-Engage threshold (${aePosPct}%)"></div>` : ""}
                           <div class="exp-thumb" data-exp-thumb="${idx}" style="bottom:${pct}%"></div>
                         </div>
                         <div class="exp-foot">

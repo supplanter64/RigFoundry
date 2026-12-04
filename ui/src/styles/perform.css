@@ -103,6 +103,30 @@
   font-weight: 800;
   letter-spacing: 0.06em;
   color: var(--c);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.exp-ae-pill {
+  font-size: 8px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--panel-2);
+}
+.exp-ae-pill.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+}
+.exp-ae-mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--warn) 70%, transparent);
+  pointer-events: none;
 }
 
 .exp-readout {
