@@ -1,14 +1,79 @@
 export interface KnobSpec {
   label: string;
+  /** Original plugin parameter name when `label` may be customized */
+  originalLabel?: string;
   /** Normalized 0..1 */
   norm: number;
   defaultNorm: number;
   formatValue: (norm: number) => string;
+  /** Optional clean text to prefill inline value editor */
+  editValue?: (norm: number) => string;
+  /** Parse typed value string into normalized 0..1 (null if invalid) */
+  parseValue?: (raw: string) => number | null;
   mode: "knobs" | "sliders";
   onChange: (norm: number) => void;
   pinned?: boolean;
   onTogglePin?: () => void;
   onMidiLearn?: () => void;
+  /** When provided, clicking the label (or ✎ tool) renames the knob; empty string resets to original */
+  onRenameLabel?: (nextLabel: string) => void;
+}
+
+export function parseNumberToken(raw: string, allowK = false): number | null {
+  const s = raw.trim().toLowerCase().replace(/,/g, "");
+  if (!s) return null;
+  const m = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+))\s*(k(?:hz)?)?/i);
+  if (!m) return null;
+  let num = parseFloat(m[1]);
+  if (!Number.isFinite(num)) return null;
+  if (allowK && m[2]) num *= 1000;
+  return num;
+}
+
+export function parseLinear(min: number, max: number, allowK = false): (raw: string) => number | null {
+  return (raw: string) => {
+    const num = parseNumberToken(raw, allowK);
+    if (num === null || max === min) return null;
+    return Math.max(0, Math.min(1, (num - min) / (max - min)));
+  };
+}
+
+export function parsePercent(raw: string): number | null {
+  const num = parseNumberToken(raw, false);
+  if (num === null) return null;
+  return Math.max(0, Math.min(1, num / 100));
+}
+
+export function parsePan(raw: string): number | null {
+  const s = raw.trim().toUpperCase();
+  if (!s) return null;
+  if (s === "C" || s === "CENTER" || s === "0") return 0.5;
+  const lMatch = s.match(/^L\s*(\d+(?:\.\d+)?)$/);
+  if (lMatch) {
+    const v = Math.max(0, Math.min(100, parseFloat(lMatch[1])));
+    return Math.max(0, Math.min(1, 0.5 - v / 200));
+  }
+  const rMatch = s.match(/^R\s*(\d+(?:\.\d+)?)$/);
+  if (rMatch) {
+    const v = Math.max(0, Math.min(100, parseFloat(rMatch[1])));
+    return Math.max(0, Math.min(1, 0.5 + v / 200));
+  }
+  const num = parseNumberToken(s, false);
+  if (num === null) return null;
+  return Math.max(0, Math.min(1, (num + 100) / 200));
+}
+
+export function parseToggle(raw: string): number | null {
+  const s = raw.trim().toLowerCase();
+  if (s === "on" || s === "1" || s === "true" || s === "yes") return 1;
+  if (s === "off" || s === "0" || s === "false" || s === "no") return 0;
+  return null;
+}
+
+function defaultEditString(formatted: string): string {
+  const trimmed = formatted.trim();
+  const m = trimmed.match(/^([+-]?(?:\d+\.?\d*|\.\d+))/);
+  return m ? m[1] : trimmed;
 }
 
 const START_ANG = 135; // degrees (bottom-left)
@@ -57,30 +122,157 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
   let current = Math.max(0, Math.min(1, spec.norm));
 
   const toolsHtml = () => {
-    if (!spec.onTogglePin && !spec.onMidiLearn) return "";
+    if (!spec.onTogglePin && !spec.onMidiLearn && !spec.onRenameLabel) return "";
     return `<div class="knob-tools">
+      ${spec.onRenameLabel ? `<button type="button" class="mini-act" data-act="rename" title="Rename parameter knob">✎</button>` : ""}
       ${spec.onTogglePin ? `<button type="button" class="mini-act ${spec.pinned ? "pinned" : ""}" data-act="pin" title="${spec.pinned ? "Unpin" : "Pin to top"}">★</button>` : ""}
       ${spec.onMidiLearn ? `<button type="button" class="mini-act" data-act="midi" title="MIDI Learn parameter">M</button>` : ""}
     </div>`;
+  };
+
+  const isCustomized = !!(spec.originalLabel && spec.label !== spec.originalLabel);
+  const labelTitle = spec.onRenameLabel
+    ? isCustomized
+      ? `${spec.label} (original: ${spec.originalLabel}) — Click to rename`
+      : `${spec.label} — Click to rename`
+    : spec.label;
+
+  let editingVal = false;
+  let editingLabel = false;
+
+  const attachValueEditor = (valEl: HTMLElement, applyNorm: (n: number) => void) => {
+    valEl.classList.add("editable");
+    valEl.title = "Click to type a value";
+    valEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (editingVal) return;
+      editingVal = true;
+      beginDrag();
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "knob-inline-input";
+      const formatted = spec.formatValue(current);
+      inp.value = spec.editValue ? spec.editValue(current) : defaultEditString(formatted);
+      valEl.textContent = "";
+      valEl.appendChild(inp);
+      inp.focus();
+      inp.select();
+
+      let finished = false;
+      const finish = (commit: boolean) => {
+        if (finished) return;
+        finished = true;
+        const raw = inp.value;
+        editingVal = false;
+        if (commit) {
+          const parser = spec.parseValue ?? parsePercent;
+          const parsed = parser(raw);
+          if (parsed !== null && Number.isFinite(parsed)) {
+            current = Math.max(0, Math.min(1, parsed));
+            applyNorm(current);
+            spec.onChange(current);
+          } else {
+            valEl.textContent = spec.formatValue(current);
+          }
+        } else {
+          valEl.textContent = spec.formatValue(current);
+        }
+        endDragGlobal();
+      };
+
+      inp.addEventListener("keydown", (ke) => {
+        if (ke.key === "Enter") {
+          ke.preventDefault();
+          finish(true);
+        } else if (ke.key === "Escape") {
+          ke.preventDefault();
+          finish(false);
+        }
+      });
+      inp.addEventListener("pointerdown", (pe) => pe.stopPropagation());
+      inp.addEventListener("click", (ce) => ce.stopPropagation());
+      inp.addEventListener("blur", () => finish(true));
+    });
+  };
+
+  const attachLabelEditor = (labelEl: HTMLElement, cell: HTMLElement) => {
+    if (!spec.onRenameLabel) return;
+    labelEl.classList.add("editable");
+    if (isCustomized) labelEl.classList.add("customized");
+    const startRename = (ev?: Event) => {
+      ev?.stopPropagation();
+      if (editingLabel) return;
+      editingLabel = true;
+      beginDrag();
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "knob-label-input";
+      inp.maxLength = 48;
+      inp.value = spec.label;
+      inp.placeholder = spec.originalLabel || spec.label;
+      inp.title = "Enter custom name (leave empty to reset to plugin default)";
+      labelEl.textContent = "";
+      labelEl.appendChild(inp);
+      inp.focus();
+      inp.select();
+
+      let finished = false;
+      const finish = (commit: boolean) => {
+        if (finished) return;
+        finished = true;
+        const next = inp.value.trim();
+        editingLabel = false;
+        const orig = spec.originalLabel || spec.label;
+        const effective = next || orig;
+        labelEl.textContent = effective;
+        if (commit) {
+          const changed = next === "" ? spec.label !== orig : next !== spec.label;
+          if (changed) {
+            spec.onRenameLabel?.(next === orig ? "" : next);
+          }
+        }
+        endDragGlobal();
+      };
+
+      inp.addEventListener("keydown", (ke) => {
+        if (ke.key === "Enter") {
+          ke.preventDefault();
+          finish(true);
+        } else if (ke.key === "Escape") {
+          ke.preventDefault();
+          finish(false);
+        }
+      });
+      inp.addEventListener("pointerdown", (pe) => pe.stopPropagation());
+      inp.addEventListener("click", (ce) => ce.stopPropagation());
+      inp.addEventListener("blur", () => finish(true));
+    };
+
+    labelEl.addEventListener("click", startRename);
+    cell.querySelector('[data-act="rename"]')?.addEventListener("click", startRename);
   };
 
   if (spec.mode === "sliders") {
     const cell: KnobElement = document.createElement("div");
     cell.className = "slider-cell";
     cell.innerHTML = `
-      <span class="label-xs" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(spec.label)}</span>
+      <span class="label-xs slider-label" data-label title="${escapeHtml(labelTitle)}">${escapeHtml(spec.label)}</span>
       <span class="knob-val" data-val>${escapeHtml(spec.formatValue(current))}</span>
       <input type="range" min="0" max="1" step="0.002" value="${current}" />
       ${toolsHtml()}
     `;
     const range = cell.querySelector("input") as HTMLInputElement;
     const valEl = cell.querySelector("[data-val]") as HTMLElement;
+    const labelEl = cell.querySelector("[data-label]") as HTMLElement;
     let draggingSlider = false;
+    const applySlider = (n: number) => {
+      range.value = String(n);
+      valEl.textContent = spec.formatValue(n);
+    };
     cell.setExternalValue = (norm: number) => {
-      if (draggingSlider) return;
+      if (draggingSlider || editingVal) return;
       current = Math.max(0, Math.min(1, norm));
-      range.value = String(current);
-      valEl.textContent = spec.formatValue(current);
+      applySlider(current);
     };
     const finishSlider = () => {
       if (!draggingSlider) return;
@@ -104,10 +296,11 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
     });
     range.addEventListener("dblclick", () => {
       current = spec.defaultNorm;
-      range.value = String(current);
-      valEl.textContent = spec.formatValue(current);
+      applySlider(current);
       spec.onChange(current);
     });
+    attachValueEditor(valEl, applySlider);
+    attachLabelEditor(labelEl, cell);
     wireMiniTools(cell, spec);
     return cell;
   }
@@ -125,13 +318,14 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
       <line class="knob-ptr" data-ptr x1="32" y1="32" x2="32" y2="18" />
     </svg>
     <div class="knob-val" data-val>${escapeHtml(spec.formatValue(current))}</div>
-    <div class="knob-name" title="${escapeHtml(spec.label)}">${escapeHtml(spec.label)}</div>
+    <div class="knob-name" data-label title="${escapeHtml(labelTitle)}">${escapeHtml(spec.label)}</div>
   `;
 
   const svg = cell.querySelector("svg") as SVGSVGElement;
   const arcEl = cell.querySelector("[data-arc]") as SVGPathElement;
   const ptrEl = cell.querySelector("[data-ptr]") as SVGLineElement;
   const valEl = cell.querySelector("[data-val]") as HTMLElement;
+  const labelEl = cell.querySelector("[data-label]") as HTMLElement;
 
   const updateVisual = (v: number) => {
     const clamped = Math.max(0, Math.min(1, v));
@@ -143,16 +337,20 @@ export function createKnobControl(spec: KnobSpec): KnobElement {
     ptrEl.setAttribute("y1", iy.toFixed(2));
     ptrEl.setAttribute("x2", px.toFixed(2));
     ptrEl.setAttribute("y2", py.toFixed(2));
-    valEl.textContent = spec.formatValue(clamped);
+    if (!editingVal) {
+      valEl.textContent = spec.formatValue(clamped);
+    }
     svg.setAttribute("aria-valuenow", clamped.toFixed(3));
   };
   updateVisual(current);
   let draggingKnob = false;
   cell.setExternalValue = (norm: number) => {
-    if (draggingKnob) return;
+    if (draggingKnob || editingVal) return;
     current = Math.max(0, Math.min(1, norm));
     updateVisual(current);
   };
+  attachValueEditor(valEl, updateVisual);
+  attachLabelEditor(labelEl, cell);
 
   svg.addEventListener("pointerdown", (downEv) => {
     if (downEv.button !== 0) return;

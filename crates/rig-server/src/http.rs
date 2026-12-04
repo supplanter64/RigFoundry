@@ -72,6 +72,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/param", post(set_slot_param))
         .route("/api/chain/slot/strip", post(set_slot_strip))
         .route("/api/chain/slot/pin", post(set_slot_pinned))
+        .route("/api/chain/slot/param-label", post(set_slot_param_label))
         .route("/api/chain/slot/preset", post(load_slot_preset))
         .route("/api/chain/slot/file", post(set_slot_file))
         .route("/api/chain/slot/gui", post(open_slot_gui))
@@ -364,6 +365,19 @@ struct PinReq { slot: usize, pinned_params: Vec<usize> }
 
 async fn set_slot_pinned(State(eng): State<Arc<RigEngine>>, Json(req): Json<PinReq>) -> ApiResult {
     eng.set_slot_pinned(req.slot, req.pinned_params)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ParamLabelReq {
+    slot: usize,
+    param_index: usize,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn set_slot_param_label(State(eng): State<Arc<RigEngine>>, Json(req): Json<ParamLabelReq>) -> ApiResult {
+    eng.set_slot_param_label(req.slot, req.param_index, req.label)?;
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -1,6 +1,6 @@
 import { apiPost, connectWs, getState } from "./api/client";
 import { escapeHtml } from "./knobs";
-import { openGlobalEqModal } from "./modals";
+import { isGlobalEqOpen, openGlobalEqModal } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, TelemetryFrame } from "./types";
 
@@ -56,7 +56,7 @@ function render() {
           <span class="label-xs" style="font-size:12px">${escapeHtml(activeSl ? activeSl.name : "ALL RIGS")}</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn ${s.config.global_eq.enabled ? "active-pill" : ""}" id="perfEq">EQ</button>
+          <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="perfEq" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
           <span class="btn" style="cursor:default;font-variant-numeric:tabular-nums">${rig.tempo_bpm.toFixed(1)} BPM</span>
           <button type="button" class="btn" id="perfTheme">◐</button>
           <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="perfTuner">Tuner</button>

@@ -246,6 +246,9 @@ pub struct SlotBlock {
     /// User-pinned parameter indices shown prominently at the top of the editor.
     #[serde(default)]
     pub pinned_params: Vec<usize>,
+    /// Optional user-defined custom labels for plugin parameters (param index -> custom name).
+    #[serde(default)]
+    pub param_labels: HashMap<usize, String>,
     /// Base64-encoded opaque plugin binary state chunk (AU plist / VST3 stream).
     #[serde(default)]
     pub state_b64: Option<String>,
@@ -616,6 +619,7 @@ mod tests {
             strip: SlotStrip::default(),
             params: HashMap::from([(0, 0.5)]),
             pinned_params: vec![0],
+            param_labels: HashMap::from([(0, "Boost Level".into())]),
             state_b64: None,
             file_path: None,
             preset_name: None,

@@ -1,8 +1,8 @@
 import { apiPost, connectWs, getState, showToast } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
-import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, type KnobElement } from "./knobs";
-import { openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openPluginPicker, openPromptModal, openSetlistManagerModal } from "./modals";
+import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, parseLinear, parsePan, parsePercent, parseToggle, type KnobElement } from "./knobs";
+import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openPluginPicker, openPromptModal, openSetlistManagerModal } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
 
@@ -222,7 +222,7 @@ function render() {
         <a href="/perform" class="btn">Perform</a>
         <button type="button" class="btn" id="assignBtn">Assign / MIDI</button>
         <button type="button" class="btn ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn">${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}</button>
-        <button type="button" class="btn ${s.config.global_eq.enabled ? "active-pill" : ""}" id="eqBtn">EQ</button>
+        <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="eqBtn" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
         <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn">Tuner</button>
 
         <div class="pop-wrap">
@@ -454,6 +454,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (inp.gain_db + 18) / 36,
       defaultNorm: 0.5,
       formatValue: (n) => `${(-18 + n * 36).toFixed(1)} dB`,
+      parseValue: parseLinear(-18, 18),
       mode,
       onChange: (n) => { inp.gain_db = -18 + n * 36; push(); },
     }));
@@ -462,6 +463,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (inp.gate_threshold_db + 90) / 80,
       defaultNorm: (-58 + 90) / 80,
       formatValue: (n) => `${(-90 + n * 80).toFixed(0)} dB`,
+      parseValue: parseLinear(-90, -10),
       mode,
       onChange: (n) => { inp.gate_threshold_db = -90 + n * 80; push(); },
     }));
@@ -470,6 +472,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (inp.gate_release_ms - 10) / 490,
       defaultNorm: 70 / 490,
       formatValue: (n) => `${Math.round(10 + n * 490)} ms`,
+      parseValue: parseLinear(10, 500),
       mode,
       onChange: (n) => { inp.gate_release_ms = 10 + n * 490; push(); },
     }));
@@ -505,6 +508,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (mix.level_a_db + 48) / 54,
       defaultNorm: 48 / 54,
       formatValue: (n) => `${(-48 + n * 54).toFixed(1)} dB`,
+      parseValue: parseLinear(-48, 6),
       mode,
       onChange: (n) => { mix.level_a_db = -48 + n * 54; push(); },
     }));
@@ -513,6 +517,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (mix.pan_a + 1) / 2,
       defaultNorm: 0.5,
       formatValue: (n) => { const p = Math.round((n * 2 - 1) * 100); return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`; },
+      parseValue: parsePan,
       mode,
       onChange: (n) => { mix.pan_a = n * 2 - 1; push(); },
     }));
@@ -521,6 +526,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (mix.level_b_db + 48) / 54,
       defaultNorm: 48 / 54,
       formatValue: (n) => `${(-48 + n * 54).toFixed(1)} dB`,
+      parseValue: parseLinear(-48, 6),
       mode,
       onChange: (n) => { mix.level_b_db = -48 + n * 54; push(); },
     }));
@@ -529,6 +535,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (mix.pan_b + 1) / 2,
       defaultNorm: 0.5,
       formatValue: (n) => { const p = Math.round((n * 2 - 1) * 100); return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`; },
+      parseValue: parsePan,
       mode,
       onChange: (n) => { mix.pan_b = n * 2 - 1; push(); },
     }));
@@ -560,6 +567,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (out.level_db + 24) / 36,
       defaultNorm: 24 / 36,
       formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
+      parseValue: parseLinear(-24, 12),
       mode,
       onChange: (n) => { out.level_db = -24 + n * 36; push(); },
     }));
@@ -568,6 +576,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       norm: (out.pan + 1) / 2,
       defaultNorm: 0.5,
       formatValue: (n) => { const p = Math.round((n * 2 - 1) * 100); return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`; },
+      parseValue: parsePan,
       mode,
       onChange: (n) => { out.pan = n * 2 - 1; push(); },
     }));
@@ -603,11 +612,16 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   const isMixBlock = block.plugin_uid === "builtin:mix";
   const maxSlotIdx = rig.slots.length - 1;
 
+  const customLabels = block.param_labels || {};
+
   // Filter & order parameters (pinned first; collapse huge plugin param lists behind search / "Show all")
   const q = paramQuery.trim().toLowerCase();
   let visibleParams = allParams;
   if (q) {
-    visibleParams = allParams.filter((p) => p.name.toLowerCase().includes(q));
+    visibleParams = allParams.filter((p) => {
+      const custom = customLabels[String(p.index)] || "";
+      return p.name.toLowerCase().includes(q) || custom.toLowerCase().includes(q);
+    });
   } else if (!showAllParams && allParams.length > 16) {
     const pinnedList = allParams.filter((p) => pinnedSet.has(p.index));
     visibleParams = pinnedList.length > 0 ? pinnedList : allParams.slice(0, 16);
@@ -722,13 +736,18 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       // Skip Mode knob on Signal Splitter since it has dedicated mode pills above
       if (isSplitBlock && p.index === 0) continue;
       const liveVal = block.params[String(p.index)] ?? p.value;
+      const customName = customLabels[String(p.index)] || "";
+      const displayName = customName || p.name;
+      const isPanParam = isMixBlock && (p.index === 1 || p.index === 3);
+      const isHzUnit = (p.unit || "").toLowerCase().includes("hz");
       const knob = createKnobControl({
-        label: p.name,
+        label: displayName,
+        originalLabel: p.name,
         norm: liveVal,
         defaultNorm: p.default_value,
         formatValue: (n) => {
           if (isSplitBlock && p.index === 0) return splitModeLabels[Math.round(n * 3)] || "Y-Split";
-          if (isMixBlock && (p.index === 1 || p.index === 3)) {
+          if (isPanParam) {
             const pan = Math.round((n * 2 - 1) * 100);
             return pan === 0 ? "C" : pan < 0 ? `L${-pan}` : `R${pan}`;
           }
@@ -737,6 +756,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           const num = Math.abs(p.max - p.min) >= 50 ? Math.round(scaled).toString() : scaled.toFixed(1);
           return p.unit ? `${num} ${p.unit}` : `${Math.round(n * 100)} %`;
         },
+        parseValue: isPanParam
+          ? parsePan
+          : p.is_toggle
+            ? parseToggle
+            : p.unit
+              ? parseLinear(p.min, p.max, isHzUnit)
+              : parsePercent,
         mode,
         pinned: pinnedSet.has(p.index),
         onChange: (n) => sendParamThrottled(slot, p.index, n),
@@ -749,7 +775,19 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         onMidiLearn: () => {
           apiPost("/api/midi/learn/start", {
             target: { type: "slot_param", slot, param_index: p.index, min: 0.0, max: 1.0 },
-          }).then(() => showToast(`MIDI Learn armed for ${p.name} — move pedal/CC…`, true));
+          }).then(() => showToast(`MIDI Learn armed for ${displayName} — move pedal/CC…`, true));
+        },
+        onRenameLabel: (nextLabel) => {
+          const trimmed = nextLabel.trim();
+          block.param_labels = { ...(block.param_labels || {}) };
+          if (trimmed) block.param_labels[String(p.index)] = trimmed;
+          else delete block.param_labels[String(p.index)];
+          renderBlockEditor(el, s);
+          apiPost("/api/chain/slot/param-label", {
+            slot,
+            param_index: p.index,
+            label: trimmed || null,
+          });
         },
       });
       knob.dataset.paramSlot = String(slot);
@@ -767,6 +805,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: strip.mix,
     defaultNorm: 1.0,
     formatValue: (n) => `${Math.round(n * 100)} %`,
+    parseValue: parsePercent,
     mode,
     onChange: (n) => { strip.mix = n; pushStrip(); },
   }));
@@ -775,6 +814,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: (strip.level_db + 24) / 36,
     defaultNorm: 24 / 36,
     formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
+    parseValue: parseLinear(-24, 12),
     mode,
     onChange: (n) => { strip.level_db = -24 + n * 36; pushStrip(); },
   }));
@@ -783,6 +823,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: (strip.low_cut_hz - 20) / 480,
     defaultNorm: 0,
     formatValue: (n) => `${Math.round(20 + n * 480)} Hz`,
+    parseValue: parseLinear(20, 500, true),
     mode,
     onChange: (n) => { strip.low_cut_hz = 20 + n * 480; pushStrip(); },
   }));
@@ -791,6 +832,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: (strip.high_cut_hz - 1500) / 18500,
     defaultNorm: 1,
     formatValue: (n) => `${Math.round(1500 + n * 18500)} Hz`,
+    parseValue: parseLinear(1500, 20000, true),
     mode,
     onChange: (n) => { strip.high_cut_hz = 1500 + n * 18500; pushStrip(); },
   }));
@@ -799,6 +841,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: (strip.mid_freq_hz - 100) / 7900,
     defaultNorm: 700 / 7900,
     formatValue: (n) => `${Math.round(100 + n * 7900)} Hz`,
+    parseValue: parseLinear(100, 8000, true),
     mode,
     onChange: (n) => { strip.mid_freq_hz = 100 + n * 7900; pushStrip(); },
   }));
@@ -807,6 +850,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: (strip.mid_gain_db + 12) / 24,
     defaultNorm: 0.5,
     formatValue: (n) => `${(-12 + n * 24).toFixed(1)} dB`,
+    parseValue: parseLinear(-12, 12),
     mode,
     onChange: (n) => { strip.mid_gain_db = -12 + n * 24; pushStrip(); },
   }));
@@ -815,6 +859,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     norm: (strip.mid_q - 0.3) / 5.7,
     defaultNorm: 0.4 / 5.7,
     formatValue: (n) => (0.3 + n * 5.7).toFixed(2),
+    parseValue: parseLinear(0.3, 6.0),
     mode,
     onChange: (n) => { strip.mid_q = 0.3 + n * 5.7; pushStrip(); },
   }));

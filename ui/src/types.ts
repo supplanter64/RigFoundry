@@ -73,6 +73,7 @@ export interface SlotBlock {
   strip: SlotStrip;
   params: Record<string, number>;
   pinned_params: number[];
+  param_labels?: Record<string, string>;
   state_b64?: string | null;
   file_path?: string | null;
   preset_name?: string | null;

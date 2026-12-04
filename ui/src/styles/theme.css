@@ -318,9 +318,78 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .knob-cap { fill: var(--panel-2); stroke: #3d4450; stroke-width: 1.5; }
 .knob-ptr { stroke: var(--text); stroke-width: 2.4; stroke-linecap: round; }
 .knob-val { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.knob-val.editable,
+.eq-val-editable {
+  cursor: text;
+  border-radius: 5px;
+  padding: 1px 5px;
+  transition: background 120ms ease, color 120ms ease;
+}
+.knob-val.editable:hover,
+.eq-val-editable:hover {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+  color: var(--accent);
+}
+.knob-inline-input,
+.eq-inline-input {
+  width: 68px;
+  padding: 1px 5px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  outline: none;
+}
 .knob-name {
   font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
   text-align: center; max-width: 106px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.knob-name.editable,
+.slider-label.editable {
+  cursor: text;
+  border-radius: 4px;
+  padding: 1px 4px;
+  transition: background 120ms ease, color 120ms ease;
+}
+.knob-name.editable:hover,
+.slider-label.editable:hover {
+  background: color-mix(in srgb, var(--line-hi) 45%, transparent);
+  color: var(--text);
+}
+.knob-name.customized,
+.slider-label.customized {
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: .02em;
+  font-weight: 600;
+}
+.knob-label-input {
+  width: 102px;
+  max-width: 100%;
+  padding: 1px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  outline: none;
+}
+.slider-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slider-cell .knob-label-input {
+  width: 150px;
+  text-align: left;
 }
 .knob-tools {
   position: absolute; top: 2px; right: 2px; display: flex; gap: 2px; opacity: 0; transition: opacity .12s;

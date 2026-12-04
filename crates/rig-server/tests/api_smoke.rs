@@ -37,8 +37,20 @@ fn test_engine_rig_lifecycle_and_scenes() {
     assert_eq!(engine.full_state().rig.slots.len(), 12);
 
     // Save As creates a new persisted rig
+    // Custom knob parameter labels persist with the rig and reset when cleared
+    engine.set_slot_param_label(0, 0, Some("Delay Mix".into())).unwrap();
+    assert_eq!(
+        engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.get(&0).map(|s| s.as_str()),
+        Some("Delay Mix")
+    );
     let saved = engine.save_rig_as("Stage Lead Test".into()).unwrap();
     assert_eq!(saved.name, "Stage Lead Test");
+    assert_eq!(
+        saved.slots[0].as_ref().unwrap().param_labels.get(&0).map(|s| s.as_str()),
+        Some("Delay Mix")
+    );
+    engine.set_slot_param_label(0, 0, Some("   ".into())).unwrap();
+    assert!(!engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.contains_key(&0));
     assert!(engine.full_state().rigs.iter().any(|r| r.id == saved.id));
 
     // Plugin favorites and recent plugins persist in config

@@ -757,6 +757,7 @@ impl RigEngine {
             strip,
             params: initial_params,
             pinned_params,
+            param_labels: HashMap::new(),
             state_b64,
             file_path: None,
             preset_name: None,
@@ -1055,6 +1056,44 @@ impl RigEngine {
             b.pinned_params = pinned;
         }
         drop(rig);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_slot_param_label(
+        &self,
+        slot: usize,
+        param_index: usize,
+        label: Option<String>,
+    ) -> Result<()> {
+        let mut rig = self.active_rig.lock();
+        if slot >= rig.slots.len() {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let cleaned = label
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let action_label = if let Some(b) = rig.slots[slot].as_mut() {
+            match cleaned {
+                Some(ref name) => {
+                    b.param_labels.insert(param_index, name.clone());
+                    format!("Rename Param -> {}", name)
+                }
+                None => {
+                    b.param_labels.remove(&param_index);
+                    "Reset Param Name".to_string()
+                }
+            }
+        } else {
+            return Err(anyhow!("Slot {} is empty", slot + 1));
+        };
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push(
+            action_label,
+            Some(format!("param_label:{}:{}", slot, param_index)),
+            snap,
+        );
         self.emit_state_changed();
         Ok(())
     }

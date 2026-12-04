@@ -11,7 +11,7 @@ import {
   type DiFileEntry,
 } from "./api/client";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
-import { escapeHtml } from "./knobs";
+import { escapeHtml, parseNumberToken } from "./knobs";
 import type {
   FootswitchAssignment,
   FullStateDto,
@@ -565,6 +565,11 @@ function biquadMagDb(c: BiquadCoeffs, sr: number, freqHz: number): number {
   return 10 * Math.log10(Math.max(1e-12, magSq));
 }
 
+let globalEqModalOpen = false;
+export function isGlobalEqOpen(): boolean {
+  return globalEqModalOpen;
+}
+
 export function openGlobalEqModal(state: FullStateDto) {
   const eq: GlobalEqConfig = JSON.parse(JSON.stringify(state.config.global_eq));
   const sr = state.config.sample_rate || 48000;
@@ -620,13 +625,23 @@ export function openGlobalEqModal(state: FullStateDto) {
   let dirtyUncommitted = false;
   let wheelCommitTimer: number | null = null;
 
+  const setEqOpenHighlight = (open: boolean) => {
+    globalEqModalOpen = open;
+    for (const id of ["eqBtn", "perfEq"]) {
+      const btn = document.getElementById(id);
+      if (btn) btn.classList.toggle("active-pill", open);
+    }
+  };
+
   const syncToolbarPills = () => {
     state.config.global_eq = JSON.parse(JSON.stringify(eq));
     for (const id of ["eqBtn", "perfEq"]) {
       const btn = document.getElementById(id);
-      if (btn) btn.classList.toggle("active-pill", eq.enabled);
+      if (btn) btn.title = `Global 4-Band Parametric EQ (${eq.enabled ? "On" : "Off"})`;
     }
   };
+
+  setEqOpenHighlight(true);
 
   const flushPush = () => {
     if (inFlight) return;
@@ -690,11 +705,11 @@ export function openGlobalEqModal(state: FullStateDto) {
         <div class="eq-topbar">
           <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
             <button type="button" class="btn" id="eqToggle"></button>
-            <label class="eq-master-ctrl" title="Drag for realtime level (double-click to reset to 0.0 dB)">
+            <div class="eq-master-ctrl" title="Drag for realtime level (double-click to reset to 0.0 dB)">
               <span class="label-xs">Master Gain</span>
               <input type="range" id="eqMaster" min="-12" max="12" step="0.1" value="${eq.master_gain_db}" style="width:130px;accent-color:var(--accent)" />
               <strong id="eqMasterVal" style="min-width:54px;font-variant-numeric:tabular-nums"></strong>
-            </label>
+            </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
             <span class="label-xs" style="opacity:.8">Drag nodes: Freq / Gain · Scroll or Shift+Drag: Q · Dbl-click: Reset</span>
@@ -780,18 +795,18 @@ export function openGlobalEqModal(state: FullStateDto) {
                       .join("")}
                   </select>
                 </div>
-                <label class="eq-slider-row">
+                <div class="eq-slider-row">
                   <span class="eq-slider-hdr"><span>Freq</span><strong data-val="freq_hz"></strong></span>
                   <input type="range" data-f="freq_hz" min="0" max="1000" step="1" value="${freqToSlider(b.freq_hz)}" style="width:100%;accent-color:${BAND_COLORS[i]}" />
-                </label>
-                <label class="eq-slider-row" data-gain-row>
+                </div>
+                <div class="eq-slider-row" data-gain-row>
                   <span class="eq-slider-hdr"><span>Gain</span><strong data-val="gain_db"></strong></span>
                   <input type="range" data-f="gain_db" min="-15" max="15" step="0.1" value="${b.gain_db}" style="width:100%;accent-color:${BAND_COLORS[i]}" />
-                </label>
-                <label class="eq-slider-row">
+                </div>
+                <div class="eq-slider-row">
                   <span class="eq-slider-hdr"><span>Q</span><strong data-val="q"></strong></span>
                   <input type="range" data-f="q" min="0.3" max="6" step="0.05" value="${b.q}" style="width:100%;accent-color:${BAND_COLORS[i]}" />
-                </label>
+                </div>
               </div>`,
             )
             .join("")}
@@ -810,13 +825,67 @@ export function openGlobalEqModal(state: FullStateDto) {
       const cardEls = eq.bands.map((_, i) => body.querySelector(`[data-band="${i}"]`) as HTMLElement);
 
       let activeBand: number | null = null;
+      const setTextIfNotEditing = (el: HTMLElement, text: string) => {
+        if (el.dataset.editing === "1") return;
+        el.textContent = text;
+      };
+
+      const wireEqInlineVal = (
+        el: HTMLElement,
+        getEditText: () => string,
+        applyRaw: (raw: string) => boolean,
+        canEdit: () => boolean = () => true,
+      ) => {
+        el.classList.add("eq-val-editable");
+        el.title = "Click to type a value";
+        el.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (el.dataset.editing === "1" || !canEdit()) return;
+          el.dataset.editing = "1";
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "eq-inline-input";
+          inp.value = getEditText();
+          el.textContent = "";
+          el.appendChild(inp);
+          inp.focus();
+          inp.select();
+
+          let done = false;
+          const finish = (commit: boolean) => {
+            if (done) return;
+            done = true;
+            const raw = inp.value;
+            delete el.dataset.editing;
+            if (commit && applyRaw(raw)) {
+              updateVisuals();
+              pushCommit();
+            } else {
+              updateVisuals();
+            }
+          };
+
+          inp.addEventListener("keydown", (ke) => {
+            if (ke.key === "Enter") {
+              ke.preventDefault();
+              finish(true);
+            } else if (ke.key === "Escape") {
+              ke.preventDefault();
+              finish(false);
+            }
+          });
+          inp.addEventListener("click", (ce) => ce.stopPropagation());
+          inp.addEventListener("blur", () => finish(true));
+        });
+      };
 
       const updateVisuals = () => {
         // Top bar
         toggleBtn.className = `btn ${eq.enabled ? "primary" : ""}`;
         toggleBtn.textContent = eq.enabled ? "Global EQ: ON" : "Global EQ: OFF";
         masterInp.value = String(eq.master_gain_db);
-        masterVal.textContent = fmtDb(eq.master_gain_db);
+        setTextIfNotEditing(masterVal, fmtDb(eq.master_gain_db));
 
         // Compute biquad coefficients for each enabled band
         const coeffs = eq.bands.map((b) =>
@@ -890,18 +959,18 @@ export function openGlobalEqModal(state: FullStateDto) {
           const freqInp = card.querySelector<HTMLInputElement>('[data-f="freq_hz"]')!;
           const freqSliderVal = String(freqToSlider(b.freq_hz));
           if (document.activeElement !== freqInp) freqInp.value = freqSliderVal;
-          card.querySelector<HTMLElement>('[data-val="freq_hz"]')!.textContent = fmtFreq(b.freq_hz);
+          setTextIfNotEditing(card.querySelector<HTMLElement>('[data-val="freq_hz"]')!, fmtFreq(b.freq_hz));
 
           const gainRow = card.querySelector<HTMLElement>("[data-gain-row]")!;
           const gainInp = card.querySelector<HTMLInputElement>('[data-f="gain_db"]')!;
           gainInp.disabled = cut;
           gainRow.classList.toggle("disabled", cut);
           if (document.activeElement !== gainInp) gainInp.value = String(b.gain_db);
-          card.querySelector<HTMLElement>('[data-val="gain_db"]')!.textContent = cut ? "—" : fmtDb(b.gain_db);
+          setTextIfNotEditing(card.querySelector<HTMLElement>('[data-val="gain_db"]')!, cut ? "—" : fmtDb(b.gain_db));
 
           const qInp = card.querySelector<HTMLInputElement>('[data-f="q"]')!;
           if (document.activeElement !== qInp) qInp.value = String(b.q);
-          card.querySelector<HTMLElement>('[data-val="q"]')!.textContent = b.q.toFixed(2);
+          setTextIfNotEditing(card.querySelector<HTMLElement>('[data-val="q"]')!, b.q.toFixed(2));
         }
       };
 
@@ -927,6 +996,16 @@ export function openGlobalEqModal(state: FullStateDto) {
         updateVisuals();
         pushCommit();
       });
+      wireEqInlineVal(
+        masterVal,
+        () => eq.master_gain_db.toFixed(1),
+        (raw) => {
+          const n = parseNumberToken(raw, false);
+          if (n === null) return false;
+          eq.master_gain_db = Math.round(Math.max(-12, Math.min(12, n)) * 10) / 10;
+          return true;
+        },
+      );
 
       body.querySelector("#eqReset")?.addEventListener("click", () => {
         eq.master_gain_db = 0;
@@ -1008,6 +1087,39 @@ export function openGlobalEqModal(state: FullStateDto) {
           updateVisuals();
           pushCommit();
         });
+
+        // Clickable inline value editing on Freq, Gain, and Q readouts
+        wireEqInlineVal(
+          card.querySelector<HTMLElement>('[data-val="freq_hz"]')!,
+          () => String(Math.round(eq.bands[idx].freq_hz)),
+          (raw) => {
+            const n = parseNumberToken(raw, true);
+            if (n === null) return false;
+            eq.bands[idx].freq_hz = Math.round(Math.max(FREQ_SLIDER_MIN, Math.min(FREQ_SLIDER_MAX, n)));
+            return true;
+          },
+        );
+        wireEqInlineVal(
+          card.querySelector<HTMLElement>('[data-val="gain_db"]')!,
+          () => eq.bands[idx].gain_db.toFixed(1),
+          (raw) => {
+            const n = parseNumberToken(raw, false);
+            if (n === null) return false;
+            eq.bands[idx].gain_db = Math.round(Math.max(-15, Math.min(15, n)) * 10) / 10;
+            return true;
+          },
+          () => !isCutMode(eq.bands[idx].mode),
+        );
+        wireEqInlineVal(
+          card.querySelector<HTMLElement>('[data-val="q"]')!,
+          () => eq.bands[idx].q.toFixed(2),
+          (raw) => {
+            const n = parseNumberToken(raw, false);
+            if (n === null) return false;
+            eq.bands[idx].q = Math.round(Math.max(0.3, Math.min(6.0, n)) * 100) / 100;
+            return true;
+          },
+        );
       });
 
       // Interactive SVG node drag + scroll-Q + double-click reset
@@ -1100,6 +1212,7 @@ export function openGlobalEqModal(state: FullStateDto) {
     true,
     "rigbuilder.modalSize.globalEq",
     () => {
+      setEqOpenHighlight(false);
       if (dirtyUncommitted || wheelCommitTimer !== null) {
         pushCommit();
       }
