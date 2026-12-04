@@ -50,6 +50,16 @@ use crate::error::{Error, Result};
 use std::ffi::{c_void, CString};
 use std::marker::PhantomData;
 
+pub use ffi::RackGuiInspect;
+
+pub fn macos_app_init() {
+    unsafe { ffi::rack_macos_app_init() };
+}
+
+pub fn macos_pump_runloop(seconds: f64) {
+    unsafe { ffi::rack_macos_pump_runloop(seconds) };
+}
+
 /// AudioUnit GUI handle
 ///
 /// Represents a plugin's graphical user interface. The GUI can be embedded
@@ -155,6 +165,14 @@ impl AudioUnitGui {
         }
 
         Ok((width, height))
+    }
+
+    pub fn inspect(&self) -> ffi::RackGuiInspect {
+        let mut info = ffi::RackGuiInspect::default();
+        unsafe {
+            let _ = ffi::rack_au_gui_inspect(self.handle, &mut info);
+        }
+        info
     }
 
     /// Create and show a window containing the plugin GUI

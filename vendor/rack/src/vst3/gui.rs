@@ -40,6 +40,14 @@ impl Vst3Gui {
         }
         Ok(())
     }
+
+    pub fn inspect(&self) -> crate::au::ffi::RackGuiInspect {
+        let mut info = crate::au::ffi::RackGuiInspect::default();
+        unsafe {
+            let _ = ffi::rack_vst3_gui_inspect(self.handle, &mut info);
+        }
+        info
+    }
 }
 
 impl Drop for Vst3Gui {

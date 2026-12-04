@@ -122,6 +122,8 @@ pub struct HostedPlugin {
     gui_open: Arc<AtomicBool>,
     in_channels: usize,
     out_channels: usize,
+    extra_in_zeros: Vec<f32>,
+    extra_out_sinks: Vec<Vec<f32>>,
     cached_params: Vec<ParameterDescriptor>,
     inner: HostedInner,
 }
@@ -191,6 +193,32 @@ impl HostedPlugin {
         }
         out
     }
+    pub fn hide_native_gui(&self) {
+        #[cfg(target_vendor = "apple")]
+        if let Some(ref g) = *self.au_gui.lock() {
+            let _ = g.hide_window();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref g) = *self.vst3_gui.lock() {
+            let _ = g.hide_window();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn inspect_native_gui(&self) -> Option<rack::au::RackGuiInspect> {
+        #[cfg(target_vendor = "apple")]
+        if let Some(ref g) = *self.au_gui.lock() {
+            return Some(g.inspect());
+        }
+        if let Some(ref g) = *self.vst3_gui.lock() {
+            return Some(g.inspect());
+        }
+        None
+    }
+
+    pub fn channel_counts(&self) -> (usize, usize) {
+        (self.in_channels, self.out_channels)
+    }
 }
 
 impl AudioProcessor for HostedPlugin {
@@ -201,35 +229,64 @@ impl AudioProcessor for HostedPlugin {
         }
         let in_ch = self.in_channels;
         let out_ch = self.out_channels;
-        let res = match (in_ch, out_ch) {
-            (1, 1) => {
-                let r = self.inner.as_dyn_mut().process(&[&in_l[..n]], &mut [&mut out_l[..n]], n);
-                if r.is_ok() {
-                    out_r[..n].copy_from_slice(&out_l[..n]);
+
+        let res = if in_ch <= 2 && out_ch <= 2 {
+            match (in_ch, out_ch) {
+                (1, 1) => {
+                    let r = self.inner.as_dyn_mut().process(&[&in_l[..n]], &mut [&mut out_l[..n]], n);
+                    if r.is_ok() {
+                        out_r[..n].copy_from_slice(&out_l[..n]);
+                    }
+                    r
                 }
-                r
-            }
-            (1, _) => self.inner.as_dyn_mut().process(
-                &[&in_l[..n]],
-                &mut [&mut out_l[..n], &mut out_r[..n]],
-                n,
-            ),
-            (_, 1) => {
-                let r = self.inner.as_dyn_mut().process(
-                    &[&in_l[..n], &in_r[..n]],
-                    &mut [&mut out_l[..n]],
+                (1, _) => self.inner.as_dyn_mut().process(
+                    &[&in_l[..n]],
+                    &mut [&mut out_l[..n], &mut out_r[..n]],
                     n,
-                );
-                if r.is_ok() {
-                    out_r[..n].copy_from_slice(&out_l[..n]);
+                ),
+                (_, 1) => {
+                    let r = self.inner.as_dyn_mut().process(
+                        &[&in_l[..n], &in_r[..n]],
+                        &mut [&mut out_l[..n]],
+                        n,
+                    );
+                    if r.is_ok() {
+                        out_r[..n].copy_from_slice(&out_l[..n]);
+                    }
+                    r
                 }
-                r
+                _ => self.inner.as_dyn_mut().process(
+                    &[&in_l[..n], &in_r[..n]],
+                    &mut [&mut out_l[..n], &mut out_r[..n]],
+                    n,
+                ),
             }
-            _ => self.inner.as_dyn_mut().process(
-                &[&in_l[..n], &in_r[..n]],
-                &mut [&mut out_l[..n], &mut out_r[..n]],
-                n,
-            ),
+        } else {
+            // Multi-channel AU/VST3 support (e.g. 4-in/4-out amp modelers or sidechain buses)
+            let cap = self.extra_in_zeros.len().min(n);
+            let mut ins: [&[f32]; 16] = [&[]; 16];
+            let used_in = in_ch.min(16);
+            for c in 0..used_in {
+                ins[c] = match c {
+                    0 => &in_l[..cap],
+                    1 => &in_r[..cap],
+                    _ => &self.extra_in_zeros[..cap],
+                };
+            }
+            let used_out = out_ch.min(16);
+            let mut outs: Vec<&mut [f32]> = Vec::with_capacity(used_out);
+            outs.push(&mut out_l[..cap]);
+            if used_out >= 2 {
+                outs.push(&mut out_r[..cap]);
+            }
+            for sink in self.extra_out_sinks.iter_mut().take(used_out.saturating_sub(2)) {
+                outs.push(&mut sink[..cap]);
+            }
+            let r = self.inner.as_dyn_mut().process(&ins[..used_in], &mut outs[..], cap);
+            if r.is_ok() && used_out == 1 {
+                out_r[..cap].copy_from_slice(&out_l[..cap]);
+            }
+            r
         };
         if res.is_err() {
             // Pass dry audio on transient plugin render error
@@ -462,22 +519,12 @@ impl PluginHost {
     }
 
     /// Instantiate a built-in DSP block, AU plugin, or VST3 plugin ready for real-time audio.
-    pub fn load_processor(
+    pub fn load_hosted_plugin(
         &self,
         uid: &str,
         sample_rate: f64,
         max_block_size: usize,
-    ) -> Result<(PluginDescriptor, Box<dyn AudioProcessor>)> {
-        // 1. Built-in DSP?
-        if let Some(proc) = create_builtin(uid, sample_rate as f32) {
-            let desc = builtin_catalog()
-                .into_iter()
-                .find(|d| d.uid == uid)
-                .ok_or_else(|| anyhow!("Unknown built-in block {}", uid))?;
-            return Ok((desc, proc));
-        }
-
-        // 2. External AU / VST3 from catalog
+    ) -> Result<(PluginDescriptor, HostedPlugin)> {
         let desc = self
             .catalog
             .lock()
@@ -517,15 +564,22 @@ impl PluginHost {
                     .map_err(|e| anyhow!("Failed to initialize VST3 '{}': {}", desc.name, e))?;
                 HostedInner::Vst3(plugin)
             }
-            PluginFormat::Builtin => unreachable!(),
+            PluginFormat::Builtin => {
+                return Err(anyhow!("Use load_processor for built-in DSP blocks"));
+            }
         };
 
         let (in_channels, out_channels) = match &inner {
             #[cfg(target_vendor = "apple")]
             HostedInner::Au(p) => (p.input_channels().max(1), p.output_channels().max(1)),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-            HostedInner::Vst3(_) => (2, 2),
+            HostedInner::Vst3(p) => (p.input_channels().max(1), p.output_channels().max(1)),
         };
+        let buf_cap = max_block_size.max(4096);
+        let extra_in_zeros = if in_channels > 2 { vec![0.0_f32; buf_cap] } else { Vec::new() };
+        let extra_out_sinks = (0..out_channels.saturating_sub(2).min(14))
+            .map(|_| vec![0.0_f32; buf_cap])
+            .collect();
         let cached_params = HostedPlugin::build_params(&inner);
         let hosted = HostedPlugin {
             #[cfg(target_vendor = "apple")]
@@ -536,10 +590,32 @@ impl PluginHost {
             gui_open: Arc::new(AtomicBool::new(false)),
             in_channels,
             out_channels,
+            extra_in_zeros,
+            extra_out_sinks,
             cached_params,
             inner,
         };
 
+        Ok((desc, hosted))
+    }
+
+    pub fn load_processor(
+        &self,
+        uid: &str,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Result<(PluginDescriptor, Box<dyn AudioProcessor>)> {
+        // 1. Built-in DSP?
+        if let Some(proc) = create_builtin(uid, sample_rate as f32) {
+            let desc = builtin_catalog()
+                .into_iter()
+                .find(|d| d.uid == uid)
+                .ok_or_else(|| anyhow!("Unknown built-in block {}", uid))?;
+            return Ok((desc, proc));
+        }
+
+        // 2. External AU / VST3 from catalog
+        let (desc, hosted) = self.load_hosted_plugin(uid, sample_rate, max_block_size)?;
         Ok((desc, Box::new(hosted)))
     }
 }

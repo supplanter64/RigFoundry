@@ -72,6 +72,14 @@ impl Vst3Plugin {
         }
     }
 
+    pub fn input_channels(&self) -> usize {
+        self.input_channels
+    }
+
+    pub fn output_channels(&self) -> usize {
+        self.output_channels
+    }
+
     /// Create a native macOS NSWindow GUI hosting this VST3 plugin's IPlugView.
     /// Must be called on the macOS main thread.
     #[cfg(target_os = "macos")]

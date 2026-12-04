@@ -1,3 +1,3 @@
 pub mod host;
 
-pub use host::{PluginHost, scan_in_process};
+pub use host::{HostedPlugin, PluginHost, scan_in_process};

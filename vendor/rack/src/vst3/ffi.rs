@@ -508,6 +508,12 @@ extern "C" {
 
     #[cfg(target_os = "macos")]
     pub fn rack_vst3_gui_destroy(gui: *mut RackVST3Gui);
+
+    #[cfg(target_os = "macos")]
+    pub fn rack_vst3_gui_inspect(
+        gui: *mut RackVST3Gui,
+        out: *mut crate::au::ffi::RackGuiInspect,
+    ) -> c_int;
 }
 
 // MIDI event struct (matches C layout exactly)

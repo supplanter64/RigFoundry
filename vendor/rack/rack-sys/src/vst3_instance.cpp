@@ -136,8 +136,25 @@ public:
 
     virtual ~MemoryStream() = default;
 
-    // IUnknown
-    DECLARE_FUNKNOWN_METHODS
+    // FUnknown (explicit atomic refcount — avoids uninitialized FUNKNOWN_CTOR bugs!)
+    tresult PLUGIN_API queryInterface(const TUID _iid, void** obj) override {
+        QUERY_INTERFACE(_iid, obj, FUnknown::iid, IBStream)
+        QUERY_INTERFACE(_iid, obj, IBStream::iid, IBStream)
+        *obj = nullptr;
+        return kNoInterface;
+    }
+
+    uint32 PLUGIN_API addRef() override {
+        return ++ref_count_;
+    }
+
+    uint32 PLUGIN_API release() override {
+        uint32 r = --ref_count_;
+        if (r == 0) {
+            delete this;
+        }
+        return r;
+    }
 
     // IBStream
     tresult PLUGIN_API read(void* buffer, int32 numBytes, int32* numBytesRead) override {
@@ -231,19 +248,10 @@ public:
     void clear() { buffer_.clear(); position_ = 0; }
 
 private:
-    uint32 ref_count_;  // Non-atomic - IMPLEMENT_REFCOUNT macro handles thread-safety
+    std::atomic<uint32> ref_count_;
     std::vector<uint8_t> buffer_;
     int32 position_;
 };
-
-IMPLEMENT_REFCOUNT(MemoryStream)
-
-tresult PLUGIN_API MemoryStream::queryInterface(const TUID _iid, void** obj) {
-    QUERY_INTERFACE(_iid, obj, FUnknown::iid, IBStream)
-    QUERY_INTERFACE(_iid, obj, IBStream::iid, IBStream)
-    *obj = nullptr;
-    return kNoInterface;
-}
 
 // IComponentHandler so VST3 plugin UIs (IPlugView) push parameter edits to the audio processor
 class RackVST3ComponentHandler : public IComponentHandler {
@@ -320,6 +328,7 @@ struct RackVST3Plugin {
     IPtr<IAudioProcessor> processor;
     IPtr<IEditController> controller;
     IPtr<RackVST3ComponentHandler> component_handler;
+    bool separate_controller = false;
 
     // Connection proxy (if component != controller)
     IPtr<IConnectionPoint> component_cp;
@@ -435,6 +444,7 @@ RackVST3Plugin* rack_vst3_plugin_new(const char* path, const char* uid) {
 
         plugin->controller = factory.createInstance<IEditController>(controllerUID);
         if (plugin->controller) {
+            plugin->separate_controller = true;
             // Initialize controller - if this fails, clean up properly
             if (plugin->controller->initialize(FUnknownPtr<IHostApplication>(new HostApplication())) != kResultOk) {
                 // Controller init failed - terminate component and clean up
@@ -450,6 +460,7 @@ RackVST3Plugin* rack_vst3_plugin_new(const char* path, const char* uid) {
     } else {
         // Component is also the controller (single component architecture)
         plugin->controller = U::cast<IEditController>(plugin->component);
+        plugin->separate_controller = false;
     }
 
     // Attach IComponentHandler so floating VST3 GUI edits propagate to audio processing
@@ -459,7 +470,7 @@ RackVST3Plugin* rack_vst3_plugin_new(const char* path, const char* uid) {
     }
 
     // Set up connection points if controller is separate
-    if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
+    if (plugin->controller && plugin->separate_controller) {
         plugin->component_cp = U::cast<IConnectionPoint>(plugin->component);
         plugin->controller_cp = U::cast<IConnectionPoint>(plugin->controller);
 
@@ -497,7 +508,7 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
     }
 
     // Terminate controller
-    if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
+    if (plugin->controller && plugin->separate_controller) {
         plugin->controller->terminate();
         plugin->controller = nullptr;
     }
@@ -561,8 +572,9 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
         return RACK_VST3_ERROR_GENERIC;
     }
 
-    // Start processing
-    if (plugin->processor->setProcessing(true) != kResultOk) {
+    // Start processing (VST3 spec allows kNotImplemented when plugin needs no explicit start)
+    tresult proc_res = plugin->processor->setProcessing(true);
+    if (proc_res != kResultOk && proc_res != kNotImplemented) {
         plugin->component->setActive(false);
         return RACK_VST3_ERROR_GENERIC;
     }
@@ -1063,44 +1075,23 @@ int rack_vst3_plugin_get_state_size(RackVST3Plugin* plugin) {
         return 0;
     }
 
-    // VST3 doesn't provide a query method for state size
-    // We need to actually serialize the state to determine the size
-    // This is done once for buffer allocation - worth the cost for accuracy
-
-    // Create temporary memory stream for size calculation
-    IPtr<MemoryStream> stream(new MemoryStream(), false);
-
-    // Reserve space for component state size marker
-    uint32_t size_marker_placeholder = 0;
-    stream->write(&size_marker_placeholder, sizeof(size_marker_placeholder), nullptr);
-
-    // Record position before component state
-    int64 component_start_pos = 0;
-    stream->tell(&component_start_pos);
-
-    // Get component state
-    tresult result = plugin->component->getState(stream);
-    if (result != kResultOk) {
-        // State serialization failed - return a safe default
-        return 1024 * 1024;  // 1MB fallback
+    // Serialize component and controller into SEPARATE fresh MemoryStreams starting at offset 0
+    // so plugins that seek(0) / seek(kIBSeekEnd) inside getState() never collide with headers.
+    IPtr<MemoryStream> comp_stream(new MemoryStream(), false);
+    if (plugin->component->getState(comp_stream) != kResultOk) {
+        return 0;
     }
 
-    // Record position after component state
-    int64 component_end_pos = 0;
-    stream->tell(&component_end_pos);
+    size_t total = sizeof(uint32_t) + comp_stream->getSize();
 
-    // Get controller state if separate controller
-    if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
-        result = plugin->controller->getState(stream);
-        if (result != kResultOk) {
-            // Controller state failed - return component state size only
-            return static_cast<int>(stream->getSize());
+    if (plugin->controller && plugin->separate_controller) {
+        IPtr<MemoryStream> ctrl_stream(new MemoryStream(), false);
+        if (plugin->controller->getState(ctrl_stream) == kResultOk) {
+            total += ctrl_stream->getSize();
         }
     }
 
-    // Return actual state size
-    // This avoids the retry pattern - user gets correct size on first call
-    return static_cast<int>(stream->getSize());
+    return static_cast<int>(total);
 }
 
 int rack_vst3_plugin_get_state(RackVST3Plugin* plugin, uint8_t* data, size_t* size) {
@@ -1112,95 +1103,81 @@ int rack_vst3_plugin_get_state(RackVST3Plugin* plugin, uint8_t* data, size_t* si
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
-    // Create memory stream for state serialization
-    // IPtr ensures automatic cleanup on ALL code paths (success, error, buffer size check failure)
-    IPtr<MemoryStream> stream(new MemoryStream(), false);
-
-    // Reserve space for component state size marker (write it later)
-    uint32_t size_marker_placeholder = 0;
-    stream->write(&size_marker_placeholder, sizeof(size_marker_placeholder), nullptr);
-
-    // Record position before component state
-    int64 component_start_pos = 0;
-    stream->tell(&component_start_pos);
-
-    // Get component state
-    tresult result = plugin->component->getState(stream);
-    if (result != kResultOk) {
+    IPtr<MemoryStream> comp_stream(new MemoryStream(), false);
+    if (plugin->component->getState(comp_stream) != kResultOk) {
         return RACK_VST3_ERROR_GENERIC;
     }
 
-    // Record position after component state (= size of component state)
-    int64 component_end_pos = 0;
-    stream->tell(&component_end_pos);
-    uint32_t component_state_size = static_cast<uint32_t>(component_end_pos - component_start_pos);
+    uint32_t component_state_size = static_cast<uint32_t>(comp_stream->getSize());
+    std::vector<uint8_t> ctrl_bytes;
 
-    // Write component state size marker at the beginning
-    stream->seek(0, IBStream::kIBSeekSet, nullptr);
-    stream->write(&component_state_size, sizeof(component_state_size), nullptr);
-
-    // Seek back to end to append controller state
-    stream->seek(component_end_pos, IBStream::kIBSeekSet, nullptr);
-
-    // Get controller state if separate controller
-    if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
-        result = plugin->controller->getState(stream);
-        if (result != kResultOk) {
-            return RACK_VST3_ERROR_GENERIC;
+    if (plugin->controller && plugin->separate_controller) {
+        IPtr<MemoryStream> ctrl_stream(new MemoryStream(), false);
+        if (plugin->controller->getState(ctrl_stream) == kResultOk) {
+            ctrl_bytes = ctrl_stream->getData();
         }
     }
 
-    // Copy to output buffer
-    // Note: MemoryStream grows dynamically - no fixed limit, can't overflow
-    // get_state_size() returns the actual size, so this should match
-    // However, we still check in case the state changed between calls
-    size_t state_size = stream->getSize();
+    size_t state_size = sizeof(uint32_t) + comp_stream->getSize() + ctrl_bytes.size();
     if (state_size > *size) {
         *size = state_size;  // Return required size for caller to retry
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
-    memcpy(data, stream->getData().data(), state_size);
+    memcpy(data, &component_state_size, sizeof(uint32_t));
+    if (component_state_size > 0) {
+        memcpy(data + sizeof(uint32_t), comp_stream->getData().data(), component_state_size);
+    }
+    if (!ctrl_bytes.empty()) {
+        memcpy(data + sizeof(uint32_t) + component_state_size, ctrl_bytes.data(), ctrl_bytes.size());
+    }
     *size = state_size;
-    // IPtr automatically releases stream on scope exit
 
     return RACK_VST3_OK;
 }
 
 int rack_vst3_plugin_set_state(RackVST3Plugin* plugin, const uint8_t* data, size_t size) {
-    if (!plugin || !data || size == 0 || !plugin->component) {
+    if (!plugin || !data || size < sizeof(uint32_t) || !plugin->component) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
-    // Create memory stream from data (IPtr provides RAII cleanup)
-    IPtr<MemoryStream> stream(new MemoryStream(data, size), false);
-
-    // Read component state size marker first (written at position 0 during serialization)
+    // Read component state size marker written at offset 0 during serialization
     uint32_t component_state_size = 0;
-    int32 bytes_read = 0;
-    tresult result = stream->read(&component_state_size, sizeof(component_state_size), &bytes_read);
+    memcpy(&component_state_size, data, sizeof(uint32_t));
 
-    if (result != kResultOk || bytes_read != sizeof(component_state_size)) {
+    if (sizeof(uint32_t) + component_state_size > size) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+
+    // Give the component its OWN isolated MemoryStream [0 .. component_state_size)
+    // so plugins like Melda/JUCE that seek(0) / seek(kIBSeekEnd) inside setState()
+    // read ONLY their own chunk and never parse rack's 4-byte size prefix!
+    IPtr<MemoryStream> comp_stream(
+        new MemoryStream(data + sizeof(uint32_t), component_state_size),
+        false
+    );
+
+    tresult result = plugin->component->setState(comp_stream);
+    if (result != kResultOk && result != kResultFalse && result != kNotImplemented) {
         return RACK_VST3_ERROR_GENERIC;
     }
 
-    // Set component state (reads from current position, right after size marker)
-    result = plugin->component->setState(stream);
-    if (result != kResultOk) {
-        return RACK_VST3_ERROR_GENERIC;
-    }
+    // Per Steinberg VST3 spec: sync separate controller with component state, then optional controller state
+    if (plugin->controller && plugin->separate_controller) {
+        comp_stream->seek(0, IBStream::kIBSeekSet, nullptr);
+        plugin->controller->setComponentState(comp_stream);
 
-    // Set controller state if separate controller
-    if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
-        // Stream is now positioned right after component state
-        // Controller state follows immediately
-        result = plugin->controller->setState(stream);
-        if (result != kResultOk) {
-            return RACK_VST3_ERROR_GENERIC;
+        size_t ctrl_offset = sizeof(uint32_t) + component_state_size;
+        size_t ctrl_size = size - ctrl_offset;
+        if (ctrl_size > 0) {
+            IPtr<MemoryStream> ctrl_stream(new MemoryStream(data + ctrl_offset, ctrl_size), false);
+            tresult cr = plugin->controller->setState(ctrl_stream);
+            if (cr != kResultOk && cr != kResultFalse && cr != kNotImplemented) {
+                return RACK_VST3_ERROR_GENERIC;
+            }
         }
     }
 
-    // IPtr automatically releases stream on scope exit
     return RACK_VST3_OK;
 }
 

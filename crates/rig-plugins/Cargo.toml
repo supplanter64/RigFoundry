@@ -8,6 +8,10 @@ license.workspace = true
 name = "rig-scan"
 path = "src/bin/rig_scan.rs"
 
+[[bin]]
+name = "rig-plugin-verify"
+path = "src/bin/rig_plugin_verify.rs"
+
 [dependencies]
 rig-core = { path = "../rig-core" }
 rig-dsp = { path = "../rig-dsp" }

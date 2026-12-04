@@ -66,6 +66,7 @@ struct RackAUGui {
     NSMutableArray* slider_targets = nil;
     bool shown_once = false;
     bool observing_frame = false;
+    bool is_generic_fallback = false;
     char error_message[256] = {0};
 };
 
@@ -436,6 +437,7 @@ void rack_au_gui_create_async(
                     RackAUGui* gui = new RackAUGui();
                     gui->audio_unit = audio_unit;
                     gui->view = appleGeneric;
+                    gui->is_generic_fallback = true;
                     callback(user_data, gui, RACK_AU_OK);
                     return;
                 }
@@ -447,6 +449,7 @@ void rack_au_gui_create_async(
                 gui->audio_unit = audio_unit;
                 gui->view = fallback;
                 gui->slider_targets = targets;
+                gui->is_generic_fallback = true;
                 callback(user_data, gui, RACK_AU_OK);
             });
         }
@@ -481,7 +484,7 @@ void rack_au_gui_destroy(RackAUGui* gui) {
                     [gui->window close];
                     gui->window = nil;
                 }
-                if (gui->view != nil && gui->view_controller == nil) {
+                if (gui->view != nil && gui->view_controller == nil && gui->view.superview != nil) {
                     [gui->view removeFromSuperview];
                 }
                 gui->view_controller = nil;
@@ -628,6 +631,126 @@ int rack_au_gui_hide_window(RackAUGui* gui) {
         hideBlock();
     } else {
         dispatch_sync(dispatch_get_main_queue(), hideBlock);
+    }
+    return RACK_AU_OK;
+}
+
+typedef struct {
+    int32_t has_window;
+    int32_t has_view;
+    int32_t is_visible;
+    int32_t is_generic_fallback;
+    float width;
+    float height;
+    int32_t subview_count;
+    int32_t has_layer;
+    int32_t distinct_colors;
+} RackGuiInspect;
+
+static void count_subviews_and_layers(NSView* v, int32_t* count, int32_t* has_layer) {
+    if (!v) return;
+    if (v.layer != nil || v.wantsLayer) {
+        *has_layer = 1;
+    }
+    NSArray<NSView*>* subs = [v subviews];
+    for (NSView* s in subs) {
+        *count += 1;
+        count_subviews_and_layers(s, count, has_layer);
+    }
+}
+
+void rack_inspect_nswindow_and_view(NSWindow* win, NSView* view, int32_t is_generic, RackGuiInspect* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->is_generic_fallback = is_generic;
+    if (win != nil) {
+        out->has_window = 1;
+        out->is_visible = [win isVisible] ? 1 : 0;
+    }
+    NSView* target = (win != nil && win.contentView != nil) ? win.contentView : view;
+    if (target != nil) {
+        out->has_view = 1;
+        NSRect b = target.bounds;
+        out->width = (float)b.size.width;
+        out->height = (float)b.size.height;
+        count_subviews_and_layers(target, &out->subview_count, &out->has_layer);
+
+        // Sample rendered pixels across a 24x24 grid to detect truly blank single-color views
+        if (b.size.width >= 16 && b.size.height >= 16) {
+            @try {
+                [target displayIfNeeded];
+                NSBitmapImageRep* rep = [target bitmapImageRepForCachingDisplayInRect:b];
+                if (rep != nil) {
+                    [target cacheDisplayInRect:b toBitmapImageRep:rep];
+                    NSInteger pw = rep.pixelsWide;
+                    NSInteger ph = rep.pixelsHigh;
+                    if (pw > 0 && ph > 0) {
+                        uint8_t seen[4096];
+                        memset(seen, 0, sizeof(seen));
+                        int32_t unique = 0;
+                        for (int gy = 1; gy < 24; gy++) {
+                            NSInteger y = (ph * gy) / 24;
+                            for (int gx = 1; gx < 24; gx++) {
+                                NSInteger x = (pw * gx) / 24;
+                                NSColor* c = [[rep colorAtX:x y:y] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+                                if (!c) continue;
+                                int r = (int)(c.redComponent * 15.0 + 0.5) & 0xF;
+                                int g = (int)(c.greenComponent * 15.0 + 0.5) & 0xF;
+                                int bl = (int)(c.blueComponent * 15.0 + 0.5) & 0xF;
+                                int key = (r << 8) | (g << 4) | bl;
+                                if (!seen[key]) {
+                                    seen[key] = 1;
+                                    unique++;
+                                }
+                            }
+                        }
+                        out->distinct_colors = unique;
+                    }
+                }
+            }
+            @catch (NSException* /*ex*/) {
+                // GPU-only views may refuse CPU bitmap caching
+            }
+        }
+    }
+}
+
+void rack_macos_app_init(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+    }
+}
+
+void rack_macos_pump_runloop(double seconds) {
+    @autoreleasepool {
+        NSDate* until = [NSDate dateWithTimeIntervalSinceNow:seconds];
+        while ([until timeIntervalSinceNow] > 0) {
+            NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                             untilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]
+                                                inMode:NSDefaultRunLoopMode
+                                               dequeue:YES];
+            if (ev != nil) {
+                [NSApp sendEvent:ev];
+            }
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+    }
+}
+
+int rack_au_gui_inspect(RackAUGui* gui, RackGuiInspect* out) {
+    if (!gui || !out) return RACK_AU_ERROR_INVALID_PARAM;
+    dispatch_block_t block = ^{
+        @autoreleasepool {
+            rack_inspect_nswindow_and_view(gui->window, gui->view, gui->is_generic_fallback ? 1 : 0, out);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), block);
     }
     return RACK_AU_OK;
 }

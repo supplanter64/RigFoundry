@@ -271,4 +271,26 @@ void rack_vst3_gui_destroy(RackVST3Gui* gui) {
     }
 }
 
+typedef struct {
+    int32_t has_window;
+    int32_t has_view;
+    int32_t is_visible;
+    int32_t is_generic_fallback;
+    float width;
+    float height;
+    int32_t subview_count;
+    int32_t has_layer;
+    int32_t distinct_colors;
+} RackGuiInspect;
+
+extern "C" void rack_inspect_nswindow_and_view(NSWindow* win, NSView* view, int32_t is_generic, RackGuiInspect* out);
+
+int rack_vst3_gui_inspect(RackVST3Gui* gui, RackGuiInspect* out) {
+    if (!gui || !out) return RACK_VST3_ERROR_INVALID_PARAM;
+    @autoreleasepool {
+        rack_inspect_nswindow_and_view(gui->window, gui->container, 0, out);
+    }
+    return RACK_VST3_OK;
+}
+
 } // extern "C"

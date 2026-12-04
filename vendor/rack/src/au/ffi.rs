@@ -610,4 +610,22 @@ extern "C" {
     /// - `gui` must be a valid pointer returned via `rack_au_gui_create_async` callback
     /// - Must be called from main thread
     pub fn rack_au_gui_hide_window(gui: *mut RackAUGui) -> c_int;
+
+    pub fn rack_au_gui_inspect(gui: *mut RackAUGui, out: *mut RackGuiInspect) -> c_int;
+    pub fn rack_macos_app_init();
+    pub fn rack_macos_pump_runloop(seconds: f64);
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RackGuiInspect {
+    pub has_window: i32,
+    pub has_view: i32,
+    pub is_visible: i32,
+    pub is_generic_fallback: i32,
+    pub width: f32,
+    pub height: f32,
+    pub subview_count: i32,
+    pub has_layer: i32,
+    pub distinct_colors: i32,
 }
