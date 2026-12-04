@@ -233,3 +233,70 @@ fn test_bidirectional_au_and_vst3_param_sync() {
 
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[test]
+#[ignore = "Profiles real user saved rigs & macOS plugins; run with -- --ignored --nocapture"]
+fn profile_real_rig_switching() {
+    use std::time::Instant;
+
+    let real_root = Storage::default_root();
+    let real_storage = Storage::new(real_root).unwrap();
+    let real_rigs = real_storage.list_rigs().unwrap();
+    let cached = real_storage.load_plugin_catalog();
+
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-prof-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    storage.save_plugin_catalog(&cached).unwrap();
+
+    // Copy real rigs into isolated temp storage (read-only on real user data)
+    let mut loaded_rigs = Vec::new();
+    for summary in &real_rigs {
+        if let Ok(mut r) = real_storage.load_rig(&summary.id) {
+            storage.save_rig(&mut r).unwrap();
+            loaded_rigs.push(r);
+        }
+    }
+
+    let engine = RigEngine::new(storage).unwrap();
+    println!("\n=== Per-Rig Switch Timing ({} rigs) ===", loaded_rigs.len());
+    for pass in 1..=2 {
+        println!("--- Pass {} ({}) ---", pass, if pass == 1 { "cold" } else { "warm pool + reuse" });
+        for r in &loaded_rigs {
+            let t0 = Instant::now();
+            engine.load_rig_by_id(&r.id).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let nslots = r.slots.iter().filter(|s| s.is_some()).count();
+            println!("  {:36} ({} slots): {:7.1} ms (pool={})", r.name, nslots, ms, engine.warm_pool_count());
+        }
+    }
+
+    // Pass 3: Simulate fresh startup on a lightweight rig -> background pre-warm -> first jump to Helix rig!
+    let tmp2 = std::env::temp_dir().join(format!("rigbuilder-prof-prewarm-{}", Uuid::new_v4()));
+    let storage2 = Storage::new(tmp2.clone()).unwrap();
+    storage2.save_plugin_catalog(&cached).unwrap();
+    for r in &loaded_rigs {
+        let mut rc = r.clone();
+        storage2.save_rig(&mut rc).unwrap();
+    }
+    let eng2 = RigEngine::new(storage2).unwrap();
+    if let Some(light) = loaded_rigs.iter().find(|r| r.name.contains("Ambient") || r.name.contains("Classic")) {
+        eng2.load_rig_by_id(&light.id).unwrap();
+    }
+    let t_pw = Instant::now();
+    eng2.prewarm_setlist_blocking();
+    println!(
+        "\n--- Pass 3 (after background setlist pre-warm: {:.1} ms, pool={}) ---",
+        t_pw.elapsed().as_secs_f64() * 1000.0,
+        eng2.warm_pool_count()
+    );
+    for r in &loaded_rigs {
+        let t0 = Instant::now();
+        eng2.load_rig_by_id(&r.id).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let nslots = r.slots.iter().filter(|s| s.is_some()).count();
+        println!("  {:36} ({} slots): {:7.1} ms (pool={})", r.name, nslots, ms, eng2.warm_pool_count());
+    }
+
+    let _ = std::fs::remove_dir_all(tmp);
+    let _ = std::fs::remove_dir_all(tmp2);
+}

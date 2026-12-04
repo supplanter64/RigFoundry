@@ -195,7 +195,9 @@ async fn get_ir_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
 struct IdReq { id: String }
 
 async fn load_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
-    eng.load_rig_by_id(&req.id)?;
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || eng_clone.load_rig_by_id(&req.id)).await??;
+    eng.spawn_setlist_prewarm();
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -234,7 +236,9 @@ async fn delete_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -
 struct StepReq { delta: isize }
 
 async fn step_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<StepReq>) -> ApiResult {
-    eng.step_rig(req.delta)?;
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || eng_clone.step_rig(req.delta)).await??;
+    eng.spawn_setlist_prewarm();
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -261,6 +265,7 @@ async fn set_tempo(State(eng): State<Arc<RigEngine>>, Json(req): Json<TempoReq>)
 
 async fn save_setlist(State(eng): State<Arc<RigEngine>>, Json(sl): Json<Setlist>) -> ApiResult {
     let saved = eng.save_setlist(sl)?;
+    eng.spawn_setlist_prewarm();
     Ok(Json(serde_json::to_value(saved)?))
 }
 
@@ -274,6 +279,7 @@ struct OptIdReq { id: Option<String> }
 
 async fn select_setlist(State(eng): State<Arc<RigEngine>>, Json(req): Json<OptIdReq>) -> ApiResult {
     eng.select_setlist(req.id);
+    eng.spawn_setlist_prewarm();
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -514,22 +520,22 @@ async fn move_expression_pedal(
 }
 
 async fn undo(State(eng): State<Arc<RigEngine>>) -> ApiResult {
-    eng.undo();
+    tokio::task::spawn_blocking(move || eng.undo()).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn redo(State(eng): State<Arc<RigEngine>>) -> ApiResult {
-    eng.redo();
+    tokio::task::spawn_blocking(move || eng.redo()).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn jump_history(State(eng): State<Arc<RigEngine>>, Json(req): Json<IndexReq>) -> ApiResult {
-    eng.jump_history(req.index);
+    tokio::task::spawn_blocking(move || eng.jump_history(req.index)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn toggle_compare(State(eng): State<Arc<RigEngine>>) -> ApiResult {
-    eng.toggle_compare();
+    tokio::task::spawn_blocking(move || eng.toggle_compare()).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -539,7 +545,9 @@ async fn get_audio_devices() -> ApiResult {
 }
 
 async fn set_audio_config(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<AudioStreamConfig>) -> ApiResult {
-    eng.reconfigure_audio(cfg)?;
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || eng_clone.reconfigure_audio(cfg)).await??;
+    eng.spawn_setlist_prewarm();
     Ok(Json(json!({ "ok": true })))
 }
 

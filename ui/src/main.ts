@@ -978,8 +978,19 @@ function wireHeaderEvents(s: FullStateDto) {
     render();
   };
 
-  document.getElementById("prevRig")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: -1 }));
-  document.getElementById("nextRig")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: 1 }));
+  const triggerRigSwitch = (path: string, body: unknown) => {
+    const pick = document.getElementById("openDrawer");
+    if (pick) pick.style.opacity = "0.55";
+    apiPost(path, body)
+      .catch(() => {})
+      .finally(() => {
+        const p = document.getElementById("openDrawer");
+        if (p) p.style.opacity = "";
+      });
+  };
+
+  document.getElementById("prevRig")?.addEventListener("click", () => triggerRigSwitch("/api/rigs/step", { delta: -1 }));
+  document.getElementById("nextRig")?.addEventListener("click", () => triggerRigSwitch("/api/rigs/step", { delta: 1 }));
   document.getElementById("openDrawer")?.addEventListener("click", () => { drawerOpen = true; openPop = null; render(); });
   document.getElementById("colorBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("color"); });
   document.getElementById("histBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("history"); });
@@ -1164,7 +1175,8 @@ function wireHeaderEvents(s: FullStateDto) {
   document.querySelectorAll<HTMLElement>("[data-rig-id]").forEach((row) => {
     row.addEventListener("click", () => {
       drawerOpen = false;
-      apiPost("/api/rigs/load", { id: row.dataset.rigId! });
+      render();
+      triggerRigSwitch("/api/rigs/load", { id: row.dataset.rigId! });
     });
   });
 }

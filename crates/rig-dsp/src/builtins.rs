@@ -350,6 +350,12 @@ impl AudioProcessor for TubeAmpBlock {
             self.file_path = None;
             return Ok(());
         }
+        if self.file_path.as_deref() == Some(path) && self.nam_model.is_some() {
+            if let Some(ref mut nam) = self.nam_model {
+                nam.reset();
+            }
+            return Ok(());
+        }
         let model = NamModel::from_file(path)?;
         self.nam_model = Some(model);
         self.file_path = Some(path.to_string());
@@ -486,6 +492,7 @@ struct IrCabLoader {
     cab_res_r: Biquad,
     conv_l: Option<IrConvolver>,
     conv_r: Option<IrConvolver>,
+    file_path: Option<String>,
 }
 
 impl IrCabLoader {
@@ -501,6 +508,7 @@ impl IrCabLoader {
             cab_res_r: Biquad::default(),
             conv_l: None,
             conv_r: None,
+            file_path: None,
         };
         s.update_filters();
         s
@@ -553,6 +561,17 @@ impl AudioProcessor for IrCabLoader {
     }
 
     fn set_file(&mut self, path: &str) -> Result<()> {
+        if path.trim().is_empty() {
+            self.conv_l = None;
+            self.conv_r = None;
+            self.file_path = None;
+            return Ok(());
+        }
+        if self.file_path.as_deref() == Some(path) && self.conv_l.is_some() {
+            if let Some(c) = &mut self.conv_l { c.reset(); }
+            if let Some(c) = &mut self.conv_r { c.reset(); }
+            return Ok(());
+        }
         let mut reader = hound::WavReader::open(path)?;
         let spec = reader.spec();
         let channels = spec.channels.max(1) as usize;
@@ -571,6 +590,7 @@ impl AudioProcessor for IrCabLoader {
         }
         self.conv_l = Some(IrConvolver::from_samples(&ir_l));
         self.conv_r = Some(IrConvolver::from_samples(&ir_r));
+        self.file_path = Some(path.to_string());
         Ok(())
     }
 

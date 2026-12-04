@@ -170,8 +170,19 @@ function render() {
     </div>
   `;
 
-  document.getElementById("perfPrev")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: -1 }));
-  document.getElementById("perfNext")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: 1 }));
+  const stepPerfRig = (delta: number) => {
+    const hero = root.querySelector<HTMLElement>(".perf-hero");
+    if (hero) hero.style.opacity = "0.55";
+    apiPost("/api/rigs/step", { delta })
+      .catch(() => {})
+      .finally(() => {
+        const h = root.querySelector<HTMLElement>(".perf-hero");
+        if (h) h.style.opacity = "";
+      });
+  };
+
+  document.getElementById("perfPrev")?.addEventListener("click", () => stepPerfRig(-1));
+  document.getElementById("perfNext")?.addEventListener("click", () => stepPerfRig(1));
   document.getElementById("perfAssign")?.addEventListener("click", () => openAssignModal(s));
   document.getElementById("perfEq")?.addEventListener("click", () => openGlobalEqModal(s));
   document.getElementById("perfTuner")?.addEventListener("click", () => { tuner.toggle(); render(); });

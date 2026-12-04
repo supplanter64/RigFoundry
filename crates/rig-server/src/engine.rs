@@ -17,13 +17,32 @@ use rig_dsp::{
 };
 use rig_plugins::PluginHost;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+const WARM_POOL_CAPACITY: usize = 16;
+
+#[derive(Clone)]
+struct SlotMeta {
+    uid: String,
+    sample_rate: u32,
+    max_block_size: usize,
+    file_path: Option<String>,
+}
+
+struct WarmPluginEntry {
+    meta: SlotMeta,
+    processor: SharedProcessor,
+}
+
+fn should_pool_uid(uid: &str) -> bool {
+    !uid.starts_with("builtin:") || uid == "builtin:nam" || uid == "builtin:ir_cab"
+}
 
 pub type MainThreadRunner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
@@ -113,6 +132,11 @@ pub struct RigEngine {
     active_setlist_id: Mutex<Option<String>>,
     history: Mutex<RigHistory>,
     slot_processors: Mutex<Vec<Option<SharedProcessor>>>,
+    slot_meta: Mutex<Vec<Option<SlotMeta>>>,
+    warm_plugin_pool: Mutex<VecDeque<WarmPluginEntry>>,
+    rig_switch_lock: Mutex<()>,
+    prewarm_gen: AtomicU64,
+    prewarm_running: AtomicBool,
     tuner_active: AtomicBool,
     spectrum_active: AtomicBool,
     spectrum_analyzer: Mutex<SpectrumAnalyzer>,
@@ -177,6 +201,11 @@ impl RigEngine {
             active_setlist_id: Mutex::new(initial_setlist),
             history: Mutex::new(RigHistory::new(initial_rig.clone())),
             slot_processors: Mutex::new(vec![None; MAX_SLOTS]),
+            slot_meta: Mutex::new(vec![None; MAX_SLOTS]),
+            warm_plugin_pool: Mutex::new(VecDeque::new()),
+            rig_switch_lock: Mutex::new(()),
+            prewarm_gen: AtomicU64::new(0),
+            prewarm_running: AtomicBool::new(false),
             tuner_active: AtomicBool::new(false),
             spectrum_active: AtomicBool::new(false),
             spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new()),
@@ -444,88 +473,464 @@ impl RigEngine {
         }
     }
 
+    fn close_gui_if_open(&self, proc_arc: &SharedProcessor) {
+        if let Some(runner) = self.main_thread_runner.lock().clone() {
+            let p = proc_arc.clone();
+            runner(Box::new(move || {
+                p.lock().close_native_gui();
+            }));
+        }
+    }
+
+    fn park_warm_plugin(&self, meta: SlotMeta, processor: SharedProcessor) {
+        if !should_pool_uid(&meta.uid) {
+            return;
+        }
+        let mut pool = self.warm_plugin_pool.lock();
+        pool.push_front(WarmPluginEntry { meta, processor });
+        while pool.len() > WARM_POOL_CAPACITY {
+            pool.pop_back();
+        }
+    }
+
+    fn take_warm_plugin(
+        &self,
+        uid: &str,
+        sr: u32,
+        max_bs: usize,
+        preferred_file: Option<&str>,
+    ) -> Option<(SlotMeta, SharedProcessor)> {
+        if !should_pool_uid(uid) {
+            return None;
+        }
+        let mut pool = self.warm_plugin_pool.lock();
+        // Prefer an entry that already has the exact same file loaded (e.g. NAM / IR)
+        let idx = if let Some(fp) = preferred_file {
+            pool.iter()
+                .position(|e| {
+                    e.meta.uid == uid
+                        && e.meta.sample_rate == sr
+                        && e.meta.max_block_size == max_bs
+                        && e.meta.file_path.as_deref() == Some(fp)
+                })
+                .or_else(|| {
+                    pool.iter().position(|e| {
+                        e.meta.uid == uid
+                            && e.meta.sample_rate == sr
+                            && e.meta.max_block_size == max_bs
+                    })
+                })
+        } else {
+            pool.iter().position(|e| {
+                e.meta.uid == uid && e.meta.sample_rate == sr && e.meta.max_block_size == max_bs
+            })
+        };
+        idx.and_then(|i| pool.remove(i))
+            .map(|e| (e.meta, e.processor))
+    }
+
+    pub fn warm_pool_count(&self) -> usize {
+        self.warm_plugin_pool.lock().len()
+    }
+
+    fn clear_warm_pool(&self) {
+        self.prewarm_gen.fetch_add(1, Ordering::SeqCst);
+        self.warm_plugin_pool.lock().clear();
+    }
+
     /// Loads every slot's processor for a rig and pushes it to the real-time DSP graph.
+    /// Reuses already-loaded instances from the current rig or warm LRU pool when possible.
     fn apply_rig_to_dsp(&self, rig: &Rig) {
+        self.apply_rig_to_dsp_inner(rig, false);
+    }
+
+    fn apply_rig_to_dsp_inner(&self, rig: &Rig, apply_params_after_state: bool) {
+        let _switch_guard = self.rig_switch_lock.lock();
+        let t_total = std::time::Instant::now();
         let handle = self.audio.lock().handle.clone();
-        let sr = handle.sample_rate() as f64;
+        let sr_u32 = handle.sample_rate();
+        let sr = sr_u32 as f64;
         let max_bs = handle.buffer_size() as usize;
 
-        handle.send(DspCommand::SetRouting(rig.routing));
-        handle.send(DspCommand::SetSlotCount(rig.slots.len()));
-        handle.send(DspCommand::SetInput(rig.input.clone()));
-        handle.send(DspCommand::SetMix(rig.mix.clone()));
-        handle.send(DspCommand::SetOutput(rig.output.clone()));
-
-        let mut procs = self.slot_processors.lock();
-        for slot_idx in 0..MAX_SLOTS {
-            let slot_opt = rig.slots.get(slot_idx).and_then(|s| s.as_ref());
-            // Close any open native GUI on previous slot
-            if let Some(ref prev) = procs[slot_idx] {
-                if let Some(runner) = self.main_thread_runner.lock().clone() {
-                    let prev_clone = prev.clone();
-                    runner(Box::new(move || {
-                        prev_clone.lock().close_native_gui();
-                    }));
+        // 1. Detach current slots cleanly & close any open native GUIs so we can safely reuse or park them
+        //    without holding `slot_processors.lock()` during slow plugin loads / state restores.
+        let mut current_available: Vec<(usize, SlotMeta, SharedProcessor)> = Vec::new();
+        {
+            let mut procs = self.slot_processors.lock();
+            let mut metas = self.slot_meta.lock();
+            for slot_idx in 0..MAX_SLOTS {
+                if let Some(prev_proc) = procs[slot_idx].take() {
+                    self.close_gui_if_open(&prev_proc);
+                    // Briefly silence/detach slot in DSP graph so reused plugins aren't double-processed
+                    handle.send(DspCommand::SetSlotProcessor {
+                        slot: slot_idx,
+                        processor: None,
+                        role: SlotRole::Normal,
+                        lane: 0,
+                        enabled: false,
+                        strip: SlotStrip::default(),
+                        routing_params: [0.0; 5],
+                    });
+                    if let Some(meta) = metas[slot_idx].take() {
+                        current_available.push((slot_idx, meta, prev_proc));
+                    }
+                } else {
+                    metas[slot_idx] = None;
                 }
             }
+        }
 
-            if let Some(block) = slot_opt {
-                match self.plugin_host.load_processor(&block.plugin_uid, sr, max_bs) {
-                    Ok((_, mut proc)) => {
-                        if let Some(ref state_b64) = block.state_b64 {
-                            let _ = proc.set_state_b64(state_b64);
-                        }
-                        if let Some(ref fp) = block.file_path {
-                            let _ = proc.set_file(fp);
-                        }
-                        for (&pidx, &val) in &block.params {
-                            proc.set_param(pidx, val);
-                        }
-                        let mut routing_params = [0.0_f32; 5];
-                        for p in proc.parameters() {
-                            if p.index < 5 {
-                                routing_params[p.index] = p.value;
-                            }
-                        }
-                        let shared: SharedProcessor = Arc::new(Mutex::new(proc));
-                        procs[slot_idx] = Some(shared.clone());
-                        handle.send(DspCommand::SetSlotProcessor {
-                            slot: slot_idx,
-                            processor: Some(shared),
-                            role: SlotRole::from_uid(&block.plugin_uid),
-                            lane: block.lane,
-                            enabled: block.enabled,
-                            strip: block.strip.clone(),
-                            routing_params,
-                        });
-                    }
-                    Err(e) => {
-                        warn!("Failed to load slot {} ({}): {}", slot_idx, block.name, e);
-                        procs[slot_idx] = None;
-                        handle.send(DspCommand::SetSlotProcessor {
-                            slot: slot_idx,
-                            processor: None,
-                            role: SlotRole::Normal,
-                            lane: 0,
-                            enabled: false,
-                            strip: block.strip.clone(),
-                            routing_params: [0.0; 5],
-                        });
-                    }
-                }
-            } else {
-                procs[slot_idx] = None;
-                handle.send(DspCommand::SetSlotProcessor {
+        // 2. Prepare all slots for the new rig (off the slot_processors lock!)
+        struct PreparedSlot {
+            slot: usize,
+            proc: Option<SharedProcessor>,
+            meta: Option<SlotMeta>,
+            role: SlotRole,
+            lane: u8,
+            enabled: bool,
+            strip: SlotStrip,
+            routing_params: [f32; 5],
+        }
+
+        let mut prepared: Vec<PreparedSlot> = Vec::with_capacity(MAX_SLOTS);
+        let mut reused_count = 0usize;
+        let mut pooled_count = 0usize;
+        let mut cold_count = 0usize;
+
+        for slot_idx in 0..MAX_SLOTS {
+            let slot_opt = rig.slots.get(slot_idx).and_then(|s| s.as_ref());
+            let Some(block) = slot_opt else {
+                prepared.push(PreparedSlot {
                     slot: slot_idx,
-                    processor: None,
+                    proc: None,
+                    meta: None,
                     role: SlotRole::Normal,
                     lane: 0,
                     enabled: false,
                     strip: SlotStrip::default(),
                     routing_params: [0.0; 5],
                 });
+                continue;
+            };
+
+            let role = SlotRole::from_uid(&block.plugin_uid);
+            let want_file = block.file_path.as_deref();
+
+            // Try 1: Reuse from previous rig (prefer exact same slot & file, then same file, then same uid)
+            let from_current = current_available
+                .iter()
+                .position(|(prev_idx, m, _)| {
+                    *prev_idx == slot_idx
+                        && m.uid == block.plugin_uid
+                        && m.sample_rate == sr_u32
+                        && m.max_block_size == max_bs
+                        && (want_file.is_none() || m.file_path.as_deref() == want_file)
+                })
+                .or_else(|| {
+                    want_file.and_then(|fp| {
+                        current_available.iter().position(|(_, m, _)| {
+                            m.uid == block.plugin_uid
+                                && m.sample_rate == sr_u32
+                                && m.max_block_size == max_bs
+                                && m.file_path.as_deref() == Some(fp)
+                        })
+                    })
+                })
+                .or_else(|| {
+                    current_available.iter().position(|(_, m, _)| {
+                        m.uid == block.plugin_uid
+                            && m.sample_rate == sr_u32
+                            && m.max_block_size == max_bs
+                    })
+                })
+                .map(|pos| {
+                    let (_, m, p) = current_available.remove(pos);
+                    reused_count += 1;
+                    (m, p, true)
+                });
+
+            // Try 2: Reuse from warm LRU pool
+            let from_pool = if from_current.is_some() {
+                from_current
+            } else {
+                self.take_warm_plugin(&block.plugin_uid, sr_u32, max_bs, want_file)
+                    .map(|(m, p)| {
+                        pooled_count += 1;
+                        (m, p, true)
+                    })
+            };
+
+            // Try 3: Cold instantiate
+            let resolved: Result<(SlotMeta, SharedProcessor, bool)> = match from_pool {
+                Some(hit) => Ok(hit),
+                None => self
+                    .plugin_host
+                    .load_processor(&block.plugin_uid, sr, max_bs)
+                    .map(|(_, proc)| {
+                        cold_count += 1;
+                        (
+                            SlotMeta {
+                                uid: block.plugin_uid.clone(),
+                                sample_rate: sr_u32,
+                                max_block_size: max_bs,
+                                file_path: None,
+                            },
+                            Arc::new(Mutex::new(proc)),
+                            false,
+                        )
+                    }),
+            };
+
+            match resolved {
+                Ok((mut meta, shared, was_reused)) => {
+                    let routing_params = {
+                        let mut proc = shared.lock();
+                        if was_reused {
+                            proc.reset();
+                        }
+                        let mut state_restored = false;
+                        if let Some(ref state_b64) = block.state_b64 {
+                            if proc.set_state_b64(state_b64).is_ok() {
+                                state_restored = true;
+                            }
+                        }
+                        if let Some(ref fp) = block.file_path {
+                            if proc.set_file(fp).is_ok() {
+                                meta.file_path = Some(fp.clone());
+                            }
+                        }
+                        // Skip redundant 500–2000 param storm on AU/VST3 when state_b64 already restored everything!
+                        if !state_restored
+                            || apply_params_after_state
+                            || block.format == PluginFormat::Builtin
+                        {
+                            for (&pidx, &val) in &block.params {
+                                proc.set_param(pidx, val);
+                            }
+                        }
+                        let mut rp = [0.0_f32; 5];
+                        if matches!(role, SlotRole::Split | SlotRole::Mix) {
+                            for p in proc.parameters() {
+                                if p.index < 5 {
+                                    rp[p.index] = p.value;
+                                }
+                            }
+                        }
+                        rp
+                    };
+                    prepared.push(PreparedSlot {
+                        slot: slot_idx,
+                        proc: Some(shared),
+                        meta: Some(meta),
+                        role,
+                        lane: block.lane,
+                        enabled: block.enabled,
+                        strip: block.strip.clone(),
+                        routing_params,
+                    });
+                }
+                Err(e) => {
+                    warn!("Failed to load slot {} ({}): {}", slot_idx, block.name, e);
+                    prepared.push(PreparedSlot {
+                        slot: slot_idx,
+                        proc: None,
+                        meta: None,
+                        role: SlotRole::Normal,
+                        lane: 0,
+                        enabled: false,
+                        strip: block.strip.clone(),
+                        routing_params: [0.0; 5],
+                    });
+                }
             }
         }
+
+        // 3. Park any unused instances from the previous rig into the warm LRU pool
+        for (_, meta, proc_arc) in current_available {
+            self.park_warm_plugin(meta, proc_arc);
+        }
+
+        // 4. Commit all prepared slots atomically to `slot_processors` and the real-time DSP graph
+        handle.send(DspCommand::SetRouting(rig.routing));
+        handle.send(DspCommand::SetSlotCount(rig.slots.len()));
+        handle.send(DspCommand::SetInput(rig.input.clone()));
+        handle.send(DspCommand::SetMix(rig.mix.clone()));
+        handle.send(DspCommand::SetOutput(rig.output.clone()));
+        {
+            let mut procs = self.slot_processors.lock();
+            let mut metas = self.slot_meta.lock();
+            for item in prepared {
+                procs[item.slot] = item.proc.clone();
+                metas[item.slot] = item.meta;
+                handle.send(DspCommand::SetSlotProcessor {
+                    slot: item.slot,
+                    processor: item.proc,
+                    role: item.role,
+                    lane: item.lane,
+                    enabled: item.enabled,
+                    strip: item.strip,
+                    routing_params: item.routing_params,
+                });
+            }
+        }
+
+        info!(
+            "Loaded rig '{}' in {:.1} ms (reused={}, pooled={}, cold={}, pool_size={})",
+            rig.name,
+            t_total.elapsed().as_secs_f64() * 1000.0,
+            reused_count,
+            pooled_count,
+            cold_count,
+            self.warm_pool_count()
+        );
+    }
+
+    /// Pre-warm plugins required by upcoming rigs in the active setlist (or rig list) into the warm LRU pool.
+    /// Runs strictly off the audio thread and aborts promptly if `gen` is superseded by a rig switch or SR change.
+    pub fn prewarm_setlist_blocking(&self) {
+        let gen = self.prewarm_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.prewarm_setlist_for_gen(gen);
+    }
+
+    fn prewarm_setlist_for_gen(&self, gen: u64) {
+        if self.prewarm_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl<'a> Drop for ResetFlag<'a> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetFlag(&self.prewarm_running);
+
+        let ordered_ids = self.current_ordered_rig_ids();
+        if ordered_ids.len() <= 1 {
+            return;
+        }
+        let curr_id = self.active_rig.lock().id.clone();
+        let cur_pos = ordered_ids.iter().position(|id| id == &curr_id).unwrap_or(0);
+
+        // Prioritize: Next rig -> Prev rig -> remaining rigs in setlist order
+        let mut target_ids: Vec<String> = Vec::new();
+        let n = ordered_ids.len();
+        let next_idx = (cur_pos + 1) % n;
+        let prev_idx = (cur_pos + n - 1) % n;
+        for idx in [next_idx, prev_idx] {
+            if idx != cur_pos && !target_ids.contains(&ordered_ids[idx]) {
+                target_ids.push(ordered_ids[idx].clone());
+            }
+        }
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            if idx != cur_pos && !target_ids.contains(id) {
+                target_ids.push(id.clone());
+            }
+        }
+
+        let handle = self.audio.lock().handle.clone();
+        let sr_u32 = handle.sample_rate();
+        let sr = sr_u32 as f64;
+        let max_bs = handle.buffer_size() as usize;
+
+        // Compute peak needed count per (uid, optional file_path) across upcoming rigs,
+        // minus instances already active in the current rig or already in the warm pool.
+        let mut active_counts: HashMap<(String, Option<String>), usize> = HashMap::new();
+        {
+            let metas = self.slot_meta.lock();
+            for m in metas.iter().flatten() {
+                if m.sample_rate == sr_u32 && m.max_block_size == max_bs && should_pool_uid(&m.uid) {
+                    *active_counts.entry((m.uid.clone(), m.file_path.clone())).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut needed: HashMap<(String, Option<String>), usize> = HashMap::new();
+        for rig_id in &target_ids {
+            if self.prewarm_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let Ok(rig) = self.storage.load_rig(rig_id) else { continue };
+            let mut per_rig: HashMap<(String, Option<String>), usize> = HashMap::new();
+            for b in rig.slots.iter().flatten() {
+                if should_pool_uid(&b.plugin_uid) {
+                    *per_rig.entry((b.plugin_uid.clone(), b.file_path.clone())).or_insert(0) += 1;
+                }
+            }
+            for (k, cnt) in per_rig {
+                let entry = needed.entry(k).or_insert(0);
+                if cnt > *entry {
+                    *entry = cnt;
+                }
+            }
+        }
+
+        for ((uid, file_path), want_cnt) in needed {
+            let have_active = active_counts.get(&(uid.clone(), file_path.clone())).copied().unwrap_or(0);
+            let have_pooled = {
+                let pool = self.warm_plugin_pool.lock();
+                pool.iter()
+                    .filter(|e| {
+                        e.meta.uid == uid
+                            && e.meta.sample_rate == sr_u32
+                            && e.meta.max_block_size == max_bs
+                            && e.meta.file_path == file_path
+                    })
+                    .count()
+            };
+            let missing = want_cnt.saturating_sub(have_active + have_pooled);
+            for _ in 0..missing {
+                if self.prewarm_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                if self.warm_pool_count() >= WARM_POOL_CAPACITY {
+                    return;
+                }
+                let t0 = std::time::Instant::now();
+                if let Ok((_, mut proc)) = self.plugin_host.load_processor(&uid, sr, max_bs) {
+                    let mut loaded_fp = None;
+                    if let Some(ref fp) = file_path {
+                        if proc.set_file(fp).is_ok() {
+                            loaded_fp = Some(fp.clone());
+                        }
+                    }
+                    if self.prewarm_gen.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    self.park_warm_plugin(
+                        SlotMeta {
+                            uid: uid.clone(),
+                            sample_rate: sr_u32,
+                            max_block_size: max_bs,
+                            file_path: loaded_fp,
+                        },
+                        Arc::new(Mutex::new(proc)),
+                    );
+                    info!(
+                        "Pre-warmed {} in {:.1} ms (pool={}/{})",
+                        uid,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        self.warm_pool_count(),
+                        WARM_POOL_CAPACITY
+                    );
+                }
+            }
+        }
+    }
+
+    /// Spawn a low-priority background thread to pre-warm plugins for the active setlist.
+    pub fn spawn_setlist_prewarm(self: &Arc<Self>) {
+        let gen = self.prewarm_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let eng = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("rigbuilder-prewarm".into())
+            .spawn(move || {
+                // Brief pause so the current rig settles before pre-warming background plugins
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                if eng.prewarm_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                eng.prewarm_setlist_for_gen(gen);
+            });
     }
 
     /// Capture live opaque binary states & params from loaded AU/VST3 plugins into `active_rig`.
@@ -708,10 +1113,43 @@ impl RigEngine {
             return Err(anyhow!("Slot index out of range"));
         }
         let handle = self.audio.lock().handle.clone();
-        let sr = handle.sample_rate() as f64;
+        let sr_u32 = handle.sample_rate();
+        let sr = sr_u32 as f64;
         let max_bs = handle.buffer_size() as usize;
 
-        let (desc, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+        let (desc, shared, meta) = if let Some((mut pooled_meta, pooled_proc)) =
+            self.take_warm_plugin(uid, sr_u32, max_bs, None)
+        {
+            if let Some(d) = self.plugin_host.catalog().into_iter().find(|p| p.uid == uid) {
+                pooled_proc.lock().reset();
+                pooled_meta.file_path = None;
+                (d, pooled_proc, pooled_meta)
+            } else {
+                let (d, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+                (
+                    d,
+                    Arc::new(Mutex::new(proc)),
+                    SlotMeta {
+                        uid: uid.to_string(),
+                        sample_rate: sr_u32,
+                        max_block_size: max_bs,
+                        file_path: None,
+                    },
+                )
+            }
+        } else {
+            let (d, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+            (
+                d,
+                Arc::new(Mutex::new(proc)),
+                SlotMeta {
+                    uid: uid.to_string(),
+                    sample_rate: sr_u32,
+                    max_block_size: max_bs,
+                    file_path: None,
+                },
+            )
+        };
         // Record in recently-used plugin list (most recent first, max 24)
         {
             let mut cfg = self.config.lock();
@@ -720,7 +1158,10 @@ impl RigEngine {
             cfg.recent_plugins.truncate(24);
             let _ = self.storage.save_config(&cfg);
         }
-        let params_vec = proc.parameters();
+        let (params_vec, state_b64) = {
+            let g = shared.lock();
+            (g.parameters(), g.get_state_b64().ok().flatten())
+        };
         let initial_params: HashMap<usize, f32> = params_vec
             .iter()
             .map(|p| (p.index, p.value))
@@ -732,7 +1173,6 @@ impl RigEngine {
             }
         }
         let pinned_params: Vec<usize> = (0..initial_params.len().min(8)).collect();
-        let state_b64 = proc.get_state_b64().ok().flatten();
 
         let role = SlotRole::from_uid(&desc.uid);
         let lane = if role == SlotRole::Normal {
@@ -741,16 +1181,22 @@ impl RigEngine {
             0
         };
 
-        let shared: SharedProcessor = Arc::new(Mutex::new(proc));
         let strip = SlotStrip::default();
 
-        // Close previous GUI if open
-        if let Some(prev) = self.slot_processors.lock()[slot].take() {
-            if let Some(runner) = self.main_thread_runner.lock().clone() {
-                runner(Box::new(move || prev.lock().close_native_gui()));
+        // Close previous GUI if open & park replaced plugin in warm pool
+        let prev_entry = {
+            let mut procs = self.slot_processors.lock();
+            let mut metas = self.slot_meta.lock();
+            let old_p = procs[slot].replace(shared.clone());
+            let old_m = metas[slot].replace(meta);
+            (old_p, old_m)
+        };
+        if let Some(prev) = prev_entry.0 {
+            self.close_gui_if_open(&prev);
+            if let Some(old_m) = prev_entry.1 {
+                self.park_warm_plugin(old_m, prev);
             }
         }
-        self.slot_processors.lock()[slot] = Some(shared.clone());
 
         handle.send(DspCommand::SetSlotProcessor {
             slot,
@@ -820,11 +1266,11 @@ impl RigEngine {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
         }
-        if let Some(prev) = self.slot_processors.lock()[slot].take() {
-            if let Some(runner) = self.main_thread_runner.lock().clone() {
-                runner(Box::new(move || prev.lock().close_native_gui()));
-            }
-        }
+        let prev_entry = {
+            let mut procs = self.slot_processors.lock();
+            let mut metas = self.slot_meta.lock();
+            (procs[slot].take(), metas[slot].take())
+        };
         let handle = self.audio.lock().handle.clone();
         handle.send(DspCommand::SetSlotProcessor {
             slot,
@@ -835,6 +1281,12 @@ impl RigEngine {
             strip: SlotStrip::default(),
             routing_params: [0.0; 5],
         });
+        if let Some(prev) = prev_entry.0 {
+            self.close_gui_if_open(&prev);
+            if let Some(old_m) = prev_entry.1 {
+                self.park_warm_plugin(old_m, prev);
+            }
+        }
 
         let mut rig = self.active_rig.lock();
         let old_name = rig.slots.get(slot).and_then(|s| s.as_ref()).map(|b| b.name.clone()).unwrap_or_default();
@@ -856,6 +1308,7 @@ impl RigEngine {
         }
         if from != to {
             self.slot_processors.lock().swap(from, to);
+            self.slot_meta.lock().swap(from, to);
             self.audio.lock().handle.send(DspCommand::SwapSlots(from, to));
             self.active_rig.lock().slots.swap(from, to);
         }
@@ -1192,6 +1645,9 @@ impl RigEngine {
             .clone()
             .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
         proc_arc.lock().set_file(&path)?;
+        if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
+            m.file_path = if path.trim().is_empty() { None } else { Some(path.clone()) };
+        }
 
         let mut rig = self.active_rig.lock();
         if let Some(b) = rig.slots[slot].as_mut() {
@@ -1510,7 +1966,7 @@ impl RigEngine {
 
     pub fn undo(&self) {
         if let Some(rig) = self.history.lock().undo() {
-            self.apply_rig_to_dsp(&rig);
+            self.apply_rig_to_dsp_inner(&rig, true);
             *self.active_rig.lock() = rig;
             self.emit_state_changed();
         }
@@ -1518,7 +1974,7 @@ impl RigEngine {
 
     pub fn redo(&self) {
         if let Some(rig) = self.history.lock().redo() {
-            self.apply_rig_to_dsp(&rig);
+            self.apply_rig_to_dsp_inner(&rig, true);
             *self.active_rig.lock() = rig;
             self.emit_state_changed();
         }
@@ -1526,7 +1982,7 @@ impl RigEngine {
 
     pub fn jump_history(&self, index: usize) {
         if let Some(rig) = self.history.lock().jump(index) {
-            self.apply_rig_to_dsp(&rig);
+            self.apply_rig_to_dsp_inner(&rig, true);
             *self.active_rig.lock() = rig;
             self.emit_state_changed();
         }
@@ -1534,7 +1990,7 @@ impl RigEngine {
 
     pub fn toggle_compare(&self) {
         let rig = self.history.lock().toggle_compare();
-        self.apply_rig_to_dsp(&rig);
+        self.apply_rig_to_dsp_inner(&rig, true);
         *self.active_rig.lock() = rig;
         self.emit_state_changed();
     }
@@ -1594,6 +2050,7 @@ impl RigEngine {
             .set_spectrum_enabled(self.spectrum_active.load(Ordering::Relaxed));
         let is_running = new_audio.handle.is_running();
         *self.audio.lock() = new_audio;
+        self.clear_warm_pool();
         let rig = self.active_rig.lock().clone();
         self.apply_rig_to_dsp(&rig);
         let eq = self.config.lock().global_eq.clone();

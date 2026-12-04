@@ -73,6 +73,8 @@ fn main() {
             info!("Serving RigBuilder UI from: {:?}", ui_dist);
 
             let eng_server = engine_for_setup.clone();
+            // Quietly pre-warm upcoming setlist plugins in the background so rig switching is near-instant.
+            engine_for_setup.spawn_setlist_prewarm();
             if let Some(std_l) = listener_holder.lock().unwrap().take() {
                 tauri::async_runtime::spawn(async move {
                     match tokio::net::TcpListener::from_std(std_l) {
