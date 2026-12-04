@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use qrcode::{render::svg, QrCode};
-use rig_audio::{AudioDevices, AudioEngine, AudioStreamConfig, MidiEventMsg, MidiManager, MidiPortInfo};
+use rig_audio::{AudioDevices, AudioEngine, AudioStreamConfig, MidiEventMsg, MidiManager, MidiPortInfo, TestGuitarStyle};
 use rig_core::{
     AppConfig, FootswitchAssignment, GlobalEqConfig, HistoryEntry, InputConfig, MidiBinding,
     MidiTarget, MixConfig, OutputConfig, ParameterDescriptor, PluginDescriptor, PluginFormat,
@@ -65,6 +65,7 @@ pub struct FullStateDto {
     pub last_midi: Option<MidiEventMsg>,
     pub tuner_active: bool,
     pub test_tone: bool,
+    pub test_style: String,
     pub active_scene: Option<usize>,
     pub lan: LanInfoDto,
     pub eq_curve: Vec<(f32, f32)>,
@@ -377,6 +378,7 @@ impl RigEngine {
             last_midi: self.last_midi.lock().clone(),
             tuner_active: self.tuner_active.load(Ordering::Relaxed),
             test_tone: handle.test_tone_enabled(),
+            test_style: handle.test_style().as_str().to_string(),
             active_scene: *self.active_scene.lock(),
             lan,
             eq_curve,
@@ -1266,7 +1268,9 @@ impl RigEngine {
     // ---- Audio / Tuner / Theme ----
 
     pub fn reconfigure_audio(&self, stream_cfg: AudioStreamConfig) -> Result<()> {
+        let prev_style = self.audio.lock().handle.test_style();
         let new_audio = AudioEngine::start(stream_cfg.clone())?;
+        new_audio.handle.set_test_style(prev_style);
         let is_running = new_audio.handle.is_running();
         *self.audio.lock() = new_audio;
         let rig = self.active_rig.lock().clone();
@@ -1305,8 +1309,15 @@ impl RigEngine {
         self.emit_state_changed();
     }
 
-    pub fn set_test_tone(&self, active: bool) {
-        self.audio.lock().handle.set_test_tone(active);
+    pub fn set_test_tone(&self, active: Option<bool>, style: Option<TestGuitarStyle>) {
+        let a = self.audio.lock();
+        if let Some(st) = style {
+            a.handle.set_test_style(st);
+        }
+        if let Some(on) = active {
+            a.handle.set_test_tone(on);
+        }
+        drop(a);
         self.emit_state_changed();
     }
 

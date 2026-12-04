@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use rig_audio::AudioStreamConfig;
+use rig_audio::{AudioStreamConfig, TestGuitarStyle};
 use rig_core::{
     FootswitchAssignment, GlobalEqConfig, InputConfig, MidiTarget, MixConfig, OutputConfig, Rig,
     RoutingTopology, Setlist, SlotStrip,
@@ -440,8 +440,17 @@ async fn set_tuner(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn set_test_tone(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
-    eng.set_test_tone(req.active);
+#[derive(Deserialize)]
+struct TestToneReq {
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    style: Option<String>,
+}
+
+async fn set_test_tone(State(eng): State<Arc<RigEngine>>, Json(req): Json<TestToneReq>) -> ApiResult {
+    let style = req.style.as_deref().and_then(TestGuitarStyle::from_str_id);
+    eng.set_test_tone(req.active, style);
     Ok(Json(json!({ "ok": true })))
 }
 

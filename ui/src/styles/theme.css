@@ -394,6 +394,34 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 }
 .input-field:focus, .select-field:focus { outline: none; border-color: var(--accent); }
 
+.test-guitar-group {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--btn-line);
+  background: var(--btn);
+}
+.test-guitar-group .btn {
+  border: none;
+  border-radius: 0;
+}
+.test-style-sel {
+  background: var(--panel-2);
+  color: var(--text);
+  border: none;
+  border-left: 1px solid var(--btn-line);
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.test-style-sel:focus { outline: none; }
+.test-style-sel.playing {
+  border-left-color: color-mix(in srgb, var(--warn) 45%, var(--btn-line));
+  color: var(--warn);
+}
+
 /* ---- Plugin Picker ---- */
 .plugin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
 .plugin-card {

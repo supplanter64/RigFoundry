@@ -258,9 +258,18 @@ function render() {
                   <button type="button" class="btn" id="copyLanUrl" style="font-size:12px;padding:5px 8px">Copy URL</button>
                 </div>
               </div>
-              <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:12px">
-                <span style="color:var(--muted)">Built-in Test Pluck</span>
-                <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px">${s.test_tone ? "Stop Test Tone" : "Play Test Guitar"}</button>
+              <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px">
+                <span style="color:var(--muted)">Test Guitar</span>
+                <div class="test-guitar-group">
+                  <select class="test-style-sel" id="lanTestStyle" title="Test guitar playing style">
+                    <option value="rock" ${s.test_style === "rock" ? "selected" : ""}>Rock</option>
+                    <option value="country" ${s.test_style === "country" ? "selected" : ""}>Country</option>
+                    <option value="fingerstyle" ${s.test_style === "fingerstyle" ? "selected" : ""}>Fingerstyle</option>
+                    <option value="swells" ${s.test_style === "swells" ? "selected" : ""}>Gentle Swells</option>
+                    <option value="slide" ${s.test_style === "slide" ? "selected" : ""}>Slide</option>
+                  </select>
+                  <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px">${s.test_tone ? "■ Stop" : "▶ Play"}</button>
+                </div>
               </div>
             </div>
           </div>
@@ -281,7 +290,16 @@ function render() {
           <span class="label-xs" style="opacity:.75">Drag blocks to reorder · Click LED or double-click to bypass</span>
           <span class="spacer"></span>
 
-          <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone" title="Audition your chain with a built-in plucked guitar tone">${s.test_tone ? "■ Test Guitar" : "▶ Test Guitar"}</button>
+          <div class="test-guitar-group" title="Audition your signal chain with a built-in physical-modeled DI guitar">
+            <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone">${s.test_tone ? "■ Stop" : "▶ Test Guitar"}</button>
+            <select class="test-style-sel ${s.test_tone ? "playing" : ""}" id="quickTestStyle" aria-label="Test guitar style">
+              <option value="rock" ${s.test_style === "rock" ? "selected" : ""}>Rock</option>
+              <option value="country" ${s.test_style === "country" ? "selected" : ""}>Country</option>
+              <option value="fingerstyle" ${s.test_style === "fingerstyle" ? "selected" : ""}>Fingerstyle</option>
+              <option value="swells" ${s.test_style === "swells" ? "selected" : ""}>Gentle Swells</option>
+              <option value="slide" ${s.test_style === "slide" ? "selected" : ""}>Slide</option>
+            </select>
+          </div>
 
           <div class="seg" id="ctrlSeg">
             <button type="button" data-cm="auto" class="${ctrlMode === "auto" ? "active" : ""}">Auto</button>
@@ -997,8 +1015,14 @@ function wireHeaderEvents(s: FullStateDto) {
   });
 
   const toggleTest = () => apiPost("/api/audio/test-tone", { active: !s.test_tone });
+  const changeTestStyle = (e: Event) => {
+    const style = (e.target as HTMLSelectElement).value;
+    apiPost("/api/audio/test-tone", { style });
+  };
   document.getElementById("toggleTestTone")?.addEventListener("click", toggleTest);
   document.getElementById("quickTestTone")?.addEventListener("click", toggleTest);
+  document.getElementById("quickTestStyle")?.addEventListener("change", changeTestStyle);
+  document.getElementById("lanTestStyle")?.addEventListener("change", changeTestStyle);
 
   document.querySelectorAll<HTMLButtonElement>("#ctrlSeg button").forEach((b) => {
     b.addEventListener("click", () => {

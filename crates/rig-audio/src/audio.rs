@@ -1,3 +1,4 @@
+use crate::test_guitar::{TestGuitarStyle, TestGuitarSynth};
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Sample, SampleFormat, SampleRate, Stream, StreamConfig};
@@ -5,7 +6,7 @@ use parking_lot::Mutex;
 use rig_dsp::{DspCommand, DspGraph, SharedTelemetry};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -52,6 +53,7 @@ pub struct AudioEngineHandle {
     buffer_size: AtomicU32,
     running: AtomicBool,
     test_tone: AtomicBool,
+    test_style: AtomicU8,
 }
 
 impl AudioEngineHandle {
@@ -80,6 +82,14 @@ impl AudioEngineHandle {
 
     pub fn test_tone_enabled(&self) -> bool {
         self.test_tone.load(Ordering::Relaxed)
+    }
+
+    pub fn set_test_style(&self, style: TestGuitarStyle) {
+        self.test_style.store(style.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn test_style(&self) -> TestGuitarStyle {
+        TestGuitarStyle::from_u8(self.test_style.load(Ordering::Relaxed))
     }
 
     pub fn latency_ms(&self) -> f32 {
@@ -200,6 +210,7 @@ impl AudioEngine {
             buffer_size: AtomicU32::new(buffer_size),
             running: AtomicBool::new(false),
             test_tone: AtomicBool::new(false),
+            test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
         });
         Self {
             stop_tx: None,
@@ -254,6 +265,7 @@ fn start_streams_on_current_thread(
         buffer_size: AtomicU32::new(buffer_size),
         running: AtomicBool::new(false),
         test_tone: AtomicBool::new(false),
+        test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
     });
 
     let ring_cap = (buffer_size as usize * 8).max(4096);
@@ -274,8 +286,8 @@ fn start_streams_on_current_thread(
     let buf_out_r = vec![0.0_f32; max_block];
     let out_ch = out_channels as usize;
     let handle_cb = handle.clone();
-    let mut test_phase = 0.0_f32;
     let sr_f = sample_rate as f32;
+    let test_guitar = TestGuitarSynth::new(sr_f);
 
     let out_candidates = [
         StreamConfig {
@@ -292,10 +304,10 @@ fn start_streams_on_current_thread(
 
     let mut out_stream_opt = None;
     let mut last_out_err = None;
-    let mut shared_state = Some((graph, buf_in_l, buf_in_r, buf_out_l, buf_out_r, in_cons_l, in_cons_r));
+    let mut shared_state = Some((graph, test_guitar, buf_in_l, buf_in_r, buf_out_l, buf_out_r, in_cons_l, in_cons_r));
 
     for out_stream_cfg in out_candidates {
-        let Some((mut g, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
+        let Some((mut g, mut tg, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
             break;
         };
         let h_cb = handle_cb.clone();
@@ -304,7 +316,7 @@ fn start_streams_on_current_thread(
         let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
             || device_supports_output_config(&out_dev, &out_stream_cfg);
         if !supports_fixed {
-            shared_state = Some((g, il, ir, ol, or_, cl, cr));
+            shared_state = Some((g, tg, il, ir, ol, or_, cl, cr));
             continue;
         }
         match out_dev.build_output_stream(
@@ -314,19 +326,12 @@ fn start_streams_on_current_thread(
                 let test_on = h_cb.test_tone_enabled();
 
                 if test_on {
-                    for i in 0..frames {
-                        let t = test_phase;
-                        let env = (1.0 - (t % 1.0)).powf(2.5) * 0.35;
-                        let s = (2.0 * std::f32::consts::PI * 110.0 * t).sin() * 0.6
-                            + (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.25
-                            + (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.15;
-                        il[i] = s * env;
-                        ir[i] = s * env;
-                        test_phase = (test_phase + 1.0 / sr_f) % 10.0;
-                    }
+                    let style = h_cb.test_style();
+                    tg.render(style, &mut il[..frames], &mut ir[..frames]);
                     while cl.slots() > frames { let _ = cl.pop(); }
                     while cr.slots() > frames { let _ = cr.pop(); }
                 } else {
+                    tg.mark_stopped();
                     let max_queued = frames * 3;
                     while cl.slots() > max_queued { let _ = cl.pop(); }
                     while cr.slots() > max_queued { let _ = cr.pop(); }
