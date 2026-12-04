@@ -106,17 +106,18 @@ static OSStatus input_render_callback(
 
     const UInt32 required_bytes = inNumberFrames * sizeof(float);
     for (UInt32 ch = 0; ch < num_channels; ch++) {
-        if (ioData->mBuffers[ch].mData &&
-            ioData->mBuffers[ch].mDataByteSize >= required_bytes &&
-            plugin->input_buffer_list->mBuffers[ch].mData) {
-
-            // Safety: This memcpy is safe because:
-            // 1. inNumberFrames validated at lines 95-98 to not exceed max_block_size
-            // 2. mData points to caller's buffer (validated in Rust to have ≥max_block_size frames)
-            // 3. Channel count validated in Rust process() before reaching here
-            const float* src = static_cast<const float*>(plugin->input_buffer_list->mBuffers[ch].mData);
-            float* dest = static_cast<float*>(ioData->mBuffers[ch].mData);
-            memcpy(dest, src, required_bytes);
+        void* src_void = plugin->input_buffer_list->mBuffers[ch].mData;
+        if (!src_void) {
+            continue;
+        }
+        if (ioData->mBuffers[ch].mData == nullptr) {
+            // CoreAudio AU spec allows plugins (e.g. Apple reverbs, JUCE) to pass mData == NULL
+            // and expect the host render callback to provide its own buffer pointer.
+            ioData->mBuffers[ch].mData = src_void;
+            ioData->mBuffers[ch].mDataByteSize = required_bytes;
+        } else if (ioData->mBuffers[ch].mDataByteSize >= required_bytes) {
+            memcpy(ioData->mBuffers[ch].mData, src_void, required_bytes);
+            ioData->mBuffers[ch].mDataByteSize = required_bytes;
         }
     }
 
@@ -554,7 +555,20 @@ int rack_au_plugin_process(
         return RACK_AU_ERROR_AUDIO_UNIT + status;
     }
 
-    // Zero-copy: AudioUnit already wrote directly to caller's output buffers
+    // Handle AudioUnits that either flag OutputIsSilence without zeroing, or replace
+    // output_buffer_list->mBuffers[ch].mData with their own internal render buffer!
+    if (flags & kAudioUnitRenderAction_OutputIsSilence) {
+        for (uint32_t ch = 0; ch < num_output_channels; ch++) {
+            memset(outputs[ch], 0, byte_size);
+        }
+    } else {
+        for (uint32_t ch = 0; ch < num_output_channels; ch++) {
+            void* rendered = plugin->output_buffer_list->mBuffers[ch].mData;
+            if (rendered && rendered != outputs[ch]) {
+                memcpy(outputs[ch], rendered, byte_size);
+            }
+        }
+    }
 
     // Update sample position for next call
     plugin->sample_position += frames;

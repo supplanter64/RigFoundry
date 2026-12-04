@@ -224,9 +224,18 @@ impl RigEngine {
         });
     }
 
-    /// Non-blocking poll of loaded AU/VST3 plugins so knobs turned inside floating native
-    /// plugin windows sync live back to RigBuilder's inline knobs and connected iPads.
+    /// Non-blocking poll of loaded AU/VST3 plugins whose native floating GUI window is currently open,
+    /// avoiding audio-thread lock contention during normal playing when no plugin GUI is open.
+    pub fn poll_external_plugin_params_for_open_guis(&self) {
+        self.poll_external_plugin_params_inner(true);
+    }
+
+    /// Non-blocking poll of all loaded AU/VST3 plugins (also used by automated sync tests).
     pub fn poll_external_plugin_params(&self) {
+        self.poll_external_plugin_params_inner(false);
+    }
+
+    fn poll_external_plugin_params_inner(&self, only_open_gui: bool) {
         let external_slots: Vec<(usize, Vec<usize>, HashMap<usize, f32>)> = {
             let rig = self.active_rig.lock();
             rig.slots
@@ -263,24 +272,33 @@ impl RigEngine {
                 let Some(Some(proc_arc)) = procs.get(slot) else {
                     continue;
                 };
-                // Never contend with audio thread: skip this tick if locked.
-                let Some(guard) = proc_arc.try_lock() else {
-                    continue;
-                };
                 let mut changed = Vec::new();
-                for idx in indices {
-                    if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
-                        if now.saturating_duration_since(*ts) < grace {
-                            continue;
+                // Poll in tiny chunks (16 params per brief try_lock) so the audio thread is never starved
+                // even at 32-sample (0.67 ms) buffer sizes!
+                let mut skip_slot = false;
+                for chunk in indices.chunks(16) {
+                    let Some(guard) = proc_arc.try_lock() else {
+                        break;
+                    };
+                    if only_open_gui && !guard.has_open_native_gui() {
+                        skip_slot = true;
+                        break;
+                    }
+                    for &idx in chunk {
+                        if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
+                            if now.saturating_duration_since(*ts) < grace {
+                                continue;
+                            }
+                        }
+                        let live = guard.get_param(idx).clamp(0.0, 1.0);
+                        let prev = cached.get(&idx).copied().unwrap_or(live);
+                        if (live - prev).abs() > 0.0025 {
+                            changed.push((idx, live));
                         }
                     }
-                    let live = guard.get_param(idx).clamp(0.0, 1.0);
-                    let prev = cached.get(&idx).copied().unwrap_or(live);
-                    if (live - prev).abs() > 0.0025 {
-                        changed.push((idx, live));
-                    }
+                    drop(guard);
                 }
-                if !changed.is_empty() {
+                if !skip_slot && !changed.is_empty() {
                     all_deltas.push((slot, changed));
                 }
             }

@@ -189,103 +189,103 @@ static NSView* create_generic_ui(AudioComponentInstance audio_unit, NSMutableArr
 // AUv2 Cocoa UI Loading (AUCocoaUIBase protocol — live connected to audio_unit)
 // ============================================================================
 
-static NSView* try_load_auv2_cocoa_gui(AudioComponentInstance audio_unit, id* out_factory) {
-    @autoreleasepool {
-        UInt32 dataSize = 0;
-        Boolean writable = false;
-        OSStatus status = AudioUnitGetPropertyInfo(
+static NSView* try_load_auv2_cocoa_gui(AudioComponentInstance audio_unit, id __strong* out_factory) {
+    // NOTE: Do NOT wrap return/out_factory assignment in an inner @autoreleasepool, or ARC's
+    // autorelease pool drain can free the factory/view before the caller retains them!
+    UInt32 dataSize = 0;
+    Boolean writable = false;
+    OSStatus status = AudioUnitGetPropertyInfo(
+        audio_unit,
+        kAudioUnitProperty_CocoaUI,
+        kAudioUnitScope_Global,
+        0,
+        &dataSize,
+        &writable
+    );
+    if (status != noErr || dataSize < sizeof(AudioUnitCocoaViewInfo)) {
+        return nil;
+    }
+
+    AudioUnitCocoaViewInfo* viewInfo = (AudioUnitCocoaViewInfo*)calloc(1, dataSize);
+    if (!viewInfo) {
+        return nil;
+    }
+
+    NSView* auView = nil;
+    id factoryRetained = nil;
+    size_t classCount = (dataSize > sizeof(CFURLRef))
+        ? ((dataSize - sizeof(CFURLRef)) / sizeof(CFStringRef))
+        : 0;
+
+    @try {
+        status = AudioUnitGetProperty(
             audio_unit,
             kAudioUnitProperty_CocoaUI,
             kAudioUnitScope_Global,
             0,
-            &dataSize,
-            &writable
+            viewInfo,
+            &dataSize
         );
-        if (status != noErr || dataSize < sizeof(AudioUnitCocoaViewInfo)) {
+        if (status != noErr || viewInfo->mCocoaAUViewBundleLocation == NULL || classCount == 0) {
             return nil;
         }
 
-        AudioUnitCocoaViewInfo* viewInfo = (AudioUnitCocoaViewInfo*)calloc(1, dataSize);
-        if (!viewInfo) {
+        NSURL* bundleURL = (__bridge NSURL*)viewInfo->mCocoaAUViewBundleLocation;
+        NSBundle* viewBundle = [NSBundle bundleWithURL:bundleURL];
+        if (viewBundle == nil) {
             return nil;
         }
+        if (![viewBundle isLoaded]) {
+            NSError* loadErr = nil;
+            [viewBundle loadAndReturnError:&loadErr];
+        }
 
-        NSView* auView = nil;
-        id factoryRetained = nil;
-        size_t classCount = (dataSize > sizeof(CFURLRef))
-            ? ((dataSize - sizeof(CFURLRef)) / sizeof(CFStringRef))
-            : 0;
+        for (size_t i = 0; i < classCount; i++) {
+            CFStringRef cfClass = viewInfo->mCocoaAUViewClass[i];
+            if (cfClass == NULL) continue;
 
-        @try {
-            status = AudioUnitGetProperty(
-                audio_unit,
-                kAudioUnitProperty_CocoaUI,
-                kAudioUnitScope_Global,
-                0,
-                viewInfo,
-                &dataSize
-            );
-            if (status != noErr || viewInfo->mCocoaAUViewBundleLocation == NULL || classCount == 0) {
-                return nil;
+            NSString* className = (__bridge NSString*)cfClass;
+            Class factoryClass = [viewBundle classNamed:className];
+            if (factoryClass == nil) {
+                factoryClass = NSClassFromString(className);
             }
+            if (factoryClass == nil) continue;
 
-            NSURL* bundleURL = (__bridge NSURL*)viewInfo->mCocoaAUViewBundleLocation;
-            NSBundle* viewBundle = [NSBundle bundleWithURL:bundleURL];
-            if (viewBundle == nil) {
-                return nil;
-            }
-            if (![viewBundle isLoaded]) {
-                NSError* loadErr = nil;
-                [viewBundle loadAndReturnError:&loadErr];
-            }
-
-            for (size_t i = 0; i < classCount; i++) {
-                CFStringRef cfClass = viewInfo->mCocoaAUViewClass[i];
-                if (cfClass == NULL) continue;
-
-                NSString* className = (__bridge NSString*)cfClass;
-                Class factoryClass = [viewBundle classNamed:className];
-                if (factoryClass == nil) {
-                    factoryClass = NSClassFromString(className);
-                }
-                if (factoryClass == nil) continue;
-
-                if ([factoryClass conformsToProtocol:@protocol(AUCocoaUIBase)] ||
-                    [factoryClass instancesRespondToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
-                    id<AUCocoaUIBase> factory = [[factoryClass alloc] init];
-                    if (factory != nil && [(id)factory respondsToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
-                        NSView* created = [factory uiViewForAudioUnit:audio_unit withSize:NSMakeSize(800, 560)];
-                        if (created != nil) {
-                            auView = created;
-                            factoryRetained = factory;
-                            break;
-                        }
+            if ([factoryClass conformsToProtocol:@protocol(AUCocoaUIBase)] ||
+                [factoryClass instancesRespondToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
+                id<AUCocoaUIBase> factory = [[factoryClass alloc] init];
+                if (factory != nil && [(id)factory respondsToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
+                    NSView* created = [factory uiViewForAudioUnit:audio_unit withSize:NSMakeSize(800, 560)];
+                    if (created != nil) {
+                        auView = created;
+                        factoryRetained = factory;
+                        break;
                     }
                 }
             }
         }
-        @catch (NSException* ex) {
-            NSLog(@"[RigBuilder] AUv2 CocoaUI exception: %@", ex);
-            auView = nil;
-            factoryRetained = nil;
-        }
-        @finally {
-            if (viewInfo->mCocoaAUViewBundleLocation != NULL) {
-                CFRelease(viewInfo->mCocoaAUViewBundleLocation);
-            }
-            for (size_t i = 0; i < classCount; i++) {
-                if (viewInfo->mCocoaAUViewClass[i] != NULL) {
-                    CFRelease(viewInfo->mCocoaAUViewClass[i]);
-                }
-            }
-            free(viewInfo);
-        }
-
-        if (out_factory) {
-            *out_factory = factoryRetained;
-        }
-        return auView;
     }
+    @catch (NSException* ex) {
+        NSLog(@"[RigBuilder] AUv2 CocoaUI exception: %@", ex);
+        auView = nil;
+        factoryRetained = nil;
+    }
+    @finally {
+        if (viewInfo->mCocoaAUViewBundleLocation != NULL) {
+            CFRelease(viewInfo->mCocoaAUViewBundleLocation);
+        }
+        for (size_t i = 0; i < classCount; i++) {
+            if (viewInfo->mCocoaAUViewClass[i] != NULL) {
+                CFRelease(viewInfo->mCocoaAUViewClass[i]);
+            }
+        }
+        free(viewInfo);
+    }
+
+    if (out_factory) {
+        *out_factory = factoryRetained;
+    }
+    return auView;
 }
 
 // ============================================================================

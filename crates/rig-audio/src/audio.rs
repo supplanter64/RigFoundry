@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use rig_dsp::{DspCommand, DspGraph, SharedTelemetry};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -291,12 +291,21 @@ fn start_streams_on_current_thread(
         custom_wav_gen: AtomicU64::new(0),
     });
 
-    let ring_cap = (buffer_size as usize * 8).max(4096);
+    let ring_cap = (buffer_size as usize * 16).max(8192);
     let (in_prod_l, in_cons_l) = RingBuffer::<f32>::new(ring_cap);
     let (in_prod_r, in_cons_r) = RingBuffer::<f32>::new(ring_cap);
+    let in_chunk_frames = Arc::new(AtomicUsize::new(buffer_size as usize));
 
     let in_stream = if let Some(dev) = in_dev {
-        open_best_input_stream(&dev, sample_rate, buffer_size, cfg.input_channel, in_prod_l, in_prod_r)
+        open_best_input_stream(
+            &dev,
+            sample_rate,
+            buffer_size,
+            cfg.input_channel,
+            in_prod_l,
+            in_prod_r,
+            in_chunk_frames.clone(),
+        )
     } else {
         None
     };
@@ -332,6 +341,8 @@ fn start_streams_on_current_thread(
         test_guitar,
         None::<Arc<CustomWavClip>>,
         0u64,
+        0.0_f32,
+        0.0_f32,
         buf_in_l,
         buf_in_r,
         buf_out_l,
@@ -341,16 +352,17 @@ fn start_streams_on_current_thread(
     ));
 
     for out_stream_cfg in out_candidates {
-        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
+        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut last_in_l, mut last_in_r, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
             break;
         };
         let h_cb = handle_cb.clone();
+        let in_chunk_cb = in_chunk_frames.clone();
         // Wrap state in Option inside a Mutex? No, build_output_stream only consumes closure if Ok —
         // on Err we only retry if Fixed failed, so check supported buffer size first or recreate fallback cleanly.
         let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
             || device_supports_output_config(&out_dev, &out_stream_cfg);
         if !supports_fixed {
-            shared_state = Some((g, tg, cached_wav, cached_wav_gen, il, ir, ol, or_, cl, cr));
+            shared_state = Some((g, tg, cached_wav, cached_wav_gen, last_in_l, last_in_r, il, ir, ol, or_, cl, cr));
             continue;
         }
         match out_dev.build_output_stream(
@@ -383,13 +395,27 @@ fn start_streams_on_current_thread(
                     while cr.slots() > frames { let _ = cr.pop(); }
                 } else {
                     tg.mark_stopped();
-                    let max_queued = frames * 3;
-                    while cl.slots() > max_queued { let _ = cl.pop(); }
-                    while cr.slots() > max_queued { let _ = cr.pop(); }
+                    // Adapt ring-buffer high-water mark to actual input callback chunk size so
+                    // input/output buffer size mismatches never discard valid audio frames.
+                    let in_chunk = in_chunk_cb.load(Ordering::Relaxed).max(frames);
+                    let target_queued = (frames * 2).max(in_chunk);
+                    let high_water = target_queued + (frames * 4).max(in_chunk);
+                    if cl.slots() > high_water {
+                        while cl.slots() > target_queued { let _ = cl.pop(); }
+                    }
+                    if cr.slots() > high_water {
+                        while cr.slots() > target_queued { let _ = cr.pop(); }
+                    }
 
                     for i in 0..frames {
-                        il[i] = cl.pop().unwrap_or(0.0);
-                        ir[i] = cr.pop().unwrap_or(0.0);
+                        match cl.pop() {
+                            Ok(s) => { last_in_l = s; il[i] = s; }
+                            Err(_) => { last_in_l *= 0.985; il[i] = last_in_l; }
+                        }
+                        match cr.pop() {
+                            Ok(s) => { last_in_r = s; ir[i] = s; }
+                            Err(_) => { last_in_r *= 0.985; ir[i] = last_in_r; }
+                        }
                     }
                 }
 
@@ -445,6 +471,7 @@ fn open_best_input_stream(
     input_channel: usize,
     prod_l: Producer<f32>,
     prod_r: Producer<f32>,
+    in_chunk_frames: Arc<AtomicUsize>,
 ) -> Option<Stream> {
     let dev_name = dev.name().unwrap_or_else(|_| "Unknown Input".into());
     let default_cfg = match dev.default_input_config() {
@@ -511,9 +538,12 @@ fn open_best_input_stream(
         SampleFormat::F32 => {
             let mut pl = prod_l;
             let mut pr = prod_r;
+            let chunk_ref = in_chunk_frames.clone();
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[f32], _| {
+                    let n = data.len() / in_ch;
+                    if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
                         let _ = pl.push(frame[ch_l]);
                         let _ = pr.push(frame[ch_r]);
@@ -526,9 +556,12 @@ fn open_best_input_stream(
         SampleFormat::I16 => {
             let mut pl = prod_l;
             let mut pr = prod_r;
+            let chunk_ref = in_chunk_frames.clone();
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[i16], _| {
+                    let n = data.len() / in_ch;
+                    if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
                         let _ = pl.push(frame[ch_l].to_sample::<f32>());
                         let _ = pr.push(frame[ch_r].to_sample::<f32>());
@@ -541,9 +574,12 @@ fn open_best_input_stream(
         SampleFormat::U16 => {
             let mut pl = prod_l;
             let mut pr = prod_r;
+            let chunk_ref = in_chunk_frames.clone();
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[u16], _| {
+                    let n = data.len() / in_ch;
+                    if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
                         let _ = pl.push(frame[ch_l].to_sample::<f32>());
                         let _ = pr.push(frame[ch_r].to_sample::<f32>());
@@ -556,9 +592,12 @@ fn open_best_input_stream(
         SampleFormat::I32 => {
             let mut pl = prod_l;
             let mut pr = prod_r;
+            let chunk_ref = in_chunk_frames.clone();
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[i32], _| {
+                    let n = data.len() / in_ch;
+                    if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
                         let _ = pl.push(frame[ch_l].to_sample::<f32>());
                         let _ = pr.push(frame[ch_r].to_sample::<f32>());

@@ -35,6 +35,9 @@ pub trait AudioProcessor: Send {
     fn supports_native_gui(&self) -> bool {
         false
     }
+    fn has_open_native_gui(&self) -> bool {
+        false
+    }
     /// Must be called on the OS main thread (macOS AppKit).
     fn open_native_gui(&mut self, _title: &str) -> Result<()> {
         anyhow::bail!("This block does not have a native plugin GUI")

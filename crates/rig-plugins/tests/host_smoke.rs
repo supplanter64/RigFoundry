@@ -84,3 +84,84 @@ fn test_host_real_vst3_plugin() {
     println!("VST3 {} params: {}", vst3.name, proc.parameters().len());
     println!("VST3 passed cleanly!");
 }
+
+#[test]
+#[ignore = "Benchmarks and checks real reverb plugins for dropouts/glitches at 32 & 128 frames"]
+fn test_reverb_plugins_smooth_streaming() {
+    use rig_core::Storage;
+    use std::time::Instant;
+
+    let catalog = Storage::new(Storage::default_root())
+        .unwrap()
+        .load_plugin_catalog();
+    let host = PluginHost::new(catalog.clone());
+
+    let targets = [
+        "ValhallaSupermassive",
+        "AUReverb2",
+        "AUMatrixReverb",
+        "MCharmVerb",
+        "UADx Pure Plate Reverb",
+    ];
+
+    for name_sub in targets {
+        for desc in catalog.iter().filter(|p| p.name.contains(name_sub)) {
+            for &bs in &[32usize, 128usize] {
+                match host.load_processor(&desc.uid, 48000.0, bs) {
+                    Ok((_, mut proc)) => {
+                        let mut in_l = vec![0.0_f32; bs];
+                        let mut in_r = vec![0.0_f32; bs];
+                        let mut out_l = vec![0.0_f32; bs];
+                        let mut out_r = vec![0.0_f32; bs];
+
+                        let mut max_us = 0u128;
+                        let mut sum_us = 0u128;
+                        let mut max_jump = 0.0_f32;
+                        let mut prev_l = 0.0_f32;
+                        let mut wet_diff = 0.0_f32;
+                        let blocks = (48000 / bs).min(400); // ~0.27s..1s
+
+                        for b in 0..blocks {
+                            for i in 0..bs {
+                                let t = (b * bs + i) as f32 / 48000.0;
+                                // Short 50ms sine burst, then silence to listen to reverb tail
+                                let v = if t < 0.05 {
+                                    (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.25
+                                } else {
+                                    0.0
+                                };
+                                in_l[i] = v;
+                                in_r[i] = v;
+                            }
+                            let t0 = Instant::now();
+                            proc.process(&in_l, &in_r, &mut out_l, &mut out_r);
+                            let us = t0.elapsed().as_micros();
+                            if b > 4 {
+                                max_us = max_us.max(us);
+                                sum_us += us;
+                            }
+                            for i in 0..bs {
+                                if b > 20 {
+                                    let jump = (out_l[i] - prev_l).abs();
+                                    if jump > max_jump {
+                                        max_jump = jump;
+                                    }
+                                }
+                                if (b * bs + i) > 4800 {
+                                    wet_diff = wet_diff.max(out_l[i].abs());
+                                }
+                                prev_l = out_l[i];
+                            }
+                        }
+                        let avg_us = sum_us as f64 / (blocks.saturating_sub(5).max(1) as f64);
+                        println!(
+                            "[{:4?}] {:42} bs={:3} avg={:6.1}us max={:6}us tail_pk={:.4} max_jump={:.4}",
+                            desc.format, desc.name, bs, avg_us, max_us, wet_diff, max_jump
+                        );
+                    }
+                    Err(e) => println!("FAIL load {}: {}", desc.name, e),
+                }
+            }
+        }
+    }
+}

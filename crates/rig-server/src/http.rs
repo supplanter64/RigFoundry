@@ -130,10 +130,10 @@ pub async fn serve_with_listener(
     // Spawn lightweight background poller for bidirectional AU/VST3 native window parameter sync.
     let poll_eng = engine.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(120));
+        let mut tick = tokio::time::interval(Duration::from_millis(180));
         loop {
             tick.tick().await;
-            poll_eng.poll_external_plugin_params();
+            poll_eng.poll_external_plugin_params_for_open_guis();
         }
     });
 

@@ -119,6 +119,9 @@ pub struct HostedPlugin {
     #[cfg(target_os = "macos")]
     vst3_gui: Arc<Mutex<Option<rack::vst3::Vst3Gui>>>,
     alive: Arc<AtomicBool>,
+    gui_open: Arc<AtomicBool>,
+    in_channels: usize,
+    out_channels: usize,
     cached_params: Vec<ParameterDescriptor>,
     inner: HostedInner,
 }
@@ -126,6 +129,7 @@ pub struct HostedPlugin {
 impl Drop for HostedPlugin {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        self.gui_open.store(false, Ordering::Release);
         #[cfg(target_vendor = "apple")]
         {
             *self.au_gui.lock() = None;
@@ -192,11 +196,41 @@ impl HostedPlugin {
 impl AudioProcessor for HostedPlugin {
     fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
         let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
-        let res = self.inner.as_dyn_mut().process(
-            &[&in_l[..n], &in_r[..n]],
-            &mut [&mut out_l[..n], &mut out_r[..n]],
-            n,
-        );
+        if n == 0 {
+            return;
+        }
+        let in_ch = self.in_channels;
+        let out_ch = self.out_channels;
+        let res = match (in_ch, out_ch) {
+            (1, 1) => {
+                let r = self.inner.as_dyn_mut().process(&[&in_l[..n]], &mut [&mut out_l[..n]], n);
+                if r.is_ok() {
+                    out_r[..n].copy_from_slice(&out_l[..n]);
+                }
+                r
+            }
+            (1, _) => self.inner.as_dyn_mut().process(
+                &[&in_l[..n]],
+                &mut [&mut out_l[..n], &mut out_r[..n]],
+                n,
+            ),
+            (_, 1) => {
+                let r = self.inner.as_dyn_mut().process(
+                    &[&in_l[..n], &in_r[..n]],
+                    &mut [&mut out_l[..n]],
+                    n,
+                );
+                if r.is_ok() {
+                    out_r[..n].copy_from_slice(&out_l[..n]);
+                }
+                r
+            }
+            _ => self.inner.as_dyn_mut().process(
+                &[&in_l[..n], &in_r[..n]],
+                &mut [&mut out_l[..n], &mut out_r[..n]],
+                n,
+            ),
+        };
         if res.is_err() {
             // Pass dry audio on transient plugin render error
             out_l[..n].copy_from_slice(&in_l[..n]);
@@ -295,6 +329,10 @@ impl AudioProcessor for HostedPlugin {
         }
     }
 
+    fn has_open_native_gui(&self) -> bool {
+        self.gui_open.load(Ordering::Relaxed)
+    }
+
     fn open_native_gui(&mut self, title: &str) -> Result<()> {
         match &mut self.inner {
             #[cfg(target_vendor = "apple")]
@@ -302,10 +340,12 @@ impl AudioProcessor for HostedPlugin {
                 if let Some(ref gui) = *self.au_gui.lock() {
                     gui.show_window(Some(title))
                         .map_err(|e| anyhow!("show_window failed: {}", e))?;
+                    self.gui_open.store(true, Ordering::Release);
                     return Ok(());
                 }
                 let gui_slot = self.au_gui.clone();
                 let alive = self.alive.clone();
+                let gui_open = self.gui_open.clone();
                 let title_owned = title.to_string();
                 au_plugin.create_gui(move |res| {
                     match res {
@@ -315,6 +355,7 @@ impl AudioProcessor for HostedPlugin {
                             }
                             let _ = gui.show_window(Some(&title_owned));
                             *gui_slot.lock() = Some(gui);
+                            gui_open.store(true, Ordering::Release);
                             Ok(())
                         }
                         Err(e) => {
@@ -331,6 +372,7 @@ impl AudioProcessor for HostedPlugin {
                 if let Some(ref gui) = *slot {
                     gui.show_window(Some(title))
                         .map_err(|e| anyhow!("VST3 show_window failed: {}", e))?;
+                    self.gui_open.store(true, Ordering::Release);
                     return Ok(());
                 }
                 let gui = vst3_plugin
@@ -339,6 +381,7 @@ impl AudioProcessor for HostedPlugin {
                 gui.show_window(Some(title))
                     .map_err(|e| anyhow!("VST3 show_window failed: {}", e))?;
                 *slot = Some(gui);
+                self.gui_open.store(true, Ordering::Release);
                 Ok(())
             }
             #[allow(unreachable_patterns)]
@@ -347,6 +390,7 @@ impl AudioProcessor for HostedPlugin {
     }
 
     fn close_native_gui(&mut self) {
+        self.gui_open.store(false, Ordering::Release);
         #[cfg(target_vendor = "apple")]
         {
             *self.au_gui.lock() = None;
@@ -453,7 +497,7 @@ impl PluginHost {
                         .load(&rack_info)
                         .map_err(|e| anyhow!("Failed to load AU '{}': {}", desc.name, e))?;
                     plugin
-                        .initialize(sample_rate, max_block_size.max(512))
+                        .initialize(sample_rate, max_block_size.max(4096))
                         .map_err(|e| anyhow!("Failed to initialize AU '{}': {}", desc.name, e))?;
                     HostedInner::Au(plugin)
                 }
@@ -469,13 +513,19 @@ impl PluginHost {
                     .load(&rack_info)
                     .map_err(|e| anyhow!("Failed to load VST3 '{}': {}", desc.name, e))?;
                 plugin
-                    .initialize(sample_rate, max_block_size.max(512))
+                    .initialize(sample_rate, max_block_size.max(4096))
                     .map_err(|e| anyhow!("Failed to initialize VST3 '{}': {}", desc.name, e))?;
                 HostedInner::Vst3(plugin)
             }
             PluginFormat::Builtin => unreachable!(),
         };
 
+        let (in_channels, out_channels) = match &inner {
+            #[cfg(target_vendor = "apple")]
+            HostedInner::Au(p) => (p.input_channels().max(1), p.output_channels().max(1)),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            HostedInner::Vst3(_) => (2, 2),
+        };
         let cached_params = HostedPlugin::build_params(&inner);
         let hosted = HostedPlugin {
             #[cfg(target_vendor = "apple")]
@@ -483,6 +533,9 @@ impl PluginHost {
             #[cfg(target_os = "macos")]
             vst3_gui: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(true)),
+            gui_open: Arc::new(AtomicBool::new(false)),
+            in_channels,
+            out_channels,
             cached_params,
             inner,
         };
