@@ -1,5 +1,8 @@
-use rig_core::Storage;
-use rig_server::RigEngine;
+use rig_core::{PluginFormat, Storage};
+use rig_server::{serve_with_listener, RigEngine, ServerEvent};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 #[test]
@@ -37,6 +40,126 @@ fn test_engine_rig_lifecycle_and_scenes() {
     let saved = engine.save_rig_as("Stage Lead Test".into()).unwrap();
     assert_eq!(saved.name, "Stage Lead Test");
     assert!(engine.full_state().rigs.iter().any(|r| r.id == saved.id));
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn test_http_editor_perform_and_api_state() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-http-test-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+    let ui_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_with_listener(
+        engine.clone(),
+        listener,
+        if ui_dist.exists() { Some(ui_dist) } else { None },
+    ));
+
+    async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            path, addr
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await.unwrap();
+        buf
+    }
+
+    let state_resp = http_get(addr, "/api/state").await;
+    assert!(state_resp.starts_with("HTTP/1.1 200"), "state failed: {}", &state_resp[..state_resp.len().min(120)]);
+    assert!(state_resp.contains("\"rig\""));
+
+    let root_resp = http_get(addr, "/").await;
+    assert!(root_resp.starts_with("HTTP/1.1 200"), "root failed: {}", &root_resp[..root_resp.len().min(120)]);
+    assert!(root_resp.contains("RigBuilder"));
+
+    let perf_resp = http_get(addr, "/perform").await;
+    assert!(perf_resp.starts_with("HTTP/1.1 200"), "perform failed: {}", &perf_resp[..perf_resp.len().min(120)]);
+    assert!(perf_resp.contains("performApp"));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+#[ignore = "Requires macOS AudioUnits/VST3 plugins installed locally"]
+fn test_bidirectional_au_and_vst3_param_sync() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-sync-test-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+
+    // Load cached real macOS plugins from user's RigBuilder storage, or scan on the fly
+    let mut cached = Storage::new(Storage::default_root())
+        .map(|s| s.load_plugin_catalog())
+        .unwrap_or_default();
+    if cached.is_empty() {
+        cached = rig_plugins::scan_in_process();
+    }
+    storage.save_plugin_catalog(&cached).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+    let catalog = engine.catalog();
+
+    let mut rx = engine.subscribe();
+
+    // Test 1: AudioUnit (Apple AUDelay)
+    let au = catalog
+        .iter()
+        .find(|p| p.format == PluginFormat::Au && p.name.contains("AUDelay"))
+        .expect("Apple AUDelay not found in plugins.json");
+    engine.load_plugin_into_slot(2, &au.uid, Some(0)).unwrap();
+
+    // Host -> AU in standby mode: must apply immediately & NOT snap back on poll
+    engine.set_slot_param(2, 0, 0.77).unwrap();
+    let proc_au = engine.slot_processor(2).unwrap();
+    assert!((proc_au.lock().get_param(0) - 0.77).abs() < 0.02);
+    engine.poll_external_plugin_params();
+    assert!((engine.full_state().rig.slots[2].as_ref().unwrap().params[&0] - 0.77).abs() < 0.02);
+
+    // AU floating UI -> Host: mutate plugin directly, wait past 350ms grace window, poll
+    std::thread::sleep(Duration::from_millis(400));
+    proc_au.lock().set_param(0, 0.25);
+    while rx.try_recv().is_ok() {}
+    engine.poll_external_plugin_params();
+    let mut got_au_sync = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let ServerEvent::ParamSync { slot: 2, updates } = ev {
+            assert!(updates.iter().any(|&(idx, v)| idx == 0 && (v - 0.25).abs() < 0.02));
+            got_au_sync = true;
+        }
+    }
+    assert!(got_au_sync, "Expected ParamSync broadcast for AUDelay");
+    assert!((engine.full_state().rig.slots[2].as_ref().unwrap().params[&0] - 0.25).abs() < 0.02);
+    println!("AUDelay bidirectional sync verified!");
+
+    // Test 2: VST3 (MCompressor or first available VST3 with params)
+    if let Some(vst) = catalog
+        .iter()
+        .find(|p| p.format == PluginFormat::Vst3 && p.name.contains("MCompressor"))
+    {
+        engine.load_plugin_into_slot(3, &vst.uid, Some(0)).unwrap();
+        engine.set_slot_param(3, 0, 0.65).unwrap();
+        let proc_vst = engine.slot_processor(3).unwrap();
+        assert!((proc_vst.lock().get_param(0) - 0.65).abs() < 0.02);
+        std::thread::sleep(Duration::from_millis(400));
+        proc_vst.lock().set_param(0, 0.30);
+        while rx.try_recv().is_ok() {}
+        engine.poll_external_plugin_params();
+        let mut got_vst_sync = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ServerEvent::ParamSync { slot: 3, updates } = ev {
+                assert!(updates.iter().any(|&(idx, v)| idx == 0 && (v - 0.30).abs() < 0.02));
+                got_vst_sync = true;
+            }
+        }
+        assert!(got_vst_sync, "Expected ParamSync broadcast for MCompressor VST3");
+        assert!((engine.full_state().rig.slots[3].as_ref().unwrap().params[&0] - 0.30).abs() < 0.02);
+        println!("MCompressor VST3 bidirectional sync verified!");
+    }
 
     let _ = std::fs::remove_dir_all(tmp);
 }

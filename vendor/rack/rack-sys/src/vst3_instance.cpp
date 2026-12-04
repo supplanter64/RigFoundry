@@ -17,6 +17,7 @@
 #include <string>
 #include <cstring>
 #include <mutex>
+#include <atomic>
 #include <algorithm>
 
 using namespace VST3;
@@ -244,6 +245,71 @@ tresult PLUGIN_API MemoryStream::queryInterface(const TUID _iid, void** obj) {
     return kNoInterface;
 }
 
+// IComponentHandler so VST3 plugin UIs (IPlugView) push parameter edits to the audio processor
+class RackVST3ComponentHandler : public IComponentHandler {
+public:
+    RackVST3ComponentHandler() : ref_count_(1) {}
+    virtual ~RackVST3ComponentHandler() = default;
+
+    tresult PLUGIN_API queryInterface(const TUID _iid, void** obj) override {
+        QUERY_INTERFACE(_iid, obj, FUnknown::iid, IComponentHandler)
+        QUERY_INTERFACE(_iid, obj, IComponentHandler::iid, IComponentHandler)
+        *obj = nullptr;
+        return kNoInterface;
+    }
+
+    uint32 PLUGIN_API addRef() override {
+        return ++ref_count_;
+    }
+
+    uint32 PLUGIN_API release() override {
+        uint32 r = --ref_count_;
+        if (r == 0) {
+            delete this;
+        }
+        return r;
+    }
+
+    tresult PLUGIN_API beginEdit(ParamID /*id*/) override {
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API performEdit(ParamID id, ParamValue valueNormalized) override {
+        std::lock_guard<std::mutex> lock(edits_mutex_);
+        pending_edits_.emplace_back(id, valueNormalized);
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API endEdit(ParamID /*id*/) override {
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API restartComponent(int32 /*flags*/) override {
+        return kResultOk;
+    }
+
+    void drainTo(ParameterChanges& target) {
+        std::unique_lock<std::mutex> lock(edits_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || pending_edits_.empty()) {
+            return;
+        }
+        for (const auto& kv : pending_edits_) {
+            int32 queue_index = 0;
+            IParamValueQueue* queue = target.addParameterData(kv.first, queue_index);
+            if (queue) {
+                int32 point_index = 0;
+                queue->addPoint(0, kv.second, point_index);
+            }
+        }
+        pending_edits_.clear();
+    }
+
+private:
+    std::atomic<uint32> ref_count_;
+    std::mutex edits_mutex_;
+    std::vector<std::pair<ParamID, ParamValue>> pending_edits_;
+};
+
 // Internal plugin state
 struct RackVST3Plugin {
     // Module and factory
@@ -253,6 +319,7 @@ struct RackVST3Plugin {
     IPtr<IComponent> component;
     IPtr<IAudioProcessor> processor;
     IPtr<IEditController> controller;
+    IPtr<RackVST3ComponentHandler> component_handler;
 
     // Connection proxy (if component != controller)
     IPtr<IConnectionPoint> component_cp;
@@ -385,6 +452,12 @@ RackVST3Plugin* rack_vst3_plugin_new(const char* path, const char* uid) {
         plugin->controller = U::cast<IEditController>(plugin->component);
     }
 
+    // Attach IComponentHandler so floating VST3 GUI edits propagate to audio processing
+    if (plugin->controller) {
+        plugin->component_handler = owned(new RackVST3ComponentHandler());
+        plugin->controller->setComponentHandler(plugin->component_handler.get());
+    }
+
     // Set up connection points if controller is separate
     if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
         plugin->component_cp = U::cast<IConnectionPoint>(plugin->component);
@@ -410,6 +483,12 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
     if (plugin->initialized && plugin->component) {
         plugin->component->setActive(false);
     }
+
+    // Detach component handler before disconnecting/terminating controller
+    if (plugin->controller && plugin->component_handler) {
+        plugin->controller->setComponentHandler(nullptr);
+    }
+    plugin->component_handler = nullptr;
 
     // Disconnect connection points
     if (plugin->component_cp && plugin->controller_cp) {
@@ -641,6 +720,11 @@ int rack_vst3_plugin_process(
         saved_out_bufs = bus.channelBuffers32;
         bus.numChannels = num_output_channels;
         bus.channelBuffers32 = const_cast<float**>(outputs);
+    }
+
+    // Drain any parameter edits performed inside a floating VST3 UI window
+    if (plugin->component_handler) {
+        plugin->component_handler->drainTo(plugin->input_param_changes);
     }
 
     // Set parameter and event interfaces

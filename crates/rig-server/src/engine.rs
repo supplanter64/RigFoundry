@@ -108,6 +108,7 @@ pub struct RigEngine {
     last_midi: Arc<Mutex<Option<MidiEventMsg>>>,
     events_tx: broadcast::Sender<ServerEvent>,
     main_thread_runner: Mutex<Option<MainThreadRunner>>,
+    recent_host_param_writes: Mutex<HashMap<(usize, usize), std::time::Instant>>,
 }
 
 impl RigEngine {
@@ -168,6 +169,7 @@ impl RigEngine {
             last_midi: Arc::new(Mutex::new(None)),
             events_tx,
             main_thread_runner: Mutex::new(None),
+            recent_host_param_writes: Mutex::new(HashMap::new()),
         });
 
         // Apply initial rig & global EQ to DSP graph
@@ -191,6 +193,11 @@ impl RigEngine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.events_tx.subscribe()
+    }
+
+    #[doc(hidden)]
+    pub fn slot_processor(&self, slot: usize) -> Option<SharedProcessor> {
+        self.slot_processors.lock().get(slot).cloned().flatten()
     }
 
     pub fn emit_state_changed(&self) {
@@ -228,6 +235,14 @@ impl RigEngine {
             return;
         }
 
+        let now = std::time::Instant::now();
+        let grace = std::time::Duration::from_millis(350);
+        let recent_snapshot: HashMap<(usize, usize), std::time::Instant> = {
+            let mut recent = self.recent_host_param_writes.lock();
+            recent.retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(1));
+            recent.clone()
+        };
+
         let mut all_deltas: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
         {
             let procs = self.slot_processors.lock();
@@ -241,6 +256,11 @@ impl RigEngine {
                 };
                 let mut changed = Vec::new();
                 for idx in indices {
+                    if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
+                        if now.saturating_duration_since(*ts) < grace {
+                            continue;
+                        }
+                    }
                     let live = guard.get_param(idx).clamp(0.0, 1.0);
                     let prev = cached.get(&idx).copied().unwrap_or(live);
                     if (live - prev).abs() > 0.0025 {
@@ -905,11 +925,30 @@ impl RigEngine {
             return Err(anyhow!("Slot out of range"));
         }
         let v = value.clamp(0.0, 1.0);
-        self.audio.lock().handle.send(DspCommand::SetSlotParam {
-            slot,
-            param_index,
-            value: v,
-        });
+        self.recent_host_param_writes
+            .lock()
+            .insert((slot, param_index), std::time::Instant::now());
+
+        let audio_running = {
+            let a = self.audio.lock();
+            a.handle.send(DspCommand::SetSlotParam {
+                slot,
+                param_index,
+                value: v,
+            });
+            a.handle.is_running()
+        };
+
+        // When audio is in standby, DspGraph::process isn't draining the command queue,
+        // so apply directly to the plugin processor so floating AU/VST3 windows update
+        // immediately and poll_external_plugin_params stays in sync.
+        if !audio_running {
+            if let Some(Some(proc_arc)) = self.slot_processors.lock().get(slot) {
+                if let Some(mut g) = proc_arc.try_lock() {
+                    g.set_param(param_index, v);
+                }
+            }
+        }
 
         let mut rig = self.active_rig.lock();
         let label = if let Some(b) = rig.slots[slot].as_mut() {
