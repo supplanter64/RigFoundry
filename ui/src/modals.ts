@@ -310,7 +310,7 @@ export async function openPluginPicker(
           <button type="button" data-v="vst3">VST3</button>
           <button type="button" data-v="builtin">Built-in</button>
         </div>
-        <input type="search" class="input-field" data-q placeholder="Search plugins, amps, delays, manufacturers…" style="flex:1;min-width:200px" />
+        <input type="search" class="input-field" data-q placeholder="Search plugins, amps, delays, manufacturers…" style="flex:1;min-width:min(180px,100%)" />
         <button type="button" class="btn" data-rescan>↻ Rescan AU / VST3</button>
         ${opts?.onDeleteSlot ? `<button type="button" class="btn danger" data-del-slot title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
       </div>

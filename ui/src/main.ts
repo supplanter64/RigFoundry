@@ -160,6 +160,22 @@ const sendIoThrottled = makeThrottle((endpoint: string, payload: unknown) => {
   apiPost(endpoint, payload).catch(() => {});
 }, 25);
 
+async function insertSlotAt(insertAt: number, lane?: number, shiftSelectedIfBefore = false) {
+  if (!state || state.rig.slots.length >= 32) return;
+  const prevSel = selected;
+  if (shiftSelectedIfBefore && selected.kind === "slot" && insertAt <= selected.slot) {
+    selected = { kind: "slot", slot: selected.slot + 1 };
+  }
+  try {
+    await apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/add", {
+      insert_at: insertAt,
+      lane,
+    });
+  } catch {
+    selected = prevSel;
+  }
+}
+
 async function deleteSlot(slot: number) {
   if (!state || state.rig.slots.length <= 1) return;
   try {
@@ -238,7 +254,7 @@ function render() {
       <div class="top-right">
         <a href="/perform" class="btn">Perform</a>
         <button type="button" class="btn" id="assignBtn">Assign / MIDI</button>
-        <button type="button" class="btn ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn">${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}</button>
+        <button type="button" class="btn btn-truncate ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn" title="${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}">${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}</button>
         <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="eqBtn" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
         <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn">Tuner</button>
 
@@ -620,11 +636,14 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   const rt = s.slot_runtimes[slot];
 
   if (!block) {
+    const canAddSlot = rig.slots.length < 32;
     el.innerHTML = `
       <div class="empty-cta">
         <div class="label-xs">Slot ${slot + 1} is empty</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
           <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
+          ${canAddSlot ? `<button type="button" class="btn" id="emptyInsBeforeBtn" title="Insert a new empty slot before Slot ${slot + 1}">+ Before</button>` : ""}
+          ${canAddSlot ? `<button type="button" class="btn" id="emptyInsAfterBtn" title="Append a new empty slot after Slot ${slot + 1}">+ After</button>` : ""}
           ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteEmptySlotBtn" title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
         </div>
       </div>
@@ -634,6 +653,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         onDeleteSlot: rig.slots.length > 1 ? () => deleteSlot(slot) : undefined,
       }),
     );
+    el.querySelector("#emptyInsBeforeBtn")?.addEventListener("click", () => insertSlotAt(slot, undefined, true));
+    el.querySelector("#emptyInsAfterBtn")?.addEventListener("click", () => insertSlotAt(slot + 1, undefined, false));
     el.querySelector("#deleteEmptySlotBtn")?.addEventListener("click", () => deleteSlot(slot));
     return;
   }
@@ -698,6 +719,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         ${rt?.has_gui ? `<button type="button" class="btn primary" id="openGuiBtn">Open Plugin UI</button>` : ""}
         <button type="button" class="btn" id="moveLeftBtn" ${slot === 0 ? "disabled" : ""} title="Move block left">‹</button>
         <button type="button" class="btn" id="moveRightBtn" ${slot >= maxSlotIdx ? "disabled" : ""} title="Move block right">›</button>
+        <button type="button" class="btn" id="insertBeforeBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Insert an empty slot before Slot ${slot + 1}">+ Before</button>
+        <button type="button" class="btn" id="insertAfterBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Append an empty slot after Slot ${slot + 1}">+ After</button>
         <button type="button" class="btn" id="changeBlockBtn">Change Plugin</button>
         <button type="button" class="btn danger" id="removeBlockBtn" title="Clear plugin from this slot (keep empty slot)">Clear</button>
         ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteSlotBtn" title="Remove this slot and its block from the chain">Remove Slot</button>` : ""}
@@ -724,7 +747,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       isFileBlock
         ? `<div style="display:flex;gap:8px;align-items:center;margin-bottom:14px;padding:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap">
             <span class="label-xs">${block.plugin_uid === "builtin:ir_cab" ? "Impulse Response (.wav)" : "NAM Capture (.nam)"}</span>
-            <input type="text" class="input-field" id="slotFilePath" value="${escapeHtml(block.file_path || "")}" placeholder="${block.plugin_uid === "builtin:ir_cab" ? "/path/to/cab-ir.wav" : "/path/to/amp-capture.nam"}" style="flex:1;min-width:220px" />
+            <input type="text" class="input-field" id="slotFilePath" value="${escapeHtml(block.file_path || "")}" placeholder="${block.plugin_uid === "builtin:ir_cab" ? "/path/to/cab-ir.wav" : "/path/to/amp-capture.nam"}" style="flex:1;min-width:min(220px,100%)" />
             <button type="button" class="btn" id="loadSlotFile">Load Path</button>
             <button type="button" class="btn primary" id="browseIrBtn">${block.plugin_uid === "builtin:nam" ? "Browse .nam Captures…" : "Browse .wav IRs…"}</button>
           </div>`
@@ -748,7 +771,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         }
         ${
           allParams.length > 8
-            ? `<input type="search" class="input-field" id="paramFilter" value="${escapeHtml(paramQuery)}" placeholder="Filter ${allParams.length} params…" style="padding:4px 9px;font-size:12px;width:180px" />`
+            ? `<input type="search" class="input-field" id="paramFilter" value="${escapeHtml(paramQuery)}" placeholder="Filter ${allParams.length} params…" style="padding:4px 9px;font-size:12px;width:min(180px,100%)" />`
             : ""
         }
         ${
@@ -764,7 +787,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     <div class="strip-divider">
       <div class="section-bar" style="margin-top:0">
         <span class="section-title">Slot EQ &amp; Mix Strip</span>
-        <div style="display:flex;gap:8px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn ${block.strip.eq_enabled ? "primary" : ""}" id="stripEqBtn" style="padding:4px 10px;font-size:12px">EQ: ${block.strip.eq_enabled ? "On" : "Off"}</button>
           <button type="button" class="btn ${block.strip.phase_l ? "warn-pill" : ""}" id="stripPhL" style="padding:4px 10px;font-size:12px">Phase L: ${block.strip.phase_l ? "Inv" : "Norm"}</button>
           <button type="button" class="btn ${block.strip.phase_r ? "warn-pill" : ""}" id="stripPhR" style="padding:4px 10px;font-size:12px">Phase R: ${block.strip.phase_r ? "Inv" : "Norm"}</button>
@@ -978,6 +1001,12 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       selected = { kind: "slot", slot: slot + 1 };
       apiPost("/api/chain/slot/move", { from: slot, to: slot + 1 });
     }
+  });
+  el.querySelector("#insertBeforeBtn")?.addEventListener("click", () => {
+    insertSlotAt(slot, inSplit ? block.lane : undefined, true);
+  });
+  el.querySelector("#insertAfterBtn")?.addEventListener("click", () => {
+    insertSlotAt(slot + 1, inSplit ? block.lane : undefined, false);
   });
   el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane, s.config.recent_plugins || []));
   el.querySelector("#removeBlockBtn")?.addEventListener("click", () => apiPost("/api/chain/slot/remove", { slot }));

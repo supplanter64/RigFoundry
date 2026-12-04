@@ -15,8 +15,8 @@
         "title": "RigBuilder",
         "width": 1380,
         "height": 880,
-        "minWidth": 860,
-        "minHeight": 620,
+        "minWidth": 420,
+        "minHeight": 480,
         "backgroundColor": "#0e0f11",
         "dragDropEnabled": false
       }

@@ -14,7 +14,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 12px 20px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
@@ -176,6 +177,11 @@
 }
 
 @media (max-width: 720px) {
+  .perf-top { padding: 10px 12px; }
+  .perf-center { padding: 16px 10px; gap: 8px; }
+  .perf-arrow { width: 40px; height: 72px; font-size: 34px; }
+  .perf-hero { padding: 14px 14px; }
+  .perf-deck { padding: 12px 12px 20px; }
   .perf-pads { grid-template-columns: repeat(2, 1fr); gap: 10px; }
 }
 
