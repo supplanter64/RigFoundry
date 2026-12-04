@@ -104,79 +104,117 @@ RackVST3Gui* rack_vst3_gui_create(RackVST3Plugin* plugin) {
     IEditController* controller = rack_vst3_internal_get_controller(plugin);
     if (!controller) return nullptr;
 
-    IPlugView* view = controller->createView(ViewType::kEditor);
-    if (!view) return nullptr;
-
-    if (view->isPlatformTypeSupported(kPlatformTypeNSView) != kResultTrue) {
-        view->release();
-        return nullptr;
-    }
-
-    ViewRect rect{0, 0, 800, 560};
-    if (view->getSize(&rect) != kResultOk || (rect.right - rect.left) < 80 || (rect.bottom - rect.top) < 60) {
-        rect = ViewRect{0, 0, 800, 560};
-    }
-
-    CGFloat w = (CGFloat)(rect.right - rect.left);
-    CGFloat h = (CGFloat)(rect.bottom - rect.top);
-
     @autoreleasepool {
-        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-        if (view->canResize() == kResultTrue) {
-            style |= NSWindowStyleMaskResizable;
+        @try {
+            IPlugView* view = controller->createView(ViewType::kEditor);
+            if (!view) return nullptr;
+
+            if (view->isPlatformTypeSupported(kPlatformTypeNSView) != kResultTrue) {
+                view->release();
+                return nullptr;
+            }
+
+            ViewRect rect{0, 0, 800, 560};
+            if (view->getSize(&rect) != kResultOk || (rect.right - rect.left) < 80 || (rect.bottom - rect.top) < 60) {
+                rect = ViewRect{0, 0, 800, 560};
+            }
+
+            CGFloat w = (CGFloat)(rect.right - rect.left);
+            CGFloat h = (CGFloat)(rect.bottom - rect.top);
+            if (w > 1800) w = 1800;
+            if (h > 1100) h = 1100;
+
+            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+            if (view->canResize() == kResultTrue) {
+                style |= NSWindowStyleMaskResizable;
+            }
+
+            NSWindow* window = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, w, h)
+                                                           styleMask:style
+                                                             backing:NSBackingStoreBuffered
+                                                               defer:NO];
+            [window setReleasedWhenClosed:NO];
+            [window setBackgroundColor:[NSColor colorWithRed:0.055 green:0.059 blue:0.067 alpha:1.0]];
+
+            NSView* container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+            [container setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+            [window setContentView:container];
+
+            RackVST3WindowDelegate* delegate = [[RackVST3WindowDelegate alloc] init];
+            delegate.plugView = view;
+            [window setDelegate:delegate];
+
+            RackVST3PlugFrame* plugFrame = new RackVST3PlugFrame(window);
+            view->setFrame(plugFrame);
+
+            if (view->attached((__bridge void*)container, kPlatformTypeNSView) != kResultOk) {
+                view->setFrame(nullptr);
+                plugFrame->detachWindow();
+                plugFrame->release();
+                view->release();
+                [window setDelegate:nil];
+                [window close];
+                return nullptr;
+            }
+
+            // Re-query size after attached() — many JUCE/Melda/UAD VST3 plugins report real dimensions
+            // only once attached and defer painting until onSize() is invoked!
+            ViewRect postRect{0, 0, (int32)w, (int32)h};
+            if (view->getSize(&postRect) == kResultOk &&
+                (postRect.right - postRect.left) >= 80 &&
+                (postRect.bottom - postRect.top) >= 60) {
+                CGFloat nw = (CGFloat)(postRect.right - postRect.left);
+                CGFloat nh = (CGFloat)(postRect.bottom - postRect.top);
+                if (nw > 1800) nw = 1800;
+                if (nh > 1100) nh = 1100;
+                if (fabs(nw - w) > 1.0 || fabs(nh - h) > 1.0) {
+                    w = nw;
+                    h = nh;
+                    [window setContentSize:NSMakeSize(w, h)];
+                    [container setFrame:NSMakeRect(0, 0, w, h)];
+                }
+            }
+            ViewRect finalRect{0, 0, (int32)w, (int32)h};
+            view->onSize(&finalRect);
+
+            RackVST3Gui* gui = new RackVST3Gui();
+            gui->view = view;
+            gui->frame = plugFrame;
+            gui->window = window;
+            gui->container = container;
+            gui->delegate = delegate;
+            gui->attached = true;
+            return gui;
         }
-
-        NSWindow* window = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, w, h)
-                                                       styleMask:style
-                                                         backing:NSBackingStoreBuffered
-                                                           defer:NO];
-        [window setReleasedWhenClosed:NO];
-        [window setBackgroundColor:[NSColor colorWithRed:0.055 green:0.059 blue:0.067 alpha:1.0]];
-
-        NSView* container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-        [container setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-        [window setContentView:container];
-
-        RackVST3WindowDelegate* delegate = [[RackVST3WindowDelegate alloc] init];
-        delegate.plugView = view;
-        [window setDelegate:delegate];
-
-        RackVST3PlugFrame* plugFrame = new RackVST3PlugFrame(window);
-        view->setFrame(plugFrame);
-
-        if (view->attached((__bridge void*)container, kPlatformTypeNSView) != kResultOk) {
-            view->setFrame(nullptr);
-            plugFrame->detachWindow();
-            plugFrame->release();
-            view->release();
-            [window setDelegate:nil];
-            [window close];
+        @catch (NSException* ex) {
+            NSLog(@"[RigBuilder] Exception creating VST3 GUI: %@ - %@", ex.name, ex.reason);
             return nullptr;
         }
-
-        RackVST3Gui* gui = new RackVST3Gui();
-        gui->view = view;
-        gui->frame = plugFrame;
-        gui->window = window;
-        gui->container = container;
-        gui->delegate = delegate;
-        gui->attached = true;
-        return gui;
     }
 }
 
 int rack_vst3_gui_show_window(RackVST3Gui* gui, const char* title) {
     if (!gui || !gui->window) return RACK_VST3_ERROR_INVALID_PARAM;
     @autoreleasepool {
-        if (title && title[0] != '\0') {
-            [gui->window setTitle:[NSString stringWithUTF8String:title]];
+        @try {
+            if (title && title[0] != '\0') {
+                [gui->window setTitle:[NSString stringWithUTF8String:title]];
+            }
+            if (!gui->shown_once) {
+                [gui->window center];
+                gui->shown_once = true;
+            }
+            [gui->window makeKeyAndOrderFront:nil];
+            if (gui->container) {
+                [gui->container setNeedsDisplay:YES];
+            }
+            [gui->window displayIfNeeded];
+            [NSApp activateIgnoringOtherApps:YES];
         }
-        if (!gui->shown_once) {
-            [gui->window center];
-            gui->shown_once = true;
+        @catch (NSException* ex) {
+            NSLog(@"[RigBuilder] Exception showing VST3 GUI: %@ - %@", ex.name, ex.reason);
+            return RACK_VST3_ERROR_GENERIC;
         }
-        [gui->window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
     }
     return RACK_VST3_OK;
 }
@@ -225,6 +263,9 @@ void rack_vst3_gui_destroy(RackVST3Gui* gui) {
     };
     if ([NSThread isMainThread]) {
         cleanup();
+    } else if (NSApp != nil && [NSApp isRunning]) {
+        // Ensure IPlugView::removed() completes strictly before IEditController::terminate()
+        dispatch_sync(dispatch_get_main_queue(), cleanup);
     } else {
         dispatch_async(dispatch_get_main_queue(), cleanup);
     }

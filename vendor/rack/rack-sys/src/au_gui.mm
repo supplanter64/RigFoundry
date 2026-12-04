@@ -1,24 +1,43 @@
 #include "rack_au.h"
 #import <AudioToolbox/AudioToolbox.h>
+#import <AudioToolbox/AUCocoaUIView.h>
 #import <CoreAudioKit/CoreAudioKit.h>
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include <cstdlib>
 #include <cstring>
 #include <dispatch/dispatch.h>
 
-// GUI implementation structure
-struct RackAUGui {
-    AudioComponentInstance audio_unit;
-    NSViewController* view_controller;  // For AUv3
-    NSView* view;                      // For AUv2 or generic UI
-    NSWindow* window;                  // Optional window for standalone display
-    NSMutableArray* slider_targets;     // For generic UI - keeps slider targets alive
-    bool owns_view_controller;         // Track ownership for cleanup
-    bool owns_view;
-    char error_message[256];
-};
+@interface RackAUWindowDelegate : NSObject <NSWindowDelegate>
+@property (weak) NSWindow* hostWindow;
+@property (weak) NSView* pluginView;
+@property (assign) BOOL syncingSize;
+- (void)pluginViewFrameDidChange:(NSNotification*)note;
+@end
 
-// Helper class for generic UI slider callbacks
+@implementation RackAUWindowDelegate
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    // Hide instead of destroying so clicking "Open Plugin UI" reopens cleanly without UAF
+    [sender orderOut:nil];
+    return NO;
+}
+
+- (void)pluginViewFrameDidChange:(NSNotification*)note {
+    NSView* v = self.pluginView;
+    NSWindow* win = self.hostWindow;
+    if (!v || !win || self.syncingSize) return;
+    NSSize sz = v.frame.size;
+    if (sz.width < 120 || sz.height < 80 || sz.width > 4000 || sz.height > 3000) return;
+    NSSize cur = win.contentView ? win.contentView.frame.size : NSZeroSize;
+    if (fabs(cur.width - sz.width) > 2.0 || fabs(cur.height - sz.height) > 2.0) {
+        self.syncingSize = YES;
+        [win setContentSize:sz];
+        self.syncingSize = NO;
+    }
+}
+@end
+
+// Helper class for fallback generic UI slider callbacks
 @interface RackAUSliderTarget : NSObject
 @property (assign) AudioComponentInstance audioUnit;
 @property (assign) AudioUnitParameterID parameterID;
@@ -28,147 +47,99 @@ struct RackAUGui {
 
 @implementation RackAUSliderTarget
 - (void)sliderChanged:(NSSlider*)slider {
-    AudioUnitParameterValue value = [slider doubleValue];
+    AudioUnitParameterValue value = (AudioUnitParameterValue)[slider doubleValue];
     AudioUnitSetParameter(self.audioUnit, self.parameterID, kAudioUnitScope_Global, 0, value, 0);
-
-    // Update value label
     if (self.valueLabel) {
         [self.valueLabel setStringValue:[NSString stringWithFormat:@"%.2f", value]];
     }
 }
 @end
 
-// Callback type for async GUI creation
-typedef void (*RackAUGuiCallback)(void* user_data, RackAUGui* gui, int error_code);
+// GUI implementation structure (compiled with -fobjc-arc)
+struct RackAUGui {
+    AudioComponentInstance audio_unit = NULL;
+    NSViewController* view_controller = nil; // For AUv3
+    NSView* view = nil;                      // For AUv2, AUGenericView, or generic UI
+    id cocoa_factory = nil;                  // Retain AUCocoaUIBase factory for lifetime of view
+    NSWindow* window = nil;
+    RackAUWindowDelegate* delegate = nil;
+    NSMutableArray* slider_targets = nil;
+    bool shown_once = false;
+    bool observing_frame = false;
+    char error_message[256] = {0};
+};
 
 // ============================================================================
-// Helper Functions
+// Fallback Generic UI (used only if AUv2 CocoaUI, AUv3 VC, and AUGenericView all fail)
 // ============================================================================
 
-// Get parameter count for generic UI
-static UInt32 get_parameter_count(AudioComponentInstance audio_unit) {
-    UInt32 param_count = 0;
-    UInt32 size = 0;
-
-    // Get size of parameter list
-    OSStatus status = AudioUnitGetPropertyInfo(
-        audio_unit,
-        kAudioUnitProperty_ParameterList,
-        kAudioUnitScope_Global,
-        0,
-        &size,
-        NULL
-    );
-
-    if (status == noErr && size > 0) {
-        param_count = size / sizeof(AudioUnitParameterID);
-    }
-
-    return param_count;
-}
-
-// Get parameter info for generic UI
-static bool get_parameter_info(
-    AudioComponentInstance audio_unit,
-    AudioUnitParameterID param_id,
-    AudioUnitParameterInfo* info,
-    char* name_buffer,
-    size_t name_buffer_size
-) {
-    UInt32 size = sizeof(AudioUnitParameterInfo);
-    OSStatus status = AudioUnitGetProperty(
-        audio_unit,
-        kAudioUnitProperty_ParameterInfo,
-        kAudioUnitScope_Global,
-        param_id,
-        info,
-        &size
-    );
-
-    if (status != noErr) {
-        return false;
-    }
-
-    // Extract parameter name from CFString
-    if (info->cfNameString != NULL) {
-        CFStringGetCString(
-            info->cfNameString,
-            name_buffer,
-            name_buffer_size,
-            kCFStringEncodingUTF8
-        );
-    } else {
-        snprintf(name_buffer, name_buffer_size, "Parameter %u", (unsigned)param_id);
-    }
-
-    return true;
-}
-
-// Create generic parameter UI using NSStackView
 static NSView* create_generic_ui(AudioComponentInstance audio_unit, NSMutableArray** out_targets) {
     @autoreleasepool {
         NSMutableArray* targets = [[NSMutableArray alloc] init];
-        UInt32 param_count = get_parameter_count(audio_unit);
+        UInt32 size = 0;
+        OSStatus status = AudioUnitGetPropertyInfo(
+            audio_unit,
+            kAudioUnitProperty_ParameterList,
+            kAudioUnitScope_Global,
+            0,
+            &size,
+            NULL
+        );
 
+        UInt32 param_count = (status == noErr && size > 0) ? (size / sizeof(AudioUnitParameterID)) : 0;
         if (param_count == 0) {
-            // Create empty view with message
-            NSTextField* label = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 40)];
-            [label setStringValue:@"This plugin has no parameters"];
+            NSTextField* label = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 20, 420, 40)];
+            [label setStringValue:@"This AudioUnit does not expose a custom UI or parameters."];
             [label setBezeled:NO];
             [label setDrawsBackground:NO];
             [label setEditable:NO];
             [label setSelectable:NO];
             [label setAlignment:NSTextAlignmentCenter];
+            if (out_targets) *out_targets = targets;
             return label;
         }
 
-        // Create vertical stack view
-        NSStackView* stackView = [[NSStackView alloc] init];
-        [stackView setOrientation:NSUserInterfaceLayoutOrientationVertical];
-        [stackView setAlignment:NSLayoutAttributeLeading];
-        [stackView setSpacing:10];
-
-        // Get parameter IDs
-        UInt32 size = param_count * sizeof(AudioUnitParameterID);
         AudioUnitParameterID* param_ids = (AudioUnitParameterID*)malloc(size);
         if (!param_ids) {
-            // Memory allocation failed
-            return stackView;
+            if (out_targets) *out_targets = targets;
+            return [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 320)];
         }
 
-        OSStatus status = AudioUnitGetProperty(
-            audio_unit,
-            kAudioUnitProperty_ParameterList,
-            kAudioUnitScope_Global,
-            0,
-            param_ids,
-            &size
-        );
-
-        if (status != noErr) {
+        if (AudioUnitGetProperty(audio_unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, param_ids, &size) != noErr) {
             free(param_ids);
-            return stackView;  // Return empty stack view
+            if (out_targets) *out_targets = targets;
+            return [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 320)];
         }
 
-        // Create UI for each parameter (limit to first 20 for reasonable UI size)
-        // TODO (Phase 9): Add scrolling support or make limit configurable
-        UInt32 display_count = param_count > 20 ? 20 : param_count;
+        NSStackView* stackView = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 520, 420)];
+        [stackView setOrientation:NSUserInterfaceLayoutOrientationVertical];
+        [stackView setAlignment:NSLayoutAttributeLeading];
+        [stackView setEdgeInsets:NSEdgeInsetsMake(16, 16, 16, 16)];
+        [stackView setSpacing:10];
+
+        UInt32 display_count = param_count > 32 ? 32 : param_count;
         for (UInt32 i = 0; i < display_count; i++) {
             AudioUnitParameterID param_id = param_ids[i];
             AudioUnitParameterInfo info;
-            char name_buffer[256];
-
-            if (!get_parameter_info(audio_unit, param_id, &info, name_buffer, sizeof(name_buffer))) {
+            UInt32 infoSize = sizeof(AudioUnitParameterInfo);
+            if (AudioUnitGetProperty(audio_unit, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, param_id, &info, &infoSize) != noErr) {
                 continue;
             }
+            char name_buffer[256] = {0};
+            if (info.cfNameString != NULL) {
+                CFStringGetCString(info.cfNameString, name_buffer, sizeof(name_buffer), kCFStringEncodingUTF8);
+                if (info.flags & kAudioUnitParameterFlag_CFNameRelease) {
+                    CFRelease(info.cfNameString);
+                }
+            } else {
+                snprintf(name_buffer, sizeof(name_buffer), "Parameter %u", (unsigned)param_id);
+            }
 
-            // Create horizontal container for label and slider
             NSStackView* rowView = [[NSStackView alloc] init];
             [rowView setOrientation:NSUserInterfaceLayoutOrientationHorizontal];
             [rowView setSpacing:10];
 
-            // Parameter name label (fixed width)
-            NSTextField* nameLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
+            NSTextField* nameLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 180, 22)];
             [nameLabel setStringValue:[NSString stringWithUTF8String:name_buffer]];
             [nameLabel setBezeled:NO];
             [nameLabel setDrawsBackground:NO];
@@ -176,176 +147,238 @@ static NSView* create_generic_ui(AudioComponentInstance audio_unit, NSMutableArr
             [nameLabel setSelectable:NO];
             [nameLabel setAlignment:NSTextAlignmentRight];
 
-            // Slider (fixed width)
-            NSSlider* slider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
+            NSSlider* slider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 0, 220, 22)];
             [slider setMinValue:info.minValue];
             [slider setMaxValue:info.maxValue];
-            [slider setDoubleValue:info.defaultValue];
-
-            // Get current value from plugin
             AudioUnitParameterValue currentValue = info.defaultValue;
             AudioUnitGetParameter(audio_unit, param_id, kAudioUnitScope_Global, 0, &currentValue);
             [slider setDoubleValue:currentValue];
 
-            // Value label (fixed width)
-            NSTextField* valueLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, 24)];
+            NSTextField* valueLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 72, 22)];
             [valueLabel setStringValue:[NSString stringWithFormat:@"%.2f", currentValue]];
             [valueLabel setBezeled:NO];
             [valueLabel setDrawsBackground:NO];
             [valueLabel setEditable:NO];
             [valueLabel setSelectable:NO];
-            [valueLabel setAlignment:NSTextAlignmentLeft];
 
-            // Wire up slider to update parameter
             RackAUSliderTarget* target = [[RackAUSliderTarget alloc] init];
             target.audioUnit = audio_unit;
             target.parameterID = param_id;
             target.valueLabel = valueLabel;
             [slider setTarget:target];
             [slider setAction:@selector(sliderChanged:)];
-
-            // Store target to keep it alive
             [targets addObject:target];
 
-            // Add to row
             [rowView addView:nameLabel inGravity:NSStackViewGravityLeading];
             [rowView addView:slider inGravity:NSStackViewGravityLeading];
             [rowView addView:valueLabel inGravity:NSStackViewGravityLeading];
-
-            // Add row to stack
             [stackView addView:rowView inGravity:NSStackViewGravityTop];
         }
 
         free(param_ids);
-
-        // Set stack view size
         NSSize contentSize = [stackView fittingSize];
+        if (contentSize.width < 520) contentSize.width = 520;
+        if (contentSize.height < 160) contentSize.height = 160;
         [stackView setFrameSize:contentSize];
-
-        // Return targets array
-        if (out_targets) {
-            *out_targets = targets;
-        }
-
+        if (out_targets) *out_targets = targets;
         return stackView;
     }
 }
 
 // ============================================================================
-// AUv3 GUI Loading (Asynchronous)
+// AUv2 Cocoa UI Loading (AUCocoaUIBase protocol — live connected to audio_unit)
 // ============================================================================
 
-static void try_load_auv3_gui(
-    AudioComponentInstance audio_unit,
-    void (^completion)(AUViewControllerBase* viewController)
-) {
+static NSView* try_load_auv2_cocoa_gui(AudioComponentInstance audio_unit, id* out_factory) {
     @autoreleasepool {
-        // Get the AudioComponent from the instance
-        AudioComponent component = AudioComponentInstanceGetComponent(audio_unit);
-        if (component == NULL) {
-            completion(nil);
-            return;
-        }
-
-        // Get component description to instantiate AUv3
-        AudioComponentDescription desc;
-        if (AudioComponentGetDescription(component, &desc) != noErr) {
-            completion(nil);
-            return;
-        }
-
-        // Try to instantiate as AUv3 (asynchronously)
-        [AUAudioUnit instantiateWithComponentDescription:desc
-                                                  options:0
-                                        completionHandler:^(AUAudioUnit* _Nullable auAudioUnit, NSError* _Nullable error) {
-            if (error != nil || auAudioUnit == nil) {
-                // Not an AUv3 plugin or instantiation failed
-                completion(nil);
-                return;
-            }
-
-            // Request view controller asynchronously
-            [auAudioUnit requestViewControllerWithCompletionHandler:^(AUViewControllerBase* _Nullable viewController) {
-                // viewController will be nil if plugin has no GUI
-                completion(viewController);
-            }];
-        }];
-    }
-}
-
-// ============================================================================
-// AUv2 GUI Loading (Synchronous)
-// ============================================================================
-
-static NSView* try_load_auv2_gui(AudioComponentInstance audio_unit) {
-    @autoreleasepool {
-        AudioUnitCocoaViewInfo viewInfo;
-        UInt32 dataSize = sizeof(AudioUnitCocoaViewInfo);
-
-        OSStatus status = AudioUnitGetProperty(
+        UInt32 dataSize = 0;
+        Boolean writable = false;
+        OSStatus status = AudioUnitGetPropertyInfo(
             audio_unit,
             kAudioUnitProperty_CocoaUI,
             kAudioUnitScope_Global,
             0,
-            &viewInfo,
-            &dataSize
+            &dataSize,
+            &writable
         );
-
-        if (status != noErr || viewInfo.mCocoaAUViewBundleLocation == NULL) {
+        if (status != noErr || dataSize < sizeof(AudioUnitCocoaViewInfo)) {
             return nil;
         }
 
-        // Use @try/@finally to ensure CFRelease happens even if exceptions occur
-        NSView* auView = nil;
-        @try {
-            // Convert CFURLRef to NSURL
-            // AudioUnitGetProperty returns owned CF objects (Create Rule)
-            // __bridge doesn't transfer ownership to ARC, so manual CFRelease required
-            NSURL* bundleURL = (__bridge NSURL*)viewInfo.mCocoaAUViewBundleLocation;
-            NSBundle* viewBundle = [NSBundle bundleWithURL:bundleURL];
+        AudioUnitCocoaViewInfo* viewInfo = (AudioUnitCocoaViewInfo*)calloc(1, dataSize);
+        if (!viewInfo) {
+            return nil;
+        }
 
+        NSView* auView = nil;
+        id factoryRetained = nil;
+        size_t classCount = (dataSize > sizeof(CFURLRef))
+            ? ((dataSize - sizeof(CFURLRef)) / sizeof(CFStringRef))
+            : 0;
+
+        @try {
+            status = AudioUnitGetProperty(
+                audio_unit,
+                kAudioUnitProperty_CocoaUI,
+                kAudioUnitScope_Global,
+                0,
+                viewInfo,
+                &dataSize
+            );
+            if (status != noErr || viewInfo->mCocoaAUViewBundleLocation == NULL || classCount == 0) {
+                return nil;
+            }
+
+            NSURL* bundleURL = (__bridge NSURL*)viewInfo->mCocoaAUViewBundleLocation;
+            NSBundle* viewBundle = [NSBundle bundleWithURL:bundleURL];
             if (viewBundle == nil) {
                 return nil;
             }
-
-            // Get view class name
-            NSString* viewClassName = (__bridge NSString*)viewInfo.mCocoaAUViewClass[0];
-            Class viewClass = [viewBundle classNamed:viewClassName];
-
-            if (viewClass == nil) {
-                return nil;
+            if (![viewBundle isLoaded]) {
+                NSError* loadErr = nil;
+                [viewBundle loadAndReturnError:&loadErr];
             }
 
-            // Create view instance
-            // The view class should have an initWithAudioUnit: method
-            if ([viewClass instancesRespondToSelector:@selector(initWithAudioUnit:)]) {
-                // Use NSInvocation to avoid performSelector warning
-                SEL selector = @selector(initWithAudioUnit:);
-                NSMethodSignature *signature = [viewClass instanceMethodSignatureForSelector:selector];
-                NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
-                [invocation setSelector:selector];
-                id instance = [[viewClass alloc] init];
-                [invocation setTarget:instance];
-                [invocation setArgument:&audio_unit atIndex:2]; // arg 0 is self, arg 1 is _cmd
-                [invocation invoke];
-                [invocation getReturnValue:&auView];
+            for (size_t i = 0; i < classCount; i++) {
+                CFStringRef cfClass = viewInfo->mCocoaAUViewClass[i];
+                if (cfClass == NULL) continue;
+
+                NSString* className = (__bridge NSString*)cfClass;
+                Class factoryClass = [viewBundle classNamed:className];
+                if (factoryClass == nil) {
+                    factoryClass = NSClassFromString(className);
+                }
+                if (factoryClass == nil) continue;
+
+                if ([factoryClass conformsToProtocol:@protocol(AUCocoaUIBase)] ||
+                    [factoryClass instancesRespondToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
+                    id<AUCocoaUIBase> factory = [[factoryClass alloc] init];
+                    if (factory != nil && [(id)factory respondsToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
+                        NSView* created = [factory uiViewForAudioUnit:audio_unit withSize:NSMakeSize(800, 560)];
+                        if (created != nil) {
+                            auView = created;
+                            factoryRetained = factory;
+                            break;
+                        }
+                    }
+                }
             }
+        }
+        @catch (NSException* ex) {
+            NSLog(@"[RigBuilder] AUv2 CocoaUI exception: %@", ex);
+            auView = nil;
+            factoryRetained = nil;
         }
         @finally {
-            // Always clean up CoreFoundation objects, even if exception thrown
-            CFRelease(viewInfo.mCocoaAUViewBundleLocation);
-            if (viewInfo.mCocoaAUViewClass[0] != NULL) {
-                CFRelease(viewInfo.mCocoaAUViewClass[0]);
+            if (viewInfo->mCocoaAUViewBundleLocation != NULL) {
+                CFRelease(viewInfo->mCocoaAUViewBundleLocation);
             }
+            for (size_t i = 0; i < classCount; i++) {
+                if (viewInfo->mCocoaAUViewClass[i] != NULL) {
+                    CFRelease(viewInfo->mCocoaAUViewClass[i]);
+                }
+            }
+            free(viewInfo);
         }
 
+        if (out_factory) {
+            *out_factory = factoryRetained;
+        }
         return auView;
     }
 }
 
-// Helper to get AudioComponentInstance from RackAUPlugin
-// We need this because RackAUPlugin is opaque in this file
-extern "C" AudioComponentInstance rack_au_plugin_get_audio_unit(RackAUPlugin* plugin);
+// ============================================================================
+// AUv3 Live ViewController Loading (kAudioUnitProperty_RequestViewController)
+// Connects directly to OUR active AudioComponentInstance (no second instance!)
+// ============================================================================
+
+static void try_load_live_auv3_vc(
+    AudioComponentInstance audio_unit,
+    void (^completion)(AUViewControllerBase* _Nullable viewController)
+) {
+    @autoreleasepool {
+        __block BOOL completed = NO;
+        void (^reqBlock)(AUViewControllerBase* _Nullable) = ^(AUViewControllerBase* _Nullable vc) {
+            dispatch_block_t deliver = ^{
+                if (completed) return;
+                completed = YES;
+                completion(vc);
+            };
+            if ([NSThread isMainThread]) {
+                deliver();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), deliver);
+            }
+        };
+
+        OSStatus st = AudioUnitSetProperty(
+            audio_unit,
+            kAudioUnitProperty_RequestViewController,
+            kAudioUnitScope_Global,
+            0,
+            &reqBlock,
+            sizeof(reqBlock)
+        );
+        if (st != noErr) {
+            if (!completed) {
+                completed = YES;
+                completion(nil);
+            }
+        }
+    }
+}
+
+static NSView* create_apple_generic_view(AudioComponentInstance audio_unit) {
+    @try {
+        AUGenericView* gv = [[AUGenericView alloc] initWithAudioUnit:audio_unit];
+        if (gv != nil) {
+            gv.showsExpertParameters = YES;
+            NSSize sz = gv.frame.size;
+            if (sz.width < 520) sz.width = 520;
+            if (sz.height < 220) sz.height = 220;
+            [gv setFrameSize:sz];
+            return gv;
+        }
+    }
+    @catch (NSException* ex) {
+        NSLog(@"[RigBuilder] AUGenericView exception: %@", ex);
+    }
+    return nil;
+}
+
+static NSSize compute_best_view_size(NSViewController* vc, NSView* view) {
+    NSSize sz = NSZeroSize;
+    if (vc != nil) {
+        NSSize pref = vc.preferredContentSize;
+        if (pref.width >= 120 && pref.height >= 80) {
+            sz = pref;
+        }
+    }
+    if ((sz.width < 120 || sz.height < 80) && view != nil) {
+        NSSize f = view.frame.size;
+        if (f.width >= 120 && f.height >= 80) {
+            sz = f;
+        }
+    }
+    if ((sz.width < 120 || sz.height < 80) && view != nil) {
+        NSSize fit = view.fittingSize;
+        if (fit.width >= 120 && fit.height >= 80) {
+            sz = fit;
+        }
+    }
+    if (sz.width < 120 || sz.height < 80) {
+        sz = NSMakeSize(800, 560);
+    }
+    // Clamp to visible screen bounds so giant generic views fit on screen
+    NSScreen* screen = [NSScreen mainScreen];
+    if (screen != nil) {
+        NSRect vis = screen.visibleFrame;
+        if (sz.width > vis.size.width * 0.92) sz.width = vis.size.width * 0.92;
+        if (sz.height > vis.size.height * 0.88) sz.height = vis.size.height * 0.88;
+    }
+    return sz;
+}
 
 // ============================================================================
 // Public C API
@@ -353,9 +386,6 @@ extern "C" AudioComponentInstance rack_au_plugin_get_audio_unit(RackAUPlugin* pl
 
 extern "C" {
 
-// Create GUI asynchronously
-// Tries AUv3 (modern) → AUv2 (legacy) → generic UI (fallback)
-// Callback is invoked on main thread when GUI is ready
 void rack_au_gui_create_async(
     RackAUPlugin* plugin,
     RackAUGuiCallback callback,
@@ -368,111 +398,105 @@ void rack_au_gui_create_async(
         return;
     }
 
-    // Get AudioComponentInstance from plugin
     AudioComponentInstance audio_unit = rack_au_plugin_get_audio_unit(plugin);
     if (audio_unit == NULL) {
         callback(user_data, NULL, RACK_AU_ERROR_INVALID_PARAM);
         return;
     }
 
-    // Ensure we're on main thread for GUI operations
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_block_t runOnMain = ^{
         @autoreleasepool {
-            // Try AUv3 GUI first (asynchronous)
-            try_load_auv3_gui(audio_unit, ^(AUViewControllerBase* viewController) {
-                if (viewController != nil) {
-                    // AUv3 succeeded
+            // 1. Try AUv2 CocoaUI FIRST — synchronous, bound directly to our live audio_unit,
+            //    and used by almost all macOS AUv2 plugins (UAD, FabFilter, Melda, Neural DSP, etc.).
+            id factory = nil;
+            NSView* auv2_view = try_load_auv2_cocoa_gui(audio_unit, &factory);
+            if (auv2_view != nil) {
+                RackAUGui* gui = new RackAUGui();
+                gui->audio_unit = audio_unit;
+                gui->view = auv2_view;
+                gui->cocoa_factory = factory;
+                callback(user_data, gui, RACK_AU_OK);
+                return;
+            }
+
+            // 2. Try live AUv3 ViewController on our active audio_unit instance.
+            try_load_live_auv3_vc(audio_unit, ^(AUViewControllerBase* _Nullable vc) {
+                if (vc != nil && vc.view != nil) {
                     RackAUGui* gui = new RackAUGui();
                     gui->audio_unit = audio_unit;
-                    gui->view_controller = viewController;
-                    gui->view = viewController.view;
-                    gui->window = nil;
-                    gui->slider_targets = nil;  // No slider targets for AUv3
-                    gui->owns_view_controller = true;
-                    gui->owns_view = false;  // View is owned by view controller
-                    gui->error_message[0] = '\0';
-
+                    gui->view_controller = vc;
+                    gui->view = vc.view;
                     callback(user_data, gui, RACK_AU_OK);
-                } else {
-                    // AUv3 failed, try AUv2
-                    NSView* auv2_view = try_load_auv2_gui(audio_unit);
-
-                    if (auv2_view != nil) {
-                        // AUv2 succeeded
-                        RackAUGui* gui = new RackAUGui();
-                        gui->audio_unit = audio_unit;
-                        gui->view_controller = nil;
-                        gui->view = auv2_view;
-                        gui->window = nil;
-                        gui->slider_targets = nil;  // No slider targets for AUv2
-                        gui->owns_view_controller = false;
-                        gui->owns_view = true;
-                        gui->error_message[0] = '\0';
-
-                        callback(user_data, gui, RACK_AU_OK);
-                    } else {
-                        // Both AUv3 and AUv2 failed, create generic parameter UI as fallback
-                        RackAUGui* gui = new RackAUGui();
-                        NSMutableArray* targets = nil;
-                        NSView* generic_view = create_generic_ui(audio_unit, &targets);
-
-                        gui->audio_unit = audio_unit;
-                        gui->view_controller = nil;
-                        gui->view = generic_view;
-                        gui->window = nil;
-                        gui->slider_targets = targets;
-                        gui->owns_view_controller = false;
-                        gui->owns_view = true;
-                        gui->error_message[0] = '\0';
-
-                        callback(user_data, gui, RACK_AU_OK);
-                    }
+                    return;
                 }
+
+                // 3. Fallback to Apple's native AUGenericView (clean scrollable Apple parameter UI)
+                NSView* appleGeneric = create_apple_generic_view(audio_unit);
+                if (appleGeneric != nil) {
+                    RackAUGui* gui = new RackAUGui();
+                    gui->audio_unit = audio_unit;
+                    gui->view = appleGeneric;
+                    callback(user_data, gui, RACK_AU_OK);
+                    return;
+                }
+
+                // 4. Final fallback: simple native slider stack
+                NSMutableArray* targets = nil;
+                NSView* fallback = create_generic_ui(audio_unit, &targets);
+                RackAUGui* gui = new RackAUGui();
+                gui->audio_unit = audio_unit;
+                gui->view = fallback;
+                gui->slider_targets = targets;
+                callback(user_data, gui, RACK_AU_OK);
             });
         }
-    });
+    };
+
+    if ([NSThread isMainThread]) {
+        runOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), runOnMain);
+    }
 }
 
-// Destroy GUI and clean up resources
-// IMPORTANT: gui pointer becomes invalid immediately after this call
-// Cleanup happens synchronously if on main thread, else dispatches to main thread
-// Rust Drop impl ensures this is safe (ownership transferred)
 void rack_au_gui_destroy(RackAUGui* gui) {
-    if (!gui) {
-        return;
-    }
+    if (!gui) return;
 
-    // Lambda for cleanup code (used in both sync and async paths)
-    auto cleanup = ^{
+    dispatch_block_t cleanup = ^{
         @autoreleasepool {
-            // Close window if we created one
-            if (gui->window != nil) {
-                [gui->window close];
-                gui->window = nil;
+            @try {
+                if (gui->observing_frame && gui->delegate != nil) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:gui->delegate];
+                    gui->observing_frame = false;
+                }
+                if (gui->delegate != nil) {
+                    gui->delegate.hostWindow = nil;
+                    gui->delegate.pluginView = nil;
+                }
+                if (gui->window != nil) {
+                    [gui->window setDelegate:nil];
+                    [gui->window orderOut:nil];
+                    [gui->window setContentViewController:nil];
+                    [gui->window setContentView:nil];
+                    [gui->window close];
+                    gui->window = nil;
+                }
+                if (gui->view != nil && gui->view_controller == nil) {
+                    [gui->view removeFromSuperview];
+                }
+                gui->view_controller = nil;
+                gui->view = nil;
+                gui->cocoa_factory = nil;
+                gui->slider_targets = nil;
+                gui->delegate = nil;
             }
-
-            // Clean up view controller
-            if (gui->owns_view_controller && gui->view_controller != nil) {
-                gui->view_controller = nil;  // ARC will handle cleanup
+            @catch (NSException* ex) {
+                NSLog(@"[RigBuilder] AU GUI destroy exception: %@", ex);
             }
-
-            // Clean up view
-            if (gui->owns_view && gui->view != nil) {
-                [gui->view removeFromSuperview];
-                gui->view = nil;  // ARC will handle cleanup
-            }
-
-            // Clean up slider targets (generic UI)
-            if (gui->slider_targets != nil) {
-                gui->slider_targets = nil;  // ARC will handle cleanup
-            }
-
             delete gui;
         }
     };
 
-    // If already on main thread, cleanup synchronously to avoid race conditions
-    // Otherwise dispatch to main thread (required for AppKit operations)
     if ([NSThread isMainThread]) {
         cleanup();
     } else {
@@ -480,103 +504,131 @@ void rack_au_gui_destroy(RackAUGui* gui) {
     }
 }
 
-// Get native NSView pointer for embedding in host UI
-// Returns void* that can be cast to NSView* in Objective-C code
 void* rack_au_gui_get_view(RackAUGui* gui) {
-    if (!gui) {
-        return NULL;
-    }
-
+    if (!gui) return NULL;
     return (__bridge void*)gui->view;
 }
 
-// Get view size
 int rack_au_gui_get_size(RackAUGui* gui, float* width, float* height) {
     if (!gui || !gui->view || !width || !height) {
         return RACK_AU_ERROR_INVALID_PARAM;
     }
 
-    NSSize size;
+    __block NSSize sz = NSZeroSize;
+    dispatch_block_t readSize = ^{
+        sz = compute_best_view_size(gui->view_controller, gui->view);
+    };
     if ([NSThread isMainThread]) {
-        // Already on main thread, get size directly
-        size = [gui->view frame].size;
+        readSize();
     } else {
-        // Not on main thread, dispatch to main thread
-        __block NSSize blockSize;
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            blockSize = [gui->view frame].size;
-        });
-        size = blockSize;
+        dispatch_sync(dispatch_get_main_queue(), readSize);
     }
 
-    *width = size.width;
-    *height = size.height;
-
+    *width = (float)sz.width;
+    *height = (float)sz.height;
     return RACK_AU_OK;
 }
 
-// Create and show window with GUI
 int rack_au_gui_show_window(RackAUGui* gui, const char* title) {
-    if (!gui || !gui->view) {
+    if (!gui || (!gui->view && !gui->view_controller)) {
         return RACK_AU_ERROR_INVALID_PARAM;
     }
 
-    // Copy the title string now, before the async block
-    // The title pointer from C might be freed before the block executes
-    NSString* windowTitle = nil;
-    if (title != NULL) {
-        windowTitle = [NSString stringWithUTF8String:title];
-    } else {
-        windowTitle = @"AudioUnit GUI";
-    }
+    NSString* windowTitle = (title != NULL && title[0] != '\0')
+        ? [NSString stringWithUTF8String:title]
+        : @"AudioUnit Plugin";
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_block_t showBlock = ^{
         @autoreleasepool {
-            // Ensure NSApp is initialized (required for windows to appear)
-            // This is safe to call multiple times
-            [NSApplication sharedApplication];
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            @try {
+                if (gui->window == nil) {
+                    NSSize viewSize = compute_best_view_size(gui->view_controller, gui->view);
+                    NSWindowStyleMask style = NSWindowStyleMaskTitled
+                                            | NSWindowStyleMaskClosable
+                                            | NSWindowStyleMaskMiniaturizable
+                                            | NSWindowStyleMaskResizable;
 
-            // Get view size
-            NSSize viewSize = [gui->view frame].size;
+                    NSWindow* win = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, viewSize.width, viewSize.height)
+                                                                styleMask:style
+                                                                  backing:NSBackingStoreBuffered
+                                                                    defer:NO];
+                    // Critical: prevent AppKit from freeing NSWindow when user clicks red X!
+                    [win setReleasedWhenClosed:NO];
+                    [win setBackgroundColor:[NSColor colorWithRed:0.055 green:0.059 blue:0.067 alpha:1.0]];
 
-            // Create window if needed
-            if (gui->window == nil) {
-                NSRect frame = NSMakeRect(100, 100, viewSize.width, viewSize.height);
-                gui->window = [[NSWindow alloc] initWithContentRect:frame
-                                                          styleMask:(NSWindowStyleMaskTitled |
-                                                                   NSWindowStyleMaskClosable |
-                                                                   NSWindowStyleMaskMiniaturizable)
-                                                            backing:NSBackingStoreBuffered
-                                                              defer:NO];
+                    RackAUWindowDelegate* del = [[RackAUWindowDelegate alloc] init];
+                    del.hostWindow = win;
+                    del.pluginView = gui->view;
+                    [win setDelegate:del];
+                    gui->delegate = del;
 
-                [gui->window setContentView:gui->view];
+                    if (gui->view_controller != nil) {
+                        [win setContentViewController:gui->view_controller];
+                        [win setContentSize:viewSize];
+                    } else if (gui->view != nil) {
+                        // Wrap AUGenericView in a scroll view if it's taller than the window
+                        if ([gui->view isKindOfClass:[AUGenericView class]] && gui->view.frame.size.height > viewSize.height) {
+                            NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, viewSize.width, viewSize.height)];
+                            [scroll setHasVerticalScroller:YES];
+                            [scroll setHasHorizontalScroller:YES];
+                            [scroll setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+                            [scroll setDocumentView:gui->view];
+                            [win setContentView:scroll];
+                        } else {
+                            [gui->view setFrameOrigin:NSZeroPoint];
+                            if (gui->view.frame.size.width < 120 || gui->view.frame.size.height < 80) {
+                                [gui->view setFrameSize:viewSize];
+                            }
+                            [win setContentView:gui->view];
+                            [gui->view setPostsFrameChangedNotifications:YES];
+                            [[NSNotificationCenter defaultCenter] addObserver:del
+                                                                     selector:@selector(pluginViewFrameDidChange:)
+                                                                         name:NSViewFrameDidChangeNotification
+                                                                       object:gui->view];
+                            gui->observing_frame = true;
+                        }
+                    }
+
+                    gui->window = win;
+                }
+
                 [gui->window setTitle:windowTitle];
+                if (!gui->shown_once) {
+                    [gui->window center];
+                    gui->shown_once = true;
+                }
+                [gui->window makeKeyAndOrderFront:nil];
+                [gui->window displayIfNeeded];
+                [NSApp activateIgnoringOtherApps:YES];
             }
-
-            // Activate the app and bring window to front
-            [NSApp activateIgnoringOtherApps:YES];
-            [gui->window makeKeyAndOrderFront:nil];
-            [gui->window center];
-            [gui->window setLevel:NSFloatingWindowLevel];  // Keep window on top initially
+            @catch (NSException* ex) {
+                NSLog(@"[RigBuilder] AU show_window exception: %@", ex);
+            }
         }
-    });
+    };
+
+    if ([NSThread isMainThread]) {
+        showBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), showBlock);
+    }
 
     return RACK_AU_OK;
 }
 
-// Hide window
 int rack_au_gui_hide_window(RackAUGui* gui) {
-    if (!gui) {
-        return RACK_AU_ERROR_INVALID_PARAM;
-    }
+    if (!gui) return RACK_AU_ERROR_INVALID_PARAM;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_block_t hideBlock = ^{
         if (gui->window != nil) {
             [gui->window orderOut:nil];
         }
-    });
-
+    };
+    if ([NSThread isMainThread]) {
+        hideBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), hideBlock);
+    }
     return RACK_AU_OK;
 }
 

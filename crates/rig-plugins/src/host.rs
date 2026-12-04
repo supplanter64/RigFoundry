@@ -8,6 +8,7 @@ use rig_core::{
 use rig_dsp::{builtin_catalog, create_builtin, AudioProcessor};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -110,13 +111,30 @@ fn scan_vst3_into(out: &mut Vec<PluginDescriptor>) {
 }
 
 /// Wrapper around an active AU or VST3 plugin instance implementing `rig_dsp::AudioProcessor`.
+/// IMPORTANT: GUI fields MUST be declared BEFORE `inner` (and cleared in `Drop`) so plugin
+/// views/windows are always destroyed strictly BEFORE the underlying AU/VST3 instance is freed!
 pub struct HostedPlugin {
-    inner: HostedInner,
-    cached_params: Vec<ParameterDescriptor>,
     #[cfg(target_vendor = "apple")]
     au_gui: Arc<Mutex<Option<rack::au::AudioUnitGui>>>,
     #[cfg(target_os = "macos")]
     vst3_gui: Arc<Mutex<Option<rack::vst3::Vst3Gui>>>,
+    alive: Arc<AtomicBool>,
+    cached_params: Vec<ParameterDescriptor>,
+    inner: HostedInner,
+}
+
+impl Drop for HostedPlugin {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        #[cfg(target_vendor = "apple")]
+        {
+            *self.au_gui.lock() = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            *self.vst3_gui.lock() = None;
+        }
+    }
 }
 
 enum HostedInner {
@@ -287,10 +305,14 @@ impl AudioProcessor for HostedPlugin {
                     return Ok(());
                 }
                 let gui_slot = self.au_gui.clone();
+                let alive = self.alive.clone();
                 let title_owned = title.to_string();
                 au_plugin.create_gui(move |res| {
                     match res {
                         Ok(gui) => {
+                            if !alive.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             let _ = gui.show_window(Some(&title_owned));
                             *gui_slot.lock() = Some(gui);
                             Ok(())
@@ -456,12 +478,13 @@ impl PluginHost {
 
         let cached_params = HostedPlugin::build_params(&inner);
         let hosted = HostedPlugin {
-            inner,
-            cached_params,
             #[cfg(target_vendor = "apple")]
             au_gui: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "macos")]
             vst3_gui: Arc::new(Mutex::new(None)),
+            alive: Arc::new(AtomicBool::new(true)),
+            cached_params,
+            inner,
         };
 
         Ok((desc, Box::new(hosted)))
