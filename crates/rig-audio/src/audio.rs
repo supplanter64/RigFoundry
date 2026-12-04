@@ -283,17 +283,25 @@ fn start_streams_on_current_thread(
         .as_deref()
         .ok_or_else(|| anyhow!("No audio output device selected"))?;
 
+    // Match by device name via `host.devices()` FIRST without calling `output_devices()` /
+    // `input_devices()`, because cpal's filtered iterators probe *every* CoreAudio device
+    // (including idle Bluetooth headsets) with `AudioDeviceCreateIOProcID`, which can hang
+    // startup for 30+ seconds on macOS.
     let out_dev = host
-        .output_devices()?
-        .find(|d| d.name().ok().as_deref() == Some(out_name))
+        .devices()?
+        .filter(|d| d.name().ok().as_deref() == Some(out_name))
+        .find(|d| d.default_output_config().is_ok())
         .ok_or_else(|| anyhow!("Audio output device '{}' not found", out_name))?;
 
     let in_dev = match cfg.input_device.as_deref() {
         Some(name) if !name.is_empty() => {
             let found = host
-                .input_devices()
+                .devices()
                 .ok()
-                .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name)));
+                .and_then(|it| {
+                    it.filter(|d| d.name().ok().as_deref() == Some(name))
+                        .find(|d| d.default_input_config().is_ok())
+                });
             if found.is_none() {
                 warn!("Requested input device '{}' not found; running output-only", name);
             }
