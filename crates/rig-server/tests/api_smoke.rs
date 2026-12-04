@@ -69,8 +69,31 @@ fn test_engine_rig_lifecycle_and_scenes() {
     engine.set_global_eq_live(eq.clone(), false);
     assert!(rx.try_recv().is_err(), "live EQ update should not broadcast StateChanged");
     assert!((engine.full_state().config.global_eq.bands[1].gain_db - 4.5).abs() < 1e-4);
-    engine.set_global_eq_live(eq, true);
+    engine.set_global_eq_live(eq.clone(), true);
     assert!(rx.try_recv().is_ok(), "commit EQ update should broadcast StateChanged");
+
+    // Global EQ presets save & delete persist cleanly
+    let preset = engine.save_global_eq_preset("FRFR Live".into(), eq).unwrap();
+    assert!(engine.full_state().config.global_eq_presets.iter().any(|p| p.id == preset.id));
+    engine.delete_global_eq_preset(&preset.id).unwrap();
+    assert!(!engine.full_state().config.global_eq_presets.iter().any(|p| p.id == preset.id));
+
+    // Bulk knob mapping & clear all custom names
+    let bulk = std::collections::HashMap::from([
+        (0, "Delay Mix".to_string()),
+        (1, "Reverb Time".to_string()),
+    ]);
+    engine.set_slot_param_labels_bulk(0, bulk, Some(vec![0, 1])).unwrap();
+    assert_eq!(engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.len(), 2);
+    engine.set_slot_param_labels_bulk(0, std::collections::HashMap::new(), None).unwrap();
+    assert!(engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.is_empty());
+
+    // Real-time spectrum telemetry toggles cleanly
+    assert!(engine.telemetry().spectrum_db.is_none());
+    engine.set_spectrum_active(true);
+    assert_eq!(engine.telemetry().spectrum_db.as_ref().map(|v| v.len()), Some(64));
+    engine.set_spectrum_active(false);
+    assert!(engine.telemetry().spectrum_db.is_none());
 
     let _ = std::fs::remove_dir_all(tmp);
 }

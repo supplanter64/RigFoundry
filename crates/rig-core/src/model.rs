@@ -363,6 +363,14 @@ pub struct GlobalEqConfig {
     pub bands: [EqBand; 4],
 }
 
+/// User-saved Global EQ preset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalEqPreset {
+    pub id: String,
+    pub name: String,
+    pub eq: GlobalEqConfig,
+}
+
 impl Default for GlobalEqConfig {
     fn default() -> Self {
         Self {
@@ -530,6 +538,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub global_eq: GlobalEqConfig,
     #[serde(default)]
+    pub global_eq_presets: Vec<GlobalEqPreset>,
+    #[serde(default)]
     pub midi_bindings: Vec<MidiBinding>,
     pub last_rig_id: Option<String>,
     pub last_setlist_id: Option<String>,
@@ -554,6 +564,7 @@ impl Default for AppConfig {
             lan_port: 8787,
             theme: "dark".into(),
             global_eq: GlobalEqConfig::default(),
+            global_eq_presets: Vec::new(),
             midi_bindings: Vec::new(),
             last_rig_id: None,
             last_setlist_id: None,
@@ -579,6 +590,9 @@ pub struct TelemetryFrame {
     pub latency_ms: f32,
     pub audio_running: bool,
     pub tuner: TunerReading,
+    /// Optional 64-bin log-spaced post-EQ spectrum (20 Hz..20 kHz, dBFS) streamed while Global EQ is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectrum_db: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

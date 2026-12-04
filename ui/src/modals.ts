@@ -16,10 +16,13 @@ import type {
   FootswitchAssignment,
   FullStateDto,
   GlobalEqConfig,
+  GlobalEqPreset,
+  ParameterDescriptor,
   PluginCategory,
   PluginDescriptor,
   PluginFormat,
   SceneSlotState,
+  SlotBlock,
 } from "./types";
 
 function openModalShell(
@@ -566,9 +569,102 @@ function biquadMagDb(c: BiquadCoeffs, sr: number, freqHz: number): number {
 }
 
 let globalEqModalOpen = false;
+let activeSpectrumSink: ((bins: number[] | undefined) => void) | null = null;
+
 export function isGlobalEqOpen(): boolean {
   return globalEqModalOpen;
 }
+
+export function updateGlobalEqSpectrum(bins: number[] | undefined) {
+  activeSpectrumSink?.(bins);
+}
+
+const BUILTIN_EQ_PRESETS: GlobalEqPreset[] = [
+  {
+    id: "builtin:frfr_cut",
+    name: "FRFR Stage Cut",
+    eq: {
+      enabled: true,
+      master_gain_db: 0,
+      bands: [
+        { enabled: true, mode: "low_cut", freq_hz: 80, gain_db: 0, q: 0.7 },
+        { enabled: true, mode: "peak", freq_hz: 260, gain_db: -1.5, q: 1.2 },
+        { enabled: true, mode: "peak", freq_hz: 2400, gain_db: 1.5, q: 1.0 },
+        { enabled: true, mode: "high_cut", freq_hz: 8500, gain_db: 0, q: 0.7 },
+      ],
+    },
+  },
+  {
+    id: "builtin:room_boom",
+    name: "Room Boom Trim",
+    eq: {
+      enabled: true,
+      master_gain_db: 0,
+      bands: [
+        { enabled: true, mode: "low_cut", freq_hz: 75, gain_db: 0, q: 0.7 },
+        { enabled: true, mode: "peak", freq_hz: 145, gain_db: -3.5, q: 2.4 },
+        { enabled: true, mode: "peak", freq_hz: 1800, gain_db: 1.5, q: 1.1 },
+        { enabled: true, mode: "high_shelf", freq_hz: 6000, gain_db: 0.5, q: 0.7 },
+      ],
+    },
+  },
+  {
+    id: "builtin:bedroom_fm",
+    name: "Bedroom Fletcher-Munson",
+    eq: {
+      enabled: true,
+      master_gain_db: 0,
+      bands: [
+        { enabled: true, mode: "low_shelf", freq_hz: 110, gain_db: 3.0, q: 0.7 },
+        { enabled: true, mode: "peak", freq_hz: 550, gain_db: -1.5, q: 0.9 },
+        { enabled: true, mode: "peak", freq_hz: 3500, gain_db: 1.5, q: 1.0 },
+        { enabled: true, mode: "high_shelf", freq_hz: 6500, gain_db: 2.5, q: 0.7 },
+      ],
+    },
+  },
+  {
+    id: "builtin:lead_cut",
+    name: "Cut Through Mix (Lead)",
+    eq: {
+      enabled: true,
+      master_gain_db: 0,
+      bands: [
+        { enabled: true, mode: "low_cut", freq_hz: 100, gain_db: 0, q: 0.7 },
+        { enabled: true, mode: "peak", freq_hz: 320, gain_db: -2.0, q: 1.3 },
+        { enabled: true, mode: "peak", freq_hz: 1400, gain_db: 3.0, q: 1.2 },
+        { enabled: true, mode: "high_cut", freq_hz: 9500, gain_db: 0, q: 0.7 },
+      ],
+    },
+  },
+  {
+    id: "builtin:acoustic_warmth",
+    name: "Acoustic / Clean Warmth",
+    eq: {
+      enabled: true,
+      master_gain_db: 0,
+      bands: [
+        { enabled: true, mode: "low_shelf", freq_hz: 120, gain_db: 1.5, q: 0.7 },
+        { enabled: true, mode: "peak", freq_hz: 380, gain_db: -2.0, q: 1.8 },
+        { enabled: true, mode: "peak", freq_hz: 3200, gain_db: 2.0, q: 1.0 },
+        { enabled: true, mode: "high_shelf", freq_hz: 8000, gain_db: 2.5, q: 0.7 },
+      ],
+    },
+  },
+  {
+    id: "builtin:flat",
+    name: "Studio Flat",
+    eq: {
+      enabled: true,
+      master_gain_db: 0,
+      bands: [
+        { enabled: true, mode: "low_shelf", freq_hz: 100, gain_db: 0, q: 0.7 },
+        { enabled: true, mode: "peak", freq_hz: 400, gain_db: 0, q: 1.0 },
+        { enabled: true, mode: "peak", freq_hz: 1600, gain_db: 0, q: 1.0 },
+        { enabled: true, mode: "high_shelf", freq_hz: 5500, gain_db: 0, q: 0.7 },
+      ],
+    },
+  },
+];
 
 export function openGlobalEqModal(state: FullStateDto) {
   const eq: GlobalEqConfig = JSON.parse(JSON.stringify(state.config.global_eq));
@@ -641,7 +737,12 @@ export function openGlobalEqModal(state: FullStateDto) {
     }
   };
 
+  let rtaEnabled = true;
+  let userPresets: GlobalEqPreset[] = JSON.parse(JSON.stringify(state.config.global_eq_presets || []));
+  let selectedPresetId = "";
+
   setEqOpenHighlight(true);
+  apiPost("/api/audio/spectrum", { active: true }).catch(() => {});
 
   const flushPush = () => {
     if (inFlight) return;
@@ -703,24 +804,33 @@ export function openGlobalEqModal(state: FullStateDto) {
 
       body.innerHTML = `
         <div class="eq-topbar">
-          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <button type="button" class="btn" id="eqToggle"></button>
+            <button type="button" class="btn active-pill" id="eqRtaBtn" title="Toggle live post-EQ FFT spectrum analyzer">RTA: ON</button>
             <div class="eq-master-ctrl" title="Drag for realtime level (double-click to reset to 0.0 dB)">
               <span class="label-xs">Master Gain</span>
-              <input type="range" id="eqMaster" min="-12" max="12" step="0.1" value="${eq.master_gain_db}" style="width:130px;accent-color:var(--accent)" />
+              <input type="range" id="eqMaster" min="-12" max="12" step="0.1" value="${eq.master_gain_db}" style="width:120px;accent-color:var(--accent)" />
               <strong id="eqMasterVal" style="min-width:54px;font-variant-numeric:tabular-nums"></strong>
             </div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px">
-            <span class="label-xs" style="opacity:.8">Drag nodes: Freq / Gain · Scroll or Shift+Drag: Q · Dbl-click: Reset</span>
-            <button type="button" class="btn" id="eqReset">Reset Flat</button>
+          <div class="eq-preset-bar">
+            <select class="select-field" id="eqPresetSel" title="Load a built-in or saved Global EQ preset" style="padding:5px 8px;font-size:12px;max-width:210px"></select>
+            <button type="button" class="btn" id="eqPresetSave" style="padding:5px 9px;font-size:12px">Save Preset…</button>
+            <button type="button" class="btn danger" id="eqPresetDel" style="padding:5px 9px;font-size:12px" disabled title="Delete selected custom preset">Delete</button>
+            <button type="button" class="btn" id="eqReset" style="padding:5px 9px;font-size:12px">Reset Flat</button>
           </div>
         </div>
+        <div class="label-xs" style="opacity:.78;margin-top:-6px">Drag nodes: Freq / Gain · Scroll or Shift+Drag: Q · Click numbers to type · Dbl-click: Reset</div>
         <svg class="eq-svg" id="eqSvg" viewBox="0 0 ${W} ${H}">
           <defs>
             <clipPath id="eqPlotClip">
               <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" />
             </clipPath>
+            <linearGradient id="eqRtaFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34" />
+              <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.12" />
+              <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01" />
+            </linearGradient>
             <linearGradient id="eqFillOn" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stop-color="#3ddc97" stop-opacity="0.28" />
               <stop offset="100%" stop-color="#3ddc97" stop-opacity="0.03" />
@@ -747,6 +857,8 @@ export function openGlobalEqModal(state: FullStateDto) {
             )
             .join("")}
           <g clip-path="url(#eqPlotClip)">
+            <path data-rta-fill fill="url(#eqRtaFill)" />
+            <path data-rta-line fill="none" stroke="#38bdf8" stroke-width="1.25" stroke-opacity="0.55" stroke-linejoin="round" />
             ${eq.bands
               .map(
                 (_, i) =>
@@ -815,14 +927,131 @@ export function openGlobalEqModal(state: FullStateDto) {
 
       const svg = body.querySelector("#eqSvg") as SVGSVGElement;
       const toggleBtn = body.querySelector("#eqToggle") as HTMLButtonElement;
+      const rtaBtn = body.querySelector("#eqRtaBtn") as HTMLButtonElement;
+      const presetSel = body.querySelector("#eqPresetSel") as HTMLSelectElement;
+      const presetSaveBtn = body.querySelector("#eqPresetSave") as HTMLButtonElement;
+      const presetDelBtn = body.querySelector("#eqPresetDel") as HTMLButtonElement;
       const masterInp = body.querySelector("#eqMaster") as HTMLInputElement;
       const masterVal = body.querySelector("#eqMasterVal") as HTMLElement;
+      const rtaFillEl = svg.querySelector("[data-rta-fill]") as SVGPathElement;
+      const rtaLineEl = svg.querySelector("[data-rta-line]") as SVGPathElement;
       const totalCurveEl = svg.querySelector("[data-total-curve]") as SVGPathElement;
       const totalFillEl = svg.querySelector("[data-total-fill]") as SVGPathElement;
       const bypassBadgeEl = svg.querySelector("[data-bypass-badge]") as SVGGElement;
       const bandCurveEls = eq.bands.map((_, i) => svg.querySelector(`[data-band-curve="${i}"]`) as SVGPathElement);
       const nodeEls = eq.bands.map((_, i) => svg.querySelector(`[data-eq-node="${i}"]`) as SVGGElement);
       const cardEls = eq.bands.map((_, i) => body.querySelector(`[data-band="${i}"]`) as HTMLElement);
+
+      const bottomY = padT + plotH;
+      const renderSpectrum = (bins: number[] | undefined) => {
+        if (!rtaEnabled || !bins || bins.length < 2) {
+          rtaFillEl.setAttribute("d", "");
+          rtaLineEl.setAttribute("d", "");
+          return;
+        }
+        const n = bins.length;
+        const dbFloor = -84;
+        const dbCeil = -6;
+        const pts: string[] = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const x = padL + (i / (n - 1)) * plotW;
+          const norm = Math.max(0, Math.min(1, (bins[i] - dbFloor) / (dbCeil - dbFloor)));
+          const y = bottomY - norm * plotH;
+          pts[i] = `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
+        }
+        const lineD = pts.join(" ");
+        rtaLineEl.setAttribute("d", lineD);
+        rtaFillEl.setAttribute(
+          "d",
+          `${lineD} L ${(padL + plotW).toFixed(1)} ${bottomY.toFixed(1)} L ${padL.toFixed(1)} ${bottomY.toFixed(1)} Z`,
+        );
+      };
+      activeSpectrumSink = renderSpectrum;
+
+      const renderPresetSelect = () => {
+        const userOpts = userPresets
+          .map(
+            (p) =>
+              `<option value="${escapeHtml(p.id)}" ${selectedPresetId === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`,
+          )
+          .join("");
+        const builtinOpts = BUILTIN_EQ_PRESETS.map(
+          (p) =>
+            `<option value="${escapeHtml(p.id)}" ${selectedPresetId === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`,
+        ).join("");
+        presetSel.innerHTML = `
+          <option value="">EQ Presets…</option>
+          ${userPresets.length > 0 ? `<optgroup label="Saved Presets">${userOpts}</optgroup>` : ""}
+          <optgroup label="Built-in Presets">${builtinOpts}</optgroup>
+        `;
+        presetSel.value = selectedPresetId;
+        const isUserSelected = userPresets.some((p) => p.id === selectedPresetId);
+        presetDelBtn.disabled = !isUserSelected;
+      };
+      renderPresetSelect();
+
+      rtaBtn.addEventListener("click", () => {
+        rtaEnabled = !rtaEnabled;
+        rtaBtn.textContent = rtaEnabled ? "RTA: ON" : "RTA: OFF";
+        rtaBtn.classList.toggle("active-pill", rtaEnabled);
+        apiPost("/api/audio/spectrum", { active: rtaEnabled }).catch(() => {});
+        if (!rtaEnabled) renderSpectrum(undefined);
+      });
+
+      presetSel.addEventListener("change", () => {
+        const id = presetSel.value;
+        selectedPresetId = id;
+        const found =
+          userPresets.find((p) => p.id === id) ||
+          BUILTIN_EQ_PRESETS.find((p) => p.id === id);
+        if (!found) {
+          renderPresetSelect();
+          return;
+        }
+        eq.enabled = true;
+        eq.master_gain_db = found.eq.master_gain_db;
+        for (let i = 0; i < 4; i++) {
+          eq.bands[i] = { ...found.eq.bands[i] };
+        }
+        renderPresetSelect();
+        updateVisuals();
+        pushCommit();
+      });
+
+      presetSaveBtn.addEventListener("click", () => {
+        const curName = userPresets.find((p) => p.id === selectedPresetId)?.name || "My EQ Preset";
+        openPromptModal(
+          "Save Global EQ Preset",
+          { label: "Preset name", defaultValue: curName, placeholder: "e.g. Live FRFR, Studio Bright", confirmText: "Save" },
+          async (name) => {
+            const saved = await apiPost<GlobalEqPreset>("/api/io/global-eq/presets/save", {
+              name,
+              eq: JSON.parse(JSON.stringify(eq)),
+            });
+            const existingIdx = userPresets.findIndex((p) => p.id === saved.id);
+            if (existingIdx >= 0) userPresets[existingIdx] = saved;
+            else userPresets.push(saved);
+            state.config.global_eq_presets = JSON.parse(JSON.stringify(userPresets));
+            selectedPresetId = saved.id;
+            renderPresetSelect();
+            showToast(`Saved Global EQ preset "${saved.name}"`, true);
+          },
+        );
+      });
+
+      presetDelBtn.addEventListener("click", () => {
+        const target = userPresets.find((p) => p.id === selectedPresetId);
+        if (!target) return;
+        apiPost("/api/io/global-eq/presets/delete", { id: target.id })
+          .then(() => {
+            userPresets = userPresets.filter((p) => p.id !== target.id);
+            state.config.global_eq_presets = JSON.parse(JSON.stringify(userPresets));
+            selectedPresetId = "";
+            renderPresetSelect();
+            showToast(`Deleted preset "${target.name}"`, true);
+          })
+          .catch(() => {});
+      });
 
       let activeBand: number | null = null;
       const setTextIfNotEditing = (el: HTMLElement, text: string) => {
@@ -1212,7 +1441,9 @@ export function openGlobalEqModal(state: FullStateDto) {
     true,
     "rigbuilder.modalSize.globalEq",
     () => {
+      activeSpectrumSink = null;
       setEqOpenHighlight(false);
+      apiPost("/api/audio/spectrum", { active: false }).catch(() => {});
       if (dirtyUncommitted || wheelCommitTimer !== null) {
         pushCommit();
       }
@@ -1822,5 +2053,203 @@ export function openDiWavModal(state: FullStateDto) {
         });
     },
     false,
+  );
+}
+
+// ---- 8. Bulk Plugin Knob-Mapping Editor Modal ----
+export function openKnobMapModal(
+  slot: number,
+  block: SlotBlock,
+  params: ParameterDescriptor[],
+  onDone?: () => void,
+) {
+  const draftLabels: Record<number, string> = {};
+  for (const [k, v] of Object.entries(block.param_labels || {})) {
+    if (v.trim()) draftLabels[parseInt(k, 10)] = v;
+  }
+  const draftPinned = new Set<number>(block.pinned_params || []);
+  const macroRe = /\b(knob|switch|macro|assign|ctrl|control|button|pedal|exp|footswitch|slider)\b/i;
+  const macroCount = params.filter((p) => macroRe.test(p.name)).length;
+
+  let query = "";
+  let tab: "all" | "pinned" | "renamed" | "macros" =
+    params.length > 20 && macroCount >= 4 ? "macros" : "all";
+
+  openModalShell(
+    `Map Plugin Knobs · ${block.name}`,
+    (body, close) => {
+      const render = () => {
+        const renamedCount = Object.values(draftLabels).filter((v) => v.trim().length > 0).length;
+        const q = query.trim().toLowerCase();
+        const filtered = params.filter((p) => {
+          if (tab === "pinned" && !draftPinned.has(p.index)) return false;
+          if (tab === "renamed" && !(draftLabels[p.index] || "").trim()) return false;
+          if (tab === "macros" && !macroRe.test(p.name)) return false;
+          if (!q) return true;
+          const custom = (draftLabels[p.index] || "").toLowerCase();
+          return (
+            p.name.toLowerCase().includes(q) ||
+            custom.includes(q) ||
+            String(p.index + 1) === q
+          );
+        });
+
+        body.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px;height:100%;min-height:0">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input type="search" class="input-field" id="kmSearch" value="${escapeHtml(query)}" placeholder="Search ${params.length} parameters or custom names…" style="flex:1;min-width:200px" />
+              <div class="seg" id="kmTabs">
+                <button type="button" data-tab="all" class="${tab === "all" ? "active" : ""}">All (${params.length})</button>
+                ${macroCount > 0 ? `<button type="button" data-tab="macros" class="${tab === "macros" ? "active" : ""}">Macros (${macroCount})</button>` : ""}
+                <button type="button" data-tab="pinned" class="${tab === "pinned" ? "active" : ""}">★ Pinned (${draftPinned.size})</button>
+                <button type="button" data-tab="renamed" class="${tab === "renamed" ? "active" : ""}">Renamed (${renamedCount})</button>
+              </div>
+            </div>
+
+            <div class="label-xs" style="opacity:.8">
+              Type custom names (e.g. "Delay Mix", "Reverb Time") and press <strong>Enter</strong> or <strong>Tab</strong> to jump to the next knob. Leave blank to keep the plugin's original name.
+            </div>
+
+            <div class="knob-map-list" id="kmList">
+              ${
+                filtered.length === 0
+                  ? `<div class="label-xs" style="padding:18px;text-align:center">No parameters match this filter.</div>`
+                  : filtered
+                      .map((p) => {
+                        const custom = draftLabels[p.index] || "";
+                        const pinned = draftPinned.has(p.index);
+                        return `
+                          <div class="knob-map-row ${custom ? "renamed" : ""}" data-km-idx="${p.index}">
+                            <button type="button" class="mini-act ${pinned ? "pinned" : ""}" data-km-pin="${p.index}" title="${pinned ? "Unpin" : "Pin to top"}">★</button>
+                            <span class="km-idx">#${p.index + 1}</span>
+                            <span class="km-orig" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+                            <input type="text" class="input-field km-input" data-km-input="${p.index}" maxlength="48"
+                              value="${escapeHtml(custom)}" placeholder="${escapeHtml(p.name)}" />
+                            <button type="button" class="btn km-clear-row" data-km-clear="${p.index}" ${custom ? "" : "disabled"} title="Reset to original name">✕</button>
+                          </div>
+                        `;
+                      })
+                      .join("")
+              }
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--line)">
+              <button type="button" class="btn danger" id="kmClearAll" ${renamedCount === 0 ? "disabled" : ""}>Clear All Custom Names (${renamedCount})</button>
+              <div style="display:flex;gap:8px">
+                <button type="button" class="btn" id="kmCancel">Cancel</button>
+                <button type="button" class="btn primary" id="kmSave">Save Mapping</button>
+              </div>
+            </div>
+          </div>
+        `;
+
+        const searchEl = body.querySelector<HTMLInputElement>("#kmSearch");
+        searchEl?.addEventListener("input", () => {
+          query = searchEl.value;
+          render();
+          const next = body.querySelector<HTMLInputElement>("#kmSearch");
+          if (next) {
+            next.focus();
+            next.setSelectionRange(next.value.length, next.value.length);
+          }
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("#kmTabs button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            tab = btn.dataset.tab as typeof tab;
+            render();
+          });
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-km-pin]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const idx = parseInt(btn.dataset.kmPin!, 10);
+            if (draftPinned.has(idx)) draftPinned.delete(idx);
+            else draftPinned.add(idx);
+            btn.classList.toggle("pinned", draftPinned.has(idx));
+            const pinnedTab = body.querySelector<HTMLButtonElement>('#kmTabs [data-tab="pinned"]');
+            if (pinnedTab) pinnedTab.textContent = `★ Pinned (${draftPinned.size})`;
+          });
+        });
+
+        const inputs = Array.from(body.querySelectorAll<HTMLInputElement>("[data-km-input]"));
+        const refreshCounts = () => {
+          const count = Object.values(draftLabels).filter((v) => v.trim().length > 0).length;
+          const renTab = body.querySelector<HTMLButtonElement>('#kmTabs [data-tab="renamed"]');
+          if (renTab) renTab.textContent = `Renamed (${count})`;
+          const clrAll = body.querySelector<HTMLButtonElement>("#kmClearAll");
+          if (clrAll) {
+            clrAll.disabled = count === 0;
+            clrAll.textContent = `Clear All Custom Names (${count})`;
+          }
+        };
+
+        inputs.forEach((inp, rowPos) => {
+          const idx = parseInt(inp.dataset.kmInput!, 10);
+          inp.addEventListener("input", () => {
+            const v = inp.value;
+            if (v.trim()) draftLabels[idx] = v;
+            else delete draftLabels[idx];
+            const row = inp.closest(".knob-map-row");
+            row?.classList.toggle("renamed", !!v.trim());
+            const clrBtn = row?.querySelector<HTMLButtonElement>("[data-km-clear]");
+            if (clrBtn) clrBtn.disabled = !v.trim();
+            refreshCounts();
+          });
+          inp.addEventListener("keydown", (ke) => {
+            if (ke.key === "Enter") {
+              ke.preventDefault();
+              const nextInp = inputs[rowPos + 1];
+              if (nextInp) {
+                nextInp.focus();
+                nextInp.select();
+              } else {
+                body.querySelector<HTMLButtonElement>("#kmSave")?.click();
+              }
+            }
+          });
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-km-clear]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const idx = parseInt(btn.dataset.kmClear!, 10);
+            delete draftLabels[idx];
+            const row = btn.closest(".knob-map-row");
+            row?.classList.remove("renamed");
+            const inp = row?.querySelector<HTMLInputElement>("[data-km-input]");
+            if (inp) inp.value = "";
+            btn.disabled = true;
+            refreshCounts();
+          });
+        });
+
+        body.querySelector("#kmClearAll")?.addEventListener("click", () => {
+          for (const k of Object.keys(draftLabels)) delete draftLabels[Number(k)];
+          render();
+        });
+
+        body.querySelector("#kmCancel")?.addEventListener("click", close);
+
+        body.querySelector("#kmSave")?.addEventListener("click", async () => {
+          const cleanLabels: Record<string, string> = {};
+          for (const [k, v] of Object.entries(draftLabels)) {
+            const t = v.trim();
+            if (t) cleanLabels[k] = t;
+          }
+          await apiPost("/api/chain/slot/param-labels", {
+            slot,
+            param_labels: cleanLabels,
+            pinned_params: Array.from(draftPinned),
+          });
+          showToast(`Saved knob mapping for ${block.name}`, true);
+          close();
+          onDone?.();
+        });
+      };
+
+      render();
+    },
+    true,
+    "rigbuilder.modalSize.knobMap",
   );
 }

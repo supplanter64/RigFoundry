@@ -73,6 +73,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/strip", post(set_slot_strip))
         .route("/api/chain/slot/pin", post(set_slot_pinned))
         .route("/api/chain/slot/param-label", post(set_slot_param_label))
+        .route("/api/chain/slot/param-labels", post(set_slot_param_labels_bulk))
         .route("/api/chain/slot/preset", post(load_slot_preset))
         .route("/api/chain/slot/file", post(set_slot_file))
         .route("/api/chain/slot/gui", post(open_slot_gui))
@@ -80,6 +81,8 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/io/mix", post(set_mix))
         .route("/api/io/output", post(set_output))
         .route("/api/io/global-eq", post(set_global_eq))
+        .route("/api/io/global-eq/presets/save", post(save_global_eq_preset))
+        .route("/api/io/global-eq/presets/delete", post(delete_global_eq_preset))
         .route("/api/footswitches/save", post(set_footswitches))
         .route("/api/footswitches/trigger", post(trigger_footswitch))
         .route("/api/history/undo", post(undo))
@@ -90,6 +93,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/config", post(set_audio_config))
         .route("/api/audio/stop", post(stop_audio))
         .route("/api/audio/tuner", post(set_tuner))
+        .route("/api/audio/spectrum", post(set_spectrum))
         .route("/api/audio/test-tone", post(set_test_tone))
         .route("/api/audio/di-files", get(get_di_files))
         .route("/api/audio/di-record/start", post(start_di_record))
@@ -382,6 +386,23 @@ async fn set_slot_param_label(State(eng): State<Arc<RigEngine>>, Json(req): Json
 }
 
 #[derive(Deserialize)]
+struct ParamLabelsBulkReq {
+    slot: usize,
+    #[serde(default)]
+    param_labels: std::collections::HashMap<usize, String>,
+    #[serde(default)]
+    pinned_params: Option<Vec<usize>>,
+}
+
+async fn set_slot_param_labels_bulk(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<ParamLabelsBulkReq>,
+) -> ApiResult {
+    eng.set_slot_param_labels_bulk(req.slot, req.param_labels, req.pinned_params)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
 struct PresetReq { slot: usize, preset_number: i32, preset_name: Option<String> }
 
 async fn load_slot_preset(State(eng): State<Arc<RigEngine>>, Json(req): Json<PresetReq>) -> ApiResult {
@@ -430,6 +451,28 @@ async fn set_global_eq(
 ) -> ApiResult {
     let is_live = matches!(q.live.as_deref(), Some("1") | Some("true"));
     eng.set_global_eq_live(cfg, !is_live);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SaveEqPresetReq {
+    name: String,
+    eq: GlobalEqConfig,
+}
+
+async fn save_global_eq_preset(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<SaveEqPresetReq>,
+) -> ApiResult {
+    let preset = eng.save_global_eq_preset(req.name, req.eq)?;
+    Ok(Json(serde_json::to_value(preset)?))
+}
+
+async fn delete_global_eq_preset(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<IdReq>,
+) -> ApiResult {
+    eng.delete_global_eq_preset(&req.id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -489,6 +532,11 @@ struct ActiveReq { active: bool }
 
 async fn set_tuner(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
     eng.set_tuner_active(req.active);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_spectrum(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
+    eng.set_spectrum_active(req.active);
     Ok(Json(json!({ "ok": true })))
 }
 

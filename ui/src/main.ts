@@ -2,7 +2,7 @@ import { apiPost, connectWs, getState, showToast } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, parseLinear, parsePan, parsePercent, parseToggle, type KnobElement } from "./knobs";
-import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openPluginPicker, openPromptModal, openSetlistManagerModal } from "./modals";
+import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
 
@@ -697,7 +697,19 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
     <div class="section-bar">
       <span class="section-title">Parameters (${allParams.length})</span>
-      <div style="display:flex;gap:8px;align-items:center">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        ${
+          allParams.length > 0
+            ? (() => {
+                const customCount = Object.keys(customLabels).length;
+                return `<button type="button" class="btn" id="mapKnobsBtn" style="padding:4px 9px;font-size:11px" title="Bulk rename & pin plugin parameter knobs">${customCount > 0 ? `Map Knobs (${customCount})` : "Map Knobs…"}</button>${
+                  customCount > 0
+                    ? `<button type="button" class="btn" id="clearKnobNamesBtn" style="padding:4px 9px;font-size:11px" title="Reset all custom knob names on this block back to plugin defaults">Reset Names</button>`
+                    : ""
+                }`;
+              })()
+            : ""
+        }
         ${
           allParams.length > 8
             ? `<input type="search" class="input-field" id="paramFilter" value="${escapeHtml(paramQuery)}" placeholder="Filter ${allParams.length} params…" style="padding:4px 9px;font-size:12px;width:180px" />`
@@ -923,6 +935,18 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   el.querySelector("#toggleAllParams")?.addEventListener("click", () => {
     showAllParams = !showAllParams;
     renderBlockEditor(el, s);
+  });
+
+  el.querySelector("#mapKnobsBtn")?.addEventListener("click", () => {
+    openKnobMapModal(slot, block, allParams, () => refresh());
+  });
+
+  el.querySelector("#clearKnobNamesBtn")?.addEventListener("click", () => {
+    block.param_labels = {};
+    renderBlockEditor(el, s);
+    apiPost("/api/chain/slot/param-labels", { slot, param_labels: {} }).then(() =>
+      showToast("Reset custom knob names (Undo to restore)", true),
+    );
   });
 
   el.querySelector("#stripEqBtn")?.addEventListener("click", () => {
@@ -1198,7 +1222,10 @@ connectWs({
       }
     }
   },
-  onTelemetry: (t) => updateTelemetryDom(t),
+  onTelemetry: (t) => {
+    updateTelemetryDom(t);
+    updateGlobalEqSpectrum(t.spectrum_db);
+  },
   onConnectionChange: (c) => {
     wsConnected = c;
     document.getElementById("lanBtn")?.classList.toggle("off", !c);

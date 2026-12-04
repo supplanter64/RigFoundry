@@ -6,12 +6,14 @@ use rig_audio::{
     MidiManager, MidiPortInfo, TestGuitarStyle,
 };
 use rig_core::{
-    AppConfig, FootswitchAssignment, GlobalEqConfig, HistoryEntry, InputConfig, MidiBinding,
-    MidiTarget, MixConfig, OutputConfig, ParameterDescriptor, PluginDescriptor, PluginFormat,
-    PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist, SlotBlock,
-    SlotStrip, Storage, TelemetryFrame, MAX_SLOTS,
+    AppConfig, FootswitchAssignment, GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig,
+    MidiBinding, MidiTarget, MixConfig, OutputConfig, ParameterDescriptor, PluginDescriptor,
+    PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist,
+    SlotBlock, SlotStrip, Storage, TelemetryFrame, MAX_SLOTS,
 };
-use rig_dsp::{compute_eq_curve, DspCommand, SharedProcessor, SlotRole};
+use rig_dsp::{
+    compute_eq_curve, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer, SPECTRUM_FFT_SIZE,
+};
 use rig_plugins::PluginHost;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,6 +113,8 @@ pub struct RigEngine {
     history: Mutex<RigHistory>,
     slot_processors: Mutex<Vec<Option<SharedProcessor>>>,
     tuner_active: AtomicBool,
+    spectrum_active: AtomicBool,
+    spectrum_analyzer: Mutex<SpectrumAnalyzer>,
     active_scene: Mutex<Option<usize>>,
     midi_learn_target: Arc<Mutex<Option<MidiTarget>>>,
     last_midi: Arc<Mutex<Option<MidiEventMsg>>>,
@@ -173,6 +177,8 @@ impl RigEngine {
             history: Mutex::new(RigHistory::new(initial_rig.clone())),
             slot_processors: Mutex::new(vec![None; MAX_SLOTS]),
             tuner_active: AtomicBool::new(false),
+            spectrum_active: AtomicBool::new(false),
+            spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new()),
             active_scene: Mutex::new(None),
             midi_learn_target: Arc::new(Mutex::new(None)),
             last_midi: Arc::new(Mutex::new(None)),
@@ -331,6 +337,14 @@ impl RigEngine {
     pub fn telemetry(&self) -> TelemetryFrame {
         let handle = self.audio.lock().handle.clone();
         let snap = handle.telemetry.snapshot();
+        let sr = handle.sample_rate();
+        let spectrum_db = if self.spectrum_active.load(Ordering::Relaxed) {
+            let mut raw = [0.0_f32; SPECTRUM_FFT_SIZE];
+            handle.telemetry.copy_latest_spectrum_samples(&mut raw);
+            Some(self.spectrum_analyzer.lock().analyze(&raw, sr as f32))
+        } else {
+            None
+        };
         TelemetryFrame {
             input_rms_db: snap.in_rms_db,
             input_peak_db: snap.in_peak_db,
@@ -339,11 +353,12 @@ impl RigEngine {
             gate_open: snap.gate_open,
             cpu_percent: snap.cpu_percent,
             xruns: snap.xruns,
-            sample_rate: handle.sample_rate(),
+            sample_rate: sr,
             buffer_size: handle.buffer_size(),
             latency_ms: handle.latency_ms(),
             audio_running: handle.is_running(),
             tuner: snap.tuner,
+            spectrum_db,
         }
     }
 
@@ -1098,6 +1113,44 @@ impl RigEngine {
         Ok(())
     }
 
+    pub fn set_slot_param_labels_bulk(
+        &self,
+        slot: usize,
+        labels: HashMap<usize, String>,
+        pinned_params: Option<Vec<usize>>,
+    ) -> Result<()> {
+        let mut rig = self.active_rig.lock();
+        if slot >= rig.slots.len() {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let cleaned: HashMap<usize, String> = labels
+            .into_iter()
+            .filter_map(|(idx, s)| {
+                let t: String = s.trim().chars().take(48).collect();
+                if t.is_empty() { None } else { Some((idx, t)) }
+            })
+            .collect();
+        let action_label = if let Some(b) = rig.slots[slot].as_mut() {
+            let cleared = cleaned.is_empty();
+            b.param_labels = cleaned;
+            if let Some(pinned) = pinned_params {
+                b.pinned_params = pinned;
+            }
+            if cleared {
+                "Clear Custom Knob Names".to_string()
+            } else {
+                "Update Knob Mapping".to_string()
+            }
+        } else {
+            return Err(anyhow!("Slot {} is empty", slot + 1));
+        };
+        let snap = rig.clone();
+        drop(rig);
+        self.history.lock().push(action_label, None, snap);
+        self.emit_state_changed();
+        Ok(())
+    }
+
     pub fn load_slot_preset(&self, slot: usize, preset_number: i32, preset_name: Option<String>) -> Result<()> {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
@@ -1239,6 +1292,52 @@ impl RigEngine {
         drop(cfg);
         if persist {
             self.emit_state_changed();
+        }
+    }
+
+    pub fn save_global_eq_preset(&self, name: String, eq: GlobalEqConfig) -> Result<GlobalEqPreset> {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Preset name cannot be empty"));
+        }
+        let mut cfg = self.config.lock();
+        let preset = if let Some(existing) = cfg
+            .global_eq_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
+        {
+            existing.name = trimmed;
+            existing.eq = eq;
+            existing.clone()
+        } else {
+            let p = GlobalEqPreset {
+                id: Uuid::new_v4().to_string(),
+                name: trimmed,
+                eq,
+            };
+            cfg.global_eq_presets.push(p.clone());
+            p
+        };
+        self.storage.save_config(&cfg)?;
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(preset)
+    }
+
+    pub fn delete_global_eq_preset(&self, id: &str) -> Result<()> {
+        let mut cfg = self.config.lock();
+        cfg.global_eq_presets.retain(|p| p.id != id);
+        self.storage.save_config(&cfg)?;
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn set_spectrum_active(&self, active: bool) {
+        self.spectrum_active.store(active, Ordering::Relaxed);
+        self.audio.lock().handle.telemetry.set_spectrum_enabled(active);
+        if !active {
+            self.spectrum_analyzer.lock().reset();
         }
     }
 
@@ -1396,6 +1495,10 @@ impl RigEngine {
         let new_audio = AudioEngine::start(stream_cfg.clone())?;
         new_audio.handle.set_test_style(prev_style);
         new_audio.handle.set_custom_wav(prev_wav);
+        new_audio
+            .handle
+            .telemetry
+            .set_spectrum_enabled(self.spectrum_active.load(Ordering::Relaxed));
         let is_running = new_audio.handle.is_running();
         *self.audio.lock() = new_audio;
         let rig = self.active_rig.lock().clone();

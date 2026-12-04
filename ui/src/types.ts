@@ -115,6 +115,12 @@ export interface GlobalEqConfig {
   bands: EqBand[];
 }
 
+export interface GlobalEqPreset {
+  id: string;
+  name: string;
+  eq: GlobalEqConfig;
+}
+
 export type SceneSlotState = "no_change" | "on" | "off";
 
 export interface FootswitchAssignment {
@@ -219,6 +225,7 @@ export interface AppConfig {
   lan_port: number;
   theme: string;
   global_eq: GlobalEqConfig;
+  global_eq_presets?: GlobalEqPreset[];
   midi_bindings: MidiBinding[];
   last_rig_id: string | null;
   last_setlist_id: string | null;
@@ -259,6 +266,7 @@ export interface TelemetryFrame {
   latency_ms: number;
   audio_running: boolean;
   tuner: TunerReading;
+  spectrum_db?: number[];
 }
 
 export type TestGuitarStyle = "rock" | "country" | "fingerstyle" | "swells" | "slide" | "custom_wav";

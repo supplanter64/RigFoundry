@@ -1,4 +1,5 @@
 use crate::biquad::{Biquad, BiquadMode, SmoothedBiquad};
+use crate::spectrum::SPECTRUM_RING_SIZE;
 use crate::tuner::ChromaticTuner;
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -7,7 +8,7 @@ use rig_core::{
     RoutingTopology, SlotStrip, TunerReading, DEFAULT_SLOTS, MAX_SLOTS,
 };
 use rtrb::Consumer;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -117,6 +118,9 @@ pub struct SharedTelemetry {
     cpu_pct: AtomicU32,
     xruns: AtomicU64,
     tuner: Mutex<TunerReading>,
+    spectrum_enabled: AtomicBool,
+    spectrum_write_pos: AtomicUsize,
+    spectrum_ring: Box<[AtomicU32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +137,10 @@ pub struct TelemetrySnapshot {
 
 impl Default for SharedTelemetry {
     fn default() -> Self {
+        let mut ring = Vec::with_capacity(SPECTRUM_RING_SIZE);
+        for _ in 0..SPECTRUM_RING_SIZE {
+            ring.push(AtomicU32::new(0));
+        }
         Self {
             in_rms: AtomicU32::new((-96.0_f32).to_bits()),
             in_peak: AtomicU32::new((-96.0_f32).to_bits()),
@@ -142,11 +150,45 @@ impl Default for SharedTelemetry {
             cpu_pct: AtomicU32::new(0.0_f32.to_bits()),
             xruns: AtomicU64::new(0),
             tuner: Mutex::new(TunerReading::default()),
+            spectrum_enabled: AtomicBool::new(false),
+            spectrum_write_pos: AtomicUsize::new(0),
+            spectrum_ring: ring.into_boxed_slice(),
         }
     }
 }
 
 impl SharedTelemetry {
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.spectrum_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_spectrum_enabled(&self) -> bool {
+        self.spectrum_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn push_spectrum_block(&self, out_l: &[f32], out_r: &[f32], n: usize) {
+        let mask = SPECTRUM_RING_SIZE - 1;
+        let mut pos = self.spectrum_write_pos.load(Ordering::Relaxed);
+        for i in 0..n {
+            let mono = (out_l[i] + out_r[i]) * 0.5;
+            self.spectrum_ring[pos & mask].store(mono.to_bits(), Ordering::Relaxed);
+            pos = pos.wrapping_add(1);
+        }
+        self.spectrum_write_pos.store(pos, Ordering::Release);
+    }
+
+    /// Copy the latest `dst.len()` mono output samples into `dst` (oldest -> newest).
+    pub fn copy_latest_spectrum_samples(&self, dst: &mut [f32]) {
+        let mask = SPECTRUM_RING_SIZE - 1;
+        let end = self.spectrum_write_pos.load(Ordering::Acquire);
+        let len = dst.len().min(SPECTRUM_RING_SIZE);
+        let start = end.wrapping_sub(len);
+        for (i, slot) in dst.iter_mut().take(len).enumerate() {
+            let bits = self.spectrum_ring[start.wrapping_add(i) & mask].load(Ordering::Relaxed);
+            *slot = f32::from_bits(bits);
+        }
+    }
     pub fn snapshot(&self) -> TelemetrySnapshot {
         TelemetrySnapshot {
             in_rms_db: f32::from_bits(self.in_rms.load(Ordering::Relaxed)),
@@ -700,7 +742,10 @@ impl DspGraph {
             if pk > out_pk { out_pk = pk; }
         }
 
-        // 4. Update lock-free telemetry
+        // 4. Update lock-free telemetry (plus optional post-EQ spectrum tap when EQ dialog is open)
+        if self.telemetry.is_spectrum_enabled() {
+            self.telemetry.push_spectrum_block(out_l, out_r, n);
+        }
         let in_rms_db = lin_to_db((in_sq / (2.0 * n as f32)).sqrt());
         let in_pk_db = lin_to_db(in_pk);
         let out_rms_db = lin_to_db((out_sq / (2.0 * n as f32)).sqrt());

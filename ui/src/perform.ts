@@ -1,6 +1,6 @@
 import { apiPost, connectWs, getState } from "./api/client";
 import { escapeHtml } from "./knobs";
-import { isGlobalEqOpen, openGlobalEqModal } from "./modals";
+import { isGlobalEqOpen, openGlobalEqModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, TelemetryFrame } from "./types";
 
@@ -139,7 +139,10 @@ if ("wakeLock" in navigator) {
 
 connectWs({
   onStateChanged: () => refresh(),
-  onTelemetry: (t) => updateTelemetry(t),
+  onTelemetry: (t) => {
+    updateTelemetry(t);
+    updateGlobalEqSpectrum(t.spectrum_db);
+  },
   onConnectionChange: (c) => {
     wsConnected = c;
     document.getElementById("perfConn")?.classList.toggle("off", !c);
