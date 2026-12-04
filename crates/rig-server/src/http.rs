@@ -220,10 +220,15 @@ async fn new_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<NameReq>) ->
 }
 
 #[derive(Deserialize)]
-struct RenameReq { id: String, name: String }
+struct RenameReq {
+    id: String,
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+}
 
 async fn rename_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<RenameReq>) -> ApiResult {
-    eng.rename_rig(&req.id, req.name)?;
+    eng.rename_rig(&req.id, req.name, req.color)?;
     Ok(Json(json!({ "ok": true })))
 }
 

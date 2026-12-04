@@ -1032,16 +1032,26 @@ impl RigEngine {
         Ok(rig)
     }
 
-    pub fn rename_rig(&self, id: &str, name: String) -> Result<()> {
+    pub fn rename_rig(&self, id: &str, name: String, color: Option<String>) -> Result<()> {
         let clean = name.trim();
         if clean.is_empty() {
             return Err(anyhow!("Name cannot be empty"));
         }
+        let clean_color = color.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         let mut rig = self.storage.load_rig(id)?;
         rig.name = clean.to_string();
+        if let Some(ref c) = clean_color {
+            rig.color = c.clone();
+        }
         self.storage.save_rig(&mut rig)?;
-        if self.active_rig.lock().id == id {
-            self.active_rig.lock().name = clean.to_string();
+        {
+            let mut active = self.active_rig.lock();
+            if active.id == id {
+                active.name = clean.to_string();
+                if let Some(ref c) = clean_color {
+                    active.color = c.clone();
+                }
+            }
         }
         *self.rigs.lock() = self.storage.list_rigs()?;
         self.emit_state_changed();

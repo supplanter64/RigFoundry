@@ -2,11 +2,9 @@ import { apiPost, connectWs, getState, showToast } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, parseLinear, parsePan, parsePercent, parseToggle, type KnobElement } from "./knobs";
-import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
+import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
-
-const RIG_COLORS = ["#3ddc97", "#3b82f6", "#f59e0b", "#ef4444", "#ec4899", "#a855f7", "#06b6d4", "#84cc16"];
 
 let state: FullStateDto | null = null;
 let selected: ChainSelection = { kind: "slot", slot: 0 };
@@ -14,7 +12,7 @@ let ctrlMode: "auto" | "knobs" | "sliders" = "auto";
 let paramQuery = "";
 let showAllParams = false;
 let drawerOpen = false;
-let openPop: null | "color" | "history" | "rigMenu" | "tempo" | "lan" = null;
+let openPop: null | "history" | "rigMenu" | "tempo" | "lan" = null;
 let wsConnected = false;
 let tapTimes: number[] = [];
 const tuner = new TunerOverlay();
@@ -161,20 +159,11 @@ function render() {
     <header class="topbar">
       <div class="rig-head">
         <button type="button" class="step-btn" id="prevRig" title="Previous rig (←)">‹</button>
-        <div class="pop-wrap">
-          <button type="button" class="color-dot-btn" id="colorBtn" title="Rig color tag">
-            <span class="color-dot" style="background:${escapeHtml(rig.color)};color:${escapeHtml(rig.color)}"></span>
-          </button>
-          <div class="popover left" id="colorPop" ${openPop === "color" ? "" : "hidden"} style="min-width:190px">
-            <div class="label-xs" style="margin-bottom:8px">Rig Color</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              ${RIG_COLORS.map((c) => `<button type="button" data-pick-color="${c}" style="width:24px;height:24px;border-radius:50%;border:2px solid ${c === rig.color ? "#fff" : "transparent"};background:${c};cursor:pointer"></button>`).join("")}
-            </div>
-          </div>
-        </div>
-
-        <button type="button" class="rig-pick" id="openDrawer" title="Open Rigs & Setlists">
-          <span class="label-xs">${escapeHtml(activeSetlist ? activeSetlist.name : "All Rigs")}</span>
+        <button type="button" class="rig-pick" id="openDrawer" style="--rig-c:${escapeHtml(rig.color)}" title="Click: Open Rigs &amp; Setlists · Double-click or Hold: Rename &amp; Color">
+          <span class="rig-pick-meta">
+            <span class="color-dot" style="width:10px;height:10px;background:${escapeHtml(rig.color)};color:${escapeHtml(rig.color)};flex:none"></span>
+            <span class="label-xs">${escapeHtml(activeSetlist ? activeSetlist.name : "All Rigs")}</span>
+          </span>
           <h1>${escapeHtml(rig.name)}</h1>
         </button>
         <button type="button" class="step-btn" id="nextRig" title="Next rig (→)">›</button>
@@ -411,7 +400,7 @@ function renderDrawerHtml(s: FullStateDto): string {
       <ol class="rig-list" id="rigListEl">
         ${rigList
           .map(
-            (r) => `<li class="rig-row ${r.id === s.rig.id ? "current" : ""}" data-rig-id="${r.id}">
+            (r) => `<li class="rig-row ${r.id === s.rig.id ? "current" : ""}" data-rig-id="${r.id}" style="--rig-c:${escapeHtml(r.color)}">
               <span class="color-dot" style="background:${escapeHtml(r.color)};color:${escapeHtml(r.color)}"></span>
               <div style="flex:1;min-width:0">
                 <div style="font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)}</div>
@@ -989,21 +978,81 @@ function wireHeaderEvents(s: FullStateDto) {
       });
   };
 
+  const openRigRename = () => {
+    openPop = null;
+    openRenameRigModal(s.rig.name, s.rig.color, (name, color) =>
+      apiPost("/api/rigs/rename", { id: s.rig.id, name, color }).then(() => undefined),
+    );
+  };
+
   document.getElementById("prevRig")?.addEventListener("click", () => triggerRigSwitch("/api/rigs/step", { delta: -1 }));
   document.getElementById("nextRig")?.addEventListener("click", () => triggerRigSwitch("/api/rigs/step", { delta: 1 }));
-  document.getElementById("openDrawer")?.addEventListener("click", () => { drawerOpen = true; openPop = null; render(); });
-  document.getElementById("colorBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("color"); });
+
+  // Single click opens Rigs & Setlists drawer; double-click or press-and-hold opens Rename & Color dialog
+  const openDrawerBtn = document.getElementById("openDrawer");
+  if (openDrawerBtn) {
+    let clickTimer: number | null = null;
+    let holdTimer: number | null = null;
+    let holdTriggered = false;
+    let startX = 0;
+    let startY = 0;
+
+    const clearHold = () => {
+      if (holdTimer !== null) {
+        window.clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+    };
+
+    openDrawerBtn.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      holdTriggered = false;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      clearHold();
+      holdTimer = window.setTimeout(() => {
+        holdTimer = null;
+        holdTriggered = true;
+        if (clickTimer !== null) {
+          window.clearTimeout(clickTimer);
+          clickTimer = null;
+        }
+        openRigRename();
+      }, 450);
+    });
+    openDrawerBtn.addEventListener("pointermove", (ev) => {
+      if (holdTimer !== null && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 8) {
+        clearHold();
+      }
+    });
+    openDrawerBtn.addEventListener("pointerup", clearHold);
+    openDrawerBtn.addEventListener("pointercancel", clearHold);
+    openDrawerBtn.addEventListener("pointerleave", clearHold);
+
+    openDrawerBtn.addEventListener("click", () => {
+      if (holdTriggered) {
+        holdTriggered = false;
+        return;
+      }
+      if (clickTimer !== null) {
+        window.clearTimeout(clickTimer);
+        clickTimer = null;
+        openRigRename();
+        return;
+      }
+      clickTimer = window.setTimeout(() => {
+        clickTimer = null;
+        drawerOpen = true;
+        openPop = null;
+        render();
+      }, 220);
+    });
+  }
+
   document.getElementById("histBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("history"); });
   document.getElementById("rigMenuBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("rigMenu"); });
   document.getElementById("tempoBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("tempo"); });
   document.getElementById("lanBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("lan"); });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-pick-color]").forEach((b) => {
-    b.addEventListener("click", () => {
-      openPop = null;
-      apiPost("/api/rigs/color", { color: b.dataset.pickColor! });
-    });
-  });
 
   document.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((b) => {
     b.addEventListener("click", () => {
@@ -1036,11 +1085,7 @@ function wireHeaderEvents(s: FullStateDto) {
   document.getElementById("actRenameRig")?.addEventListener("click", () => {
     openPop = null;
     render();
-    openPromptModal(
-      "Rename Rig",
-      { label: "Rig name", defaultValue: s.rig.name, confirmText: "Rename" },
-      (name) => apiPost("/api/rigs/rename", { id: s.rig.id, name }).then(() => undefined),
-    );
+    openRigRename();
   });
   document.getElementById("actExportRig")?.addEventListener("click", () => {
     openPop = null;

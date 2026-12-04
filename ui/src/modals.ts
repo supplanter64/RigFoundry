@@ -172,6 +172,85 @@ export function openPromptModal(
   );
 }
 
+const RIG_COLOR_SWATCHES: [string, string][] = [
+  ["#3ddc97", "Mint"],
+  ["#3b82f6", "Blue"],
+  ["#f59e0b", "Amber"],
+  ["#ef4444", "Red"],
+  ["#ec4899", "Pink"],
+  ["#a855f7", "Purple"],
+  ["#06b6d4", "Cyan"],
+  ["#84cc16", "Lime"],
+];
+
+export function openRenameRigModal(
+  currentName: string,
+  currentColor: string,
+  onSubmit: (name: string, color: string) => void | Promise<void>,
+) {
+  let chosenColor = currentColor || "#3ddc97";
+  openModalShell(
+    "Rename Rig",
+    (body, close) => {
+      body.innerHTML = `
+        <form id="renameRigForm" style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <span class="label-xs">Rig Name</span>
+            <input type="text" class="input-field" id="renameRigInput" value="${escapeHtml(currentName)}" autocomplete="off"
+              style="border-color:color-mix(in srgb, ${escapeHtml(chosenColor)} 65%, var(--line))" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <span class="label-xs">Rig Color</span>
+            <div class="rig-color-swatches" id="renameColorRow">
+              ${RIG_COLOR_SWATCHES.map(
+                ([hex, lbl]) => `
+                  <button type="button" class="rig-color-swatch ${chosenColor.toLowerCase() === hex ? "selected" : ""}"
+                    data-swatch="${hex}" title="${lbl}" style="--sw:${hex}">
+                    <span class="color-dot" style="width:16px;height:16px;background:${hex};color:${hex}"></span>
+                  </button>`,
+              ).join("")}
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+            <button type="button" class="btn" data-cancel>Cancel</button>
+            <button type="submit" class="btn primary">Save</button>
+          </div>
+        </form>
+      `;
+
+      const input = body.querySelector("#renameRigInput") as HTMLInputElement;
+      const form = body.querySelector("#renameRigForm") as HTMLFormElement;
+      const swatches = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-swatch]"));
+
+      swatches.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          chosenColor = btn.dataset.swatch!;
+          swatches.forEach((s) => s.classList.toggle("selected", s === btn));
+          input.style.borderColor = `color-mix(in srgb, ${chosenColor} 65%, var(--line))`;
+        });
+      });
+
+      body.querySelector("[data-cancel]")?.addEventListener("click", close);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") close();
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = input.value.trim();
+        if (!val) return;
+        close();
+        await onSubmit(val, chosenColor);
+      });
+
+      requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
+    },
+    false,
+  );
+}
+
 export function openConfirmModal(
   title: string,
   message: string,

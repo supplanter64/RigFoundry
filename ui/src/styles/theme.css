@@ -81,21 +81,41 @@ header.topbar {
 }
 .step-btn:hover { background: var(--btn-hover); border-color: #545b68; }
 
-.color-dot-btn {
-  width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--btn-line);
-  background: var(--btn); display: grid; place-items: center; cursor: pointer;
-}
 .color-dot { width: 14px; height: 14px; border-radius: 50%; display: block; box-shadow: 0 0 8px currentColor; }
 
 .rig-pick {
+  --rig-c: var(--accent);
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
-  min-width: 190px; max-width: 38vw; background: transparent; border: 1px solid transparent;
-  border-radius: 8px; padding: 3px 10px; color: inherit; cursor: pointer; text-align: left;
+  min-width: 190px; max-width: 38vw;
+  background: color-mix(in srgb, var(--rig-c) 11%, var(--panel-2));
+  border: 1.5px solid color-mix(in srgb, var(--rig-c) 55%, var(--line));
+  border-radius: 9px; padding: 4px 12px; color: inherit; cursor: pointer; text-align: left;
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+  user-select: none;
 }
-.rig-pick:hover { border-color: var(--btn-line); background: var(--panel-2); }
+.rig-pick:hover {
+  border-color: var(--rig-c);
+  background: color-mix(in srgb, var(--rig-c) 16%, var(--panel-2));
+  box-shadow: 0 0 16px color-mix(in srgb, var(--rig-c) 18%, transparent);
+}
+.rig-pick-meta { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
 .rig-pick h1 {
   margin: 0; font-size: 20px; font-weight: 700; letter-spacing: .01em;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+}
+.rig-color-swatches { display: flex; gap: 8px; flex-wrap: wrap; }
+.rig-color-swatch {
+  --sw: var(--accent);
+  width: 34px; height: 34px; border-radius: 9px;
+  border: 2px solid var(--line); background: var(--panel-2);
+  display: grid; place-items: center; cursor: pointer;
+  transition: border-color 120ms ease, transform 100ms ease, background 120ms ease;
+}
+.rig-color-swatch:hover { border-color: var(--sw); transform: scale(1.06); }
+.rig-color-swatch.selected {
+  border-color: var(--sw);
+  background: color-mix(in srgb, var(--sw) 18%, var(--panel-2));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--sw) 35%, transparent);
 }
 .label-xs { font-size: 10px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); font-weight: 600; }
 .dirty-badge { color: var(--warn); font-size: 12px; font-weight: 600; }
@@ -442,7 +462,10 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   background: var(--panel-2); border: 1px solid transparent; cursor: pointer;
 }
 .rig-row:hover { border-color: var(--btn-line); }
-.rig-row.current { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel-2)); }
+.rig-row.current {
+  border-color: var(--rig-c, var(--accent));
+  background: color-mix(in srgb, var(--rig-c, var(--accent)) 11%, var(--panel-2));
+}
 
 .modal-backdrop {
   position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 70;
