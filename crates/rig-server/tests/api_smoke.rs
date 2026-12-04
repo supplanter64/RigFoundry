@@ -111,6 +111,42 @@ fn test_engine_rig_lifecycle_and_scenes() {
     engine.set_spectrum_active(false);
     assert!(engine.telemetry().spectrum_db.is_none());
 
+    // Deleting a slot shifts blocks, runtimes, footswitches, scenes, and expression pedals,
+    // supports shrinking down to 1 slot, refuses deleting the last slot, and restores via Undo.
+    engine.load_plugin_into_slot(2, "builtin:nam", None).unwrap();
+    let mut fs_bank = engine.full_state().rig.footswitches;
+    fs_bank[0].mode = "stomp".into();
+    fs_bank[0].target_slot = Some(2);
+    let mut exp_list = engine.full_state().rig.expression_pedals;
+    exp_list[0].target_slot = Some(2);
+    engine.set_footswitches_and_pedals(fs_bank, Some(exp_list));
+
+    let before_count = engine.full_state().rig.slots.len();
+    let after_del = engine.delete_slot(1).unwrap();
+    assert_eq!(after_del, before_count - 1);
+    let st = engine.full_state();
+    assert_eq!(st.rig.slots.len(), before_count - 1);
+    assert_eq!(st.rig.slots[1].as_ref().unwrap().plugin_uid, "builtin:nam");
+    assert!(st.slot_runtimes[1].is_some());
+    assert_eq!(st.rig.footswitches[0].target_slot, Some(1));
+    assert_eq!(st.rig.expression_pedals[0].target_slot, Some(1));
+
+    // Delete the occupied slot at index 1 and restore it with Undo
+    engine.delete_slot(1).unwrap();
+    assert_eq!(engine.full_state().rig.slots.len(), before_count - 2);
+    assert_eq!(engine.full_state().rig.footswitches[0].target_slot, None);
+    engine.undo();
+    assert_eq!(engine.full_state().rig.slots.len(), before_count - 1);
+    assert_eq!(engine.full_state().rig.slots[1].as_ref().unwrap().plugin_uid, "builtin:nam");
+
+    // Shrink all the way down to 1 slot, then verify removing the last slot returns an error
+    while engine.full_state().rig.slots.len() > 1 {
+        let last = engine.full_state().rig.slots.len() - 1;
+        engine.delete_slot(last).unwrap();
+    }
+    assert_eq!(engine.full_state().rig.slots.len(), 1);
+    assert!(engine.delete_slot(0).is_err());
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

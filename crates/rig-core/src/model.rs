@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub const MIN_SLOTS: usize = 1;
 pub const DEFAULT_SLOTS: usize = 12;
 pub const MAX_SLOTS: usize = 32;
 
@@ -603,8 +604,8 @@ impl Rig {
 
     /// Ensure invariants (slot count, 1..=10 footswitches, 0..=2 expression pedals).
     pub fn normalize(&mut self) {
-        if self.slots.len() < DEFAULT_SLOTS {
-            self.slots.resize(DEFAULT_SLOTS, None);
+        if self.slots.len() < MIN_SLOTS {
+            self.slots.resize(MIN_SLOTS, None);
         } else if self.slots.len() > MAX_SLOTS {
             self.slots.truncate(MAX_SLOTS);
         }

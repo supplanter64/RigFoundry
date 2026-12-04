@@ -68,6 +68,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/move", post(move_slot))
         .route("/api/chain/slot/lane", post(set_slot_lane))
         .route("/api/chain/slot/add", post(add_slot))
+        .route("/api/chain/slot/delete", post(delete_slot))
         .route("/api/chain/slot/bypass", post(set_slot_bypass))
         .route("/api/chain/slot/param", post(set_slot_param))
         .route("/api/chain/slot/strip", post(set_slot_strip))
@@ -350,6 +351,11 @@ struct AddSlotReq {
 async fn add_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<AddSlotReq>) -> ApiResult {
     let idx = eng.add_slot(req.lane, req.insert_at)?;
     Ok(Json(json!({ "ok": true, "slot": idx })))
+}
+
+async fn delete_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {
+    let slot_count = eng.delete_slot(req.slot)?;
+    Ok(Json(json!({ "ok": true, "slot_count": slot_count })))
 }
 
 #[derive(Deserialize)]

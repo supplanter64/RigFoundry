@@ -235,6 +235,43 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   transform: translate(-50%, -50%) scale(1.28);
   border-color: var(--accent); color: var(--accent); background: var(--panel-2);
 }
+.c-empty-wrap {
+  width: 34px; height: 34px; display: grid; place-items: center;
+}
+.c-empty-btn {
+  width: 22px; height: 22px; border-radius: 50%; background: var(--panel); border: 1.5px solid #4d5460;
+  color: var(--muted); font-size: 13px; line-height: 1; display: grid; place-items: center; cursor: pointer;
+  padding: 0; transition: transform .12s, border-color .12s, color .12s, background .12s;
+}
+.c-empty-btn.lane-b { border-color: rgba(56, 189, 248, .55); color: #38bdf8; }
+.c-empty-wrap:hover .c-empty-btn, .c-empty-btn.selected, .c-empty-wrap.drag-over .c-empty-btn {
+  transform: scale(1.24);
+  border-color: var(--accent); color: var(--accent); background: var(--panel-2);
+}
+.c-empty-del {
+  position: absolute; top: -2px; right: -2px;
+  width: 15px; height: 15px; border-radius: 50%; padding: 0;
+  display: grid; place-items: center; cursor: pointer;
+  background: var(--panel-2); border: 1px solid var(--btn-line); color: var(--muted);
+  font-size: 11px; line-height: 1; font-weight: 700;
+  opacity: 0; pointer-events: none;
+  transition: opacity .12s, border-color .12s, color .12s, background .12s, transform .12s;
+}
+.c-empty-wrap:hover .c-empty-del,
+.c-empty-wrap.selected .c-empty-del,
+.c-empty-del:focus-visible {
+  opacity: 0.92; pointer-events: auto;
+}
+.c-empty-del:hover {
+  opacity: 1; color: #fff; background: var(--danger); border-color: var(--danger);
+  transform: scale(1.12);
+}
+@media (hover: none), (pointer: coarse) {
+  .c-empty-del {
+    width: 17px; height: 17px; top: -4px; right: -4px;
+    opacity: 0.85; pointer-events: auto;
+  }
+}
 
 .c-block {
   width: 56px; height: 56px; cursor: pointer; --cat: #3ddc97;

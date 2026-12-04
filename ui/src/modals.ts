@@ -283,6 +283,7 @@ export async function openPluginPicker(
   onLoaded: () => void,
   lane = 0,
   recentUids: string[] = [],
+  opts?: { onDeleteSlot?: () => void },
 ) {
   let catalog: PluginDescriptor[] = [];
   try {
@@ -311,6 +312,7 @@ export async function openPluginPicker(
         </div>
         <input type="search" class="input-field" data-q placeholder="Search plugins, amps, delays, manufacturers…" style="flex:1;min-width:200px" />
         <button type="button" class="btn" data-rescan>↻ Rescan AU / VST3</button>
+        ${opts?.onDeleteSlot ? `<button type="button" class="btn danger" data-del-slot title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap" data-cats></div>
       <div class="label-xs" data-count></div>
@@ -322,6 +324,10 @@ export async function openPluginPicker(
     const countEl = body.querySelector("[data-count]") as HTMLElement;
     const qInput = body.querySelector("[data-q]") as HTMLInputElement;
     const rescanBtn = body.querySelector("[data-rescan]") as HTMLButtonElement;
+    body.querySelector("[data-del-slot]")?.addEventListener("click", () => {
+      close();
+      opts?.onDeleteSlot?.();
+    });
 
     const allCats: ("all" | PluginCategory)[] = [
       "all", "amp", "cab", "distortion", "dynamics", "eq", "modulation", "delay", "reverb", "pitch", "utility", "other",

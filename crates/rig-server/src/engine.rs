@@ -10,7 +10,7 @@ use rig_core::{
     HistoryEntry, InputConfig, MidiBinding, MidiTarget, MixConfig, OutputConfig,
     ParameterDescriptor, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
     RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame,
-    MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS,
+    MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
 };
 use rig_dsp::{
     compute_eq_curve, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer, SPECTRUM_FFT_SIZE,
@@ -1376,10 +1376,14 @@ impl RigEngine {
         let idx = if let Some(pos) = insert_at {
             let p = pos.min(rig.slots.len());
             rig.slots.insert(p, None);
-            // Shift processors to stay aligned with inserted empty slot
+            Self::remap_rig_slot_indices_on_insert(&mut rig, p);
+            // Shift processors & metadata to stay aligned with inserted empty slot
             let mut procs = self.slot_processors.lock();
+            let mut metas = self.slot_meta.lock();
             procs.insert(p, None);
             procs.truncate(MAX_SLOTS);
+            metas.insert(p, None);
+            metas.truncate(MAX_SLOTS);
             p
         } else {
             rig.slots.push(None);
@@ -1396,12 +1400,117 @@ impl RigEngine {
         Ok(idx)
     }
 
+    pub fn delete_slot(&self, slot: usize) -> Result<usize> {
+        let (snap, removed_block, removed_entry) = {
+            let mut rig = self.active_rig.lock();
+            if rig.slots.len() <= MIN_SLOTS {
+                return Err(anyhow!("Cannot remove the last slot"));
+            }
+            if slot >= rig.slots.len() {
+                return Err(anyhow!("Slot out of range"));
+            }
+            let removed_block = rig.slots.remove(slot);
+            Self::remap_rig_slot_indices_on_delete(&mut rig, slot);
+
+            let removed_entry = {
+                let mut procs = self.slot_processors.lock();
+                let mut metas = self.slot_meta.lock();
+                let p = if slot < procs.len() { procs.remove(slot) } else { None };
+                while procs.len() < MAX_SLOTS {
+                    procs.push(None);
+                }
+                let m = if slot < metas.len() { metas.remove(slot) } else { None };
+                while metas.len() < MAX_SLOTS {
+                    metas.push(None);
+                }
+                (p, m)
+            };
+
+            let snap = rig.clone();
+            (snap, removed_block, removed_entry)
+        };
+
+        self.sync_slot_layout_to_dsp(&snap);
+
+        if let Some(prev) = removed_entry.0 {
+            self.close_gui_if_open(&prev);
+            if let Some(old_m) = removed_entry.1 {
+                self.park_warm_plugin(old_m, prev);
+            }
+        }
+
+        let count = snap.slots.len();
+        let label = match removed_block {
+            Some(b) => format!("Delete Slot {} ({}) ({} total)", slot + 1, b.name, count),
+            None => format!("Delete Slot {} ({} total)", slot + 1, count),
+        };
+        self.history.lock().push(label, None, snap);
+        self.emit_state_changed();
+        Ok(count)
+    }
+
+    fn remap_rig_slot_indices_on_insert(rig: &mut Rig, insert_at: usize) {
+        for fs in &mut rig.footswitches {
+            if let Some(s) = fs.target_slot.as_mut() {
+                if *s >= insert_at {
+                    *s += 1;
+                }
+            }
+            if !fs.scene_slots.is_empty() {
+                fs.scene_slots = fs
+                    .scene_slots
+                    .drain()
+                    .map(|(k, v)| (if k >= insert_at { k + 1 } else { k }, v))
+                    .collect();
+            }
+        }
+        for ep in &mut rig.expression_pedals {
+            if let Some(s) = ep.target_slot.as_mut() {
+                if *s >= insert_at {
+                    *s += 1;
+                }
+            }
+        }
+    }
+
+    fn remap_rig_slot_indices_on_delete(rig: &mut Rig, deleted: usize) {
+        for fs in &mut rig.footswitches {
+            fs.target_slot = match fs.target_slot {
+                Some(s) if s == deleted => None,
+                Some(s) if s > deleted => Some(s - 1),
+                other => other,
+            };
+            if !fs.scene_slots.is_empty() {
+                fs.scene_slots = fs
+                    .scene_slots
+                    .drain()
+                    .filter_map(|(k, v)| {
+                        if k == deleted {
+                            None
+                        } else if k > deleted {
+                            Some((k - 1, v))
+                        } else {
+                            Some((k, v))
+                        }
+                    })
+                    .collect();
+            }
+        }
+        for ep in &mut rig.expression_pedals {
+            ep.target_slot = match ep.target_slot {
+                Some(s) if s == deleted => None,
+                Some(s) if s > deleted => Some(s - 1),
+                other => other,
+            };
+        }
+    }
+
     fn sync_slot_layout_to_dsp(&self, rig: &Rig) {
         let handle = self.audio.lock().handle.clone();
         handle.send(DspCommand::SetSlotCount(rig.slots.len()));
         let procs = self.slot_processors.lock();
-        for slot_idx in 0..rig.slots.len().min(MAX_SLOTS) {
-            if let (Some(block), Some(shared)) = (rig.slots[slot_idx].as_ref(), procs[slot_idx].as_ref()) {
+        for slot_idx in 0..MAX_SLOTS {
+            if let (Some(Some(block)), Some(shared)) = (rig.slots.get(slot_idx), procs[slot_idx].as_ref()) {
                 let mut routing_params = [0.0_f32; 5];
                 for (&k, &v) in &block.params {
                     if k < 5 { routing_params[k] = v; }

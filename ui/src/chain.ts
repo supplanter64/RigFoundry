@@ -15,6 +15,7 @@ export interface ChainCallbacks {
   onEmptySlotClick: (slot: number, lane: number) => void;
   onInsertInSplit?: (insertAt: number, lane: number) => void;
   onAddSlot: () => void;
+  onDeleteSlot: (slot: number) => void;
 }
 
 // Track last click across DOM re-renders so double-click to bypass ALWAYS works cleanly.
@@ -224,6 +225,39 @@ export function renderSignalChain(
     const isSel = selected.kind === "slot" && slotIdx >= 0 && selected.slot === slotIdx;
 
     if (!block) {
+      if (slotIdx >= 0 && slots.length > 1) {
+        const wrap = document.createElement("div");
+        wrap.className = `c-node c-empty-wrap${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;
+        wrap.dataset.slotIndex = String(slotIdx);
+        wrap.dataset.lane = String(node.lane);
+        wrap.style.left = `${node.x}px`;
+        wrap.style.top = `${node.y}px`;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `c-empty-btn${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;
+        btn.title = `Slot ${slotIdx + 1} (${node.lane === 1 ? "Path B" : "Path A"}) — Click to add block or drop here`;
+        btn.textContent = "+";
+        btn.addEventListener("click", () => cb.onEmptySlotClick(slotIdx, node.lane));
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "c-empty-del";
+        delBtn.title = `Remove Slot ${slotIdx + 1}`;
+        delBtn.setAttribute("aria-label", `Remove Slot ${slotIdx + 1}`);
+        delBtn.textContent = "×";
+        delBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          cb.onDeleteSlot(slotIdx);
+        });
+
+        wrap.appendChild(btn);
+        wrap.appendChild(delBtn);
+        stage.appendChild(wrap);
+        continue;
+      }
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `c-node c-empty${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;

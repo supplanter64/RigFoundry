@@ -5,7 +5,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use rig_core::{
     GlobalEqConfig, InputConfig, MixConfig, OutputConfig, ParameterDescriptor, PluginPresetInfo,
-    RoutingTopology, SlotStrip, TunerReading, DEFAULT_SLOTS, MAX_SLOTS,
+    RoutingTopology, SlotStrip, TunerReading, DEFAULT_SLOTS, MAX_SLOTS, MIN_SLOTS,
 };
 use rtrb::Consumer;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -415,7 +415,7 @@ impl DspGraph {
                     }
                 }
                 DspCommand::SetSlotCount(count) => {
-                    self.active_slots = count.clamp(DEFAULT_SLOTS, MAX_SLOTS);
+                    self.active_slots = count.clamp(MIN_SLOTS, MAX_SLOTS);
                 }
                 DspCommand::SetSlotParam { slot, param_index, value } => {
                     if let Some(s) = self.slots.get_mut(slot) {

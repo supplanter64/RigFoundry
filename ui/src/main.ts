@@ -160,6 +160,22 @@ const sendIoThrottled = makeThrottle((endpoint: string, payload: unknown) => {
   apiPost(endpoint, payload).catch(() => {});
 }, 25);
 
+async function deleteSlot(slot: number) {
+  if (!state || state.rig.slots.length <= 1) return;
+  try {
+    const res = await apiPost<{ ok: boolean; slot_count: number }>("/api/chain/slot/delete", { slot });
+    if (selected.kind === "slot") {
+      if (selected.slot >= res.slot_count) {
+        selected = { kind: "slot", slot: Math.max(0, res.slot_count - 1) };
+      } else if (selected.slot > slot) {
+        selected = { kind: "slot", slot: selected.slot - 1 };
+      }
+    }
+  } catch {
+    // apiPost already shows a toast on error
+  }
+}
+
 function render() {
   if (!state) return;
   const s = state;
@@ -373,15 +389,22 @@ function render() {
     },
     onEmptySlotClick: (slot, lane) => {
       selected = { kind: "slot", slot };
-      openPluginPicker(slot, () => refresh(), lane, s.config.recent_plugins || []);
+      openPluginPicker(slot, () => refresh(), lane, s.config.recent_plugins || [], {
+        onDeleteSlot: s.rig.slots.length > 1 ? () => deleteSlot(slot) : undefined,
+      });
     },
     onInsertInSplit: async (insertAt, lane) => {
       const res = await apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/add", { insert_at: insertAt, lane });
       selected = { kind: "slot", slot: res.slot };
-      openPluginPicker(res.slot, () => refresh(), lane, s.config.recent_plugins || []);
+      openPluginPicker(res.slot, () => refresh(), lane, s.config.recent_plugins || [], {
+        onDeleteSlot: () => deleteSlot(res.slot),
+      });
     },
     onAddSlot: () => {
       apiPost("/api/chain/slot/add", {});
+    },
+    onDeleteSlot: (slot) => {
+      deleteSlot(slot);
     },
   });
 
@@ -589,6 +612,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   }
 
   // Slot selected
+  if (selected.slot >= rig.slots.length) {
+    selected = { kind: "slot", slot: Math.max(0, rig.slots.length - 1) };
+  }
   const slot = selected.slot;
   const block = rig.slots[slot];
   const rt = s.slot_runtimes[slot];
@@ -597,10 +623,18 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     el.innerHTML = `
       <div class="empty-cta">
         <div class="label-xs">Slot ${slot + 1} is empty</div>
-        <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+          <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
+          ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteEmptySlotBtn" title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
+        </div>
       </div>
     `;
-    el.querySelector("#addSlotBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), 0, s.config.recent_plugins || []));
+    el.querySelector("#addSlotBtn")?.addEventListener("click", () =>
+      openPluginPicker(slot, () => refresh(), 0, s.config.recent_plugins || [], {
+        onDeleteSlot: rig.slots.length > 1 ? () => deleteSlot(slot) : undefined,
+      }),
+    );
+    el.querySelector("#deleteEmptySlotBtn")?.addEventListener("click", () => deleteSlot(slot));
     return;
   }
 
@@ -665,7 +699,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         <button type="button" class="btn" id="moveLeftBtn" ${slot === 0 ? "disabled" : ""} title="Move block left">‹</button>
         <button type="button" class="btn" id="moveRightBtn" ${slot >= maxSlotIdx ? "disabled" : ""} title="Move block right">›</button>
         <button type="button" class="btn" id="changeBlockBtn">Change Plugin</button>
-        <button type="button" class="btn danger" id="removeBlockBtn">Remove</button>
+        <button type="button" class="btn danger" id="removeBlockBtn" title="Clear plugin from this slot (keep empty slot)">Clear</button>
+        ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteSlotBtn" title="Remove this slot and its block from the chain">Remove Slot</button>` : ""}
         <button type="button" class="btn on-btn ${block.enabled ? "is-on" : "is-off"}" id="toggleSlotBtn">${block.enabled ? "On" : "Bypassed"}</button>
       </div>
     </div>
@@ -946,6 +981,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   });
   el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane, s.config.recent_plugins || []));
   el.querySelector("#removeBlockBtn")?.addEventListener("click", () => apiPost("/api/chain/slot/remove", { slot }));
+  el.querySelector("#deleteSlotBtn")?.addEventListener("click", () => deleteSlot(slot));
   el.querySelector("#toggleSlotBtn")?.addEventListener("click", () => {
     const nextEnabled = !block.enabled;
     block.enabled = nextEnabled;
