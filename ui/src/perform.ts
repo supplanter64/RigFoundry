@@ -1,11 +1,12 @@
 import { apiPost, connectWs, getState } from "./api/client";
 import { escapeHtml } from "./knobs";
-import { isGlobalEqOpen, openGlobalEqModal, updateGlobalEqSpectrum } from "./modals";
+import { isGlobalEqOpen, openAssignModal, openGlobalEqModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
-import type { FullStateDto, TelemetryFrame } from "./types";
+import type { ExpressionPedalAssignment, FullStateDto, TelemetryFrame } from "./types";
 
 let state: FullStateDto | null = null;
 let wsConnected = false;
+let draggingPedal = false;
 const tuner = new TunerOverlay();
 const root = document.getElementById("performApp") as HTMLElement;
 
@@ -37,16 +38,50 @@ function updateTelemetry(t: TelemetryFrame) {
   tuner.update(t.tuner);
 }
 
+function padGridCols(count: number): number {
+  if (count <= 1) return 1;
+  if (count === 2) return 2;
+  if (count === 3 || count === 6) return 3;
+  if (count === 4 || count === 7 || count === 8) return 4;
+  return 5; // 5, 9, 10
+}
+
+function expTargetSubtitle(s: FullStateDto, ep: ExpressionPedalAssignment): string {
+  if (ep.mode === "output_level") return "OUTPUT VOLUME";
+  if (ep.mode === "slot_param" && ep.target_slot !== null && ep.target_param !== null) {
+    const blk = s.rig.slots[ep.target_slot];
+    const rt = s.slot_runtimes[ep.target_slot];
+    const p = rt?.params.find((x) => x.index === ep.target_param);
+    const pName = blk?.param_labels?.[String(ep.target_param)] || p?.name || `Param ${ep.target_param + 1}`;
+    return blk ? `${blk.name} · ${pName}` : pName;
+  }
+  return "UNASSIGNED";
+}
+
+function expReadout(ep: ExpressionPedalAssignment): string {
+  if (ep.mode === "output_level") {
+    const db = ep.min_value + (ep.max_value - ep.min_value) * ep.value;
+    return `${db.toFixed(1)} dB`;
+  }
+  if (ep.mode === "slot_param") {
+    const scaled = ep.min_value + (ep.max_value - ep.min_value) * ep.value;
+    return `${Math.round(scaled * 100)}%`;
+  }
+  return `${Math.round(ep.value * 100)}%`;
+}
+
 function render() {
   if (!state) return;
   const s = state;
   const rig = s.rig;
+  const pedals = rig.expression_pedals || [];
   const activeSl = s.setlists.find((x) => x.id === s.active_setlist_id);
   const ordered = activeSl
     ? activeSl.rig_ids.map((id) => s.rigs.find((r) => r.id === id)).filter((x): x is NonNullable<typeof x> => !!x)
     : s.rigs;
   const curIdx = Math.max(0, ordered.findIndex((r) => r.id === rig.id));
   const nextRig = ordered.length > 1 ? ordered[(curIdx + 1) % ordered.length] : null;
+  const cols = padGridCols(rig.footswitches.length);
 
   root.innerHTML = `
     <div class="perf-shell">
@@ -56,6 +91,7 @@ function render() {
           <span class="label-xs" style="font-size:12px">${escapeHtml(activeSl ? activeSl.name : "ALL RIGS")}</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn" id="perfAssign">Assign / MIDI</button>
           <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="perfEq" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
           <span class="btn" style="cursor:default;font-variant-numeric:tabular-nums">${rig.tempo_bpm.toFixed(1)} BPM</span>
           <button type="button" class="btn" id="perfTheme">◐</button>
@@ -77,34 +113,66 @@ function render() {
         <button type="button" class="perf-arrow" id="perfNext" title="Next rig (→)">›</button>
       </div>
 
-      <div class="perf-pads">
-        ${rig.footswitches
-          .map((fs, i) => {
-            let lit = false;
-            let sub = "UNASSIGNED";
-            if (fs.mode === "stomp" && fs.target_slot !== null) {
-              const target = rig.slots[fs.target_slot];
-              lit = !!target?.enabled;
-              sub = target ? target.name : `SLOT ${fs.target_slot + 1}`;
-            } else if (fs.mode === "scene") {
-              lit = s.active_scene === i;
-              sub = "SCENE";
-            }
-            return `
-              <button type="button" class="fs-pad ${lit ? "lit" : ""}" data-fs="${i}" style="--c:${escapeHtml(fs.color)}">
-                <span class="fs-num">${i + 1}</span>
-                <span class="fs-label">${escapeHtml(fs.label)}</span>
-                <span class="fs-sub">${escapeHtml(sub)}</span>
-              </button>
-            `;
-          })
-          .join("")}
+      <div class="perf-deck ${pedals.length > 0 ? "has-exp" : ""}">
+        <div class="perf-pads" style="--cols:${cols}">
+          ${rig.footswitches
+            .map((fs, i) => {
+              let lit = false;
+              let sub = "UNASSIGNED";
+              if (fs.mode === "stomp" && fs.target_slot !== null) {
+                const target = rig.slots[fs.target_slot];
+                lit = !!target?.enabled;
+                sub = target ? target.name : `SLOT ${fs.target_slot + 1}`;
+              } else if (fs.mode === "scene") {
+                lit = s.active_scene === i;
+                sub = "SCENE";
+              }
+              const keyLabel = i === 9 ? "10 · [0]" : String(i + 1);
+              return `
+                <button type="button" class="fs-pad ${lit ? "lit" : ""} ${rig.footswitches.length >= 7 ? "compact" : ""}" data-fs="${i}" style="--c:${escapeHtml(fs.color)}">
+                  <span class="fs-num">${keyLabel}</span>
+                  <span class="fs-label">${escapeHtml(fs.label)}</span>
+                  <span class="fs-sub">${escapeHtml(sub)}</span>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+
+        ${
+          pedals.length > 0
+            ? `<div class="perf-exps">
+                ${pedals
+                  .map((ep, idx) => {
+                    const pct = Math.round(Math.max(0, Math.min(1, ep.value)) * 100);
+                    return `
+                      <div class="exp-treadle" data-exp="${idx}" style="--c:${escapeHtml(ep.color)}">
+                        <div class="exp-head">
+                          <span class="exp-badge">EXP ${idx + 1}</span>
+                          <strong class="exp-readout" data-exp-val="${idx}">${escapeHtml(expReadout(ep))}</strong>
+                        </div>
+                        <div class="exp-track" data-exp-track="${idx}" title="Drag up/down (Toe/Heel)">
+                          <div class="exp-fill" data-exp-fill="${idx}" style="height:${pct}%"></div>
+                          <div class="exp-thumb" data-exp-thumb="${idx}" style="bottom:${pct}%"></div>
+                        </div>
+                        <div class="exp-foot">
+                          <div class="exp-label">${escapeHtml(ep.label)}</div>
+                          <div class="exp-sub">${escapeHtml(expTargetSubtitle(s, ep))}</div>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>`
+            : ""
+        }
       </div>
     </div>
   `;
 
   document.getElementById("perfPrev")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: -1 }));
   document.getElementById("perfNext")?.addEventListener("click", () => apiPost("/api/rigs/step", { delta: 1 }));
+  document.getElementById("perfAssign")?.addEventListener("click", () => openAssignModal(s));
   document.getElementById("perfEq")?.addEventListener("click", () => openGlobalEqModal(s));
   document.getElementById("perfTuner")?.addEventListener("click", () => { tuner.toggle(); render(); });
   document.getElementById("perfTheme")?.addEventListener("click", () => {
@@ -118,15 +186,81 @@ function render() {
       apiPost("/api/footswitches/trigger", { index: parseInt(pad.dataset.fs!, 10) });
     });
   });
+
+  // Wire touch/pointer dragging on virtual expression pedal treadles
+  document.querySelectorAll<HTMLElement>("[data-exp-track]").forEach((track) => {
+    const idx = parseInt(track.dataset.expTrack!, 10);
+    const fill = root.querySelector<HTMLElement>(`[data-exp-fill="${idx}"]`);
+    const thumb = root.querySelector<HTMLElement>(`[data-exp-thumb="${idx}"]`);
+    const readout = root.querySelector<HTMLElement>(`[data-exp-val="${idx}"]`);
+
+    let inFlight = false;
+    let pendingVal: number | null = null;
+    let pendingCommit = false;
+
+    const flush = () => {
+      if (inFlight || pendingVal === null) return;
+      const v = pendingVal;
+      const commit = pendingCommit;
+      pendingVal = null;
+      pendingCommit = false;
+      inFlight = true;
+      apiPost("/api/expression/move", { index: idx, value: v, live: !commit })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+          if (pendingVal !== null) flush();
+        });
+    };
+
+    const setFromClientY = (clientY: number, commit: boolean) => {
+      const rect = track.getBoundingClientRect();
+      const norm = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / Math.max(1, rect.height)));
+      const ep = pedals[idx];
+      ep.value = norm;
+      const pct = `${(norm * 100).toFixed(1)}%`;
+      if (fill) fill.style.height = pct;
+      if (thumb) thumb.style.bottom = pct;
+      if (readout) readout.textContent = expReadout(ep);
+      pendingVal = norm;
+      if (commit) pendingCommit = true;
+      flush();
+    };
+
+    track.addEventListener("pointerdown", (downEv) => {
+      if (downEv.button !== 0) return;
+      downEv.preventDefault();
+      draggingPedal = true;
+      setFromClientY(downEv.clientY, false);
+
+      const onMove = (ev: PointerEvent) => {
+        ev.preventDefault();
+        setFromClientY(ev.clientY, false);
+      };
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        draggingPedal = false;
+        setFromClientY(ev.clientY, true);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    });
+  });
 }
 
 document.addEventListener("keydown", (e) => {
+  if ((e.target as HTMLElement)?.matches("input, textarea, select")) return;
   if (e.key === "ArrowLeft") apiPost("/api/rigs/step", { delta: -1 });
   else if (e.key === "ArrowRight") apiPost("/api/rigs/step", { delta: 1 });
   else if (e.key === "t" || e.key === "T") { tuner.toggle(); render(); }
   else if (e.key === "Escape" && tuner.isOpen()) { tuner.close(); render(); }
   else if (e.key >= "1" && e.key <= "9") {
     apiPost("/api/footswitches/trigger", { index: parseInt(e.key, 10) - 1 });
+  } else if (e.key === "0") {
+    apiPost("/api/footswitches/trigger", { index: 9 });
   }
 });
 
@@ -138,7 +272,9 @@ if ("wakeLock" in navigator) {
 }
 
 connectWs({
-  onStateChanged: () => refresh(),
+  onStateChanged: () => {
+    if (!draggingPedal) refresh();
+  },
   onTelemetry: (t) => {
     updateTelemetry(t);
     updateGlobalEqSpectrum(t.spectrum_db);

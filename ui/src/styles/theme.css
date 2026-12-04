@@ -687,7 +687,8 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   text-align: center; padding: 34px 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; color: var(--muted);
 }
 
-.fs-assign-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.fs-assign-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.exp-assign-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 10px; }
 .fs-card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
 .scene-slot-chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .scene-chip {

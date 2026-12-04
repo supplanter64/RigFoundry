@@ -6,10 +6,11 @@ use rig_audio::{
     MidiManager, MidiPortInfo, TestGuitarStyle,
 };
 use rig_core::{
-    AppConfig, FootswitchAssignment, GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig,
-    MidiBinding, MidiTarget, MixConfig, OutputConfig, ParameterDescriptor, PluginDescriptor,
-    PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist,
-    SlotBlock, SlotStrip, Storage, TelemetryFrame, MAX_SLOTS,
+    AppConfig, ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, GlobalEqPreset,
+    HistoryEntry, InputConfig, MidiBinding, MidiTarget, MixConfig, OutputConfig,
+    ParameterDescriptor, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
+    RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame,
+    MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS,
 };
 use rig_dsp::{
     compute_eq_curve, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer, SPECTRUM_FFT_SIZE,
@@ -1361,12 +1362,104 @@ impl RigEngine {
     }
 
     pub fn set_footswitches(&self, fs: Vec<FootswitchAssignment>) {
+        self.set_footswitches_and_pedals(fs, None);
+    }
+
+    pub fn set_footswitches_and_pedals(
+        &self,
+        mut fs: Vec<FootswitchAssignment>,
+        pedals: Option<Vec<ExpressionPedalAssignment>>,
+    ) {
+        if fs.is_empty() {
+            fs = FootswitchAssignment::default_bank(1);
+        } else if fs.len() > MAX_FOOTSWITCHES {
+            fs.truncate(MAX_FOOTSWITCHES);
+        }
+        for (i, sw) in fs.iter_mut().enumerate() {
+            sw.index = i;
+        }
         let mut rig = self.active_rig.lock();
         rig.footswitches = fs;
+        if let Some(mut eps) = pedals {
+            if eps.len() > MAX_EXPRESSION_PEDALS {
+                eps.truncate(MAX_EXPRESSION_PEDALS);
+            }
+            for (i, ep) in eps.iter_mut().enumerate() {
+                ep.index = i;
+                ep.value = ep.value.clamp(0.0, 1.0);
+            }
+            rig.expression_pedals = eps;
+        }
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push("Footswitch assignments", None, snap);
+        self.history.lock().push("Perform / MIDI assignments", None, snap);
         self.emit_state_changed();
+    }
+
+    pub fn apply_expression_pedal(&self, index: usize, value: f32, emit_state: bool) {
+        let v = value.clamp(0.0, 1.0);
+        let ep_opt = {
+            let mut rig = self.active_rig.lock();
+            if let Some(ep) = rig.expression_pedals.get_mut(index) {
+                ep.value = v;
+                Some(ep.clone())
+            } else {
+                None
+            }
+        };
+        let Some(ep) = ep_opt else { return; };
+
+        match ep.mode.as_str() {
+            "output_level" => {
+                let db = (ep.min_value + (ep.max_value - ep.min_value) * v).clamp(-48.0, 12.0);
+                let out = {
+                    let mut rig = self.active_rig.lock();
+                    rig.output.level_db = db;
+                    rig.output.clone()
+                };
+                self.audio.lock().handle.send(DspCommand::SetOutput(out));
+                if emit_state {
+                    self.emit_state_changed();
+                }
+            }
+            "slot_param" => {
+                if let (Some(slot), Some(param_index)) = (ep.target_slot, ep.target_param) {
+                    let scaled = (ep.min_value + (ep.max_value - ep.min_value) * v).clamp(0.0, 1.0);
+                    let handle = self.audio.lock().handle.clone();
+                    handle.send(DspCommand::SetSlotParam {
+                        slot,
+                        param_index,
+                        value: scaled,
+                    });
+                    if !handle.is_running() {
+                        if let Some(Some(proc_arc)) = self.slot_processors.lock().get(slot) {
+                            proc_arc.lock().set_param(param_index, scaled);
+                        }
+                    }
+                    self.recent_host_param_writes
+                        .lock()
+                        .insert((slot, param_index), std::time::Instant::now());
+                    {
+                        let mut rig = self.active_rig.lock();
+                        if let Some(Some(b)) = rig.slots.get_mut(slot) {
+                            b.params.insert(param_index, scaled);
+                        }
+                    }
+                    let _ = self.events_tx.send(ServerEvent::ParamSync {
+                        slot,
+                        updates: vec![(param_index, scaled)],
+                    });
+                    if emit_state {
+                        self.emit_state_changed();
+                    }
+                }
+            }
+            _ => {
+                if emit_state {
+                    self.emit_state_changed();
+                }
+            }
+        }
     }
 
     pub fn trigger_footswitch(&self, index: usize) {
@@ -1770,9 +1863,22 @@ impl RigEngine {
 
         // If MIDI Learn is armed, capture this trigger!
         if let Some(target) = self.midi_learn_target.lock().take() {
+            let target_desc = match &target {
+                MidiTarget::RigPrev => "Prev Rig".to_string(),
+                MidiTarget::RigNext => "Next Rig".to_string(),
+                MidiTarget::Footswitch { index } => format!("FS {}", index + 1),
+                MidiTarget::ExpressionPedal { index } => format!("EXP {}", index + 1),
+                MidiTarget::SlotBypass { slot } => format!("Slot {} Bypass", slot + 1),
+                MidiTarget::SlotParam { slot, param_index, .. } => {
+                    format!("Slot {} Param {}", slot + 1, param_index + 1)
+                }
+                MidiTarget::TapTempo => "Tap Tempo".to_string(),
+                MidiTarget::TunerToggle => "Tuner".to_string(),
+                MidiTarget::OutputLevel { .. } => "Master Volume".to_string(),
+            };
             let binding = MidiBinding {
                 id: Uuid::new_v4().to_string(),
-                label: format!("{} → {:?}", ev.description, target),
+                label: format!("{} → {}", ev.description, target_desc),
                 trigger: ev.trigger.clone(),
                 target,
             };
@@ -1782,7 +1888,7 @@ impl RigEngine {
             let _ = self.storage.save_config(&cfg);
             drop(cfg);
             info!("MIDI Learned: {}", binding.label);
-            self.emit_toast(format!("MIDI Learned: {}", ev.description), true);
+            self.emit_toast(format!("MIDI Learned: {}", binding.label), true);
             self.emit_state_changed();
             return;
         }
@@ -1802,6 +1908,9 @@ impl RigEngine {
                 }
                 MidiTarget::Footswitch { index } if ev.raw_value > 0 => {
                     self.trigger_footswitch(index);
+                }
+                MidiTarget::ExpressionPedal { index } => {
+                    self.apply_expression_pedal(index, ev.value, false);
                 }
                 MidiTarget::SlotBypass { slot } if ev.raw_value > 0 => {
                     let cur = self

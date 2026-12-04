@@ -4,6 +4,7 @@ import {
   getDiFiles,
   getIrFiles,
   getPlugins,
+  getState,
   rescanPlugins,
   showToast,
   uploadTestWav,
@@ -13,6 +14,7 @@ import {
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { escapeHtml, parseNumberToken } from "./knobs";
 import type {
+  ExpressionPedalAssignment,
   FootswitchAssignment,
   FullStateDto,
   GlobalEqConfig,
@@ -1451,180 +1453,500 @@ export function openGlobalEqModal(state: FullStateDto) {
   );
 }
 
-// ---- 4. Footswitches, Scenes & MIDI Learn Modal ----
-export function openAssignModal(state: FullStateDto) {
-  let switches: FootswitchAssignment[] = JSON.parse(JSON.stringify(state.rig.footswitches));
-  const palette = ["#3ddc97", "#3b82f6", "#f59e0b", "#ec4899", "#a855f7", "#ef4444", "#06b6d4"];
+// ---- 4. Footswitches, Scenes, Expression Pedals & MIDI Learn Modal ----
+export function openAssignModal(initialState: FullStateDto) {
+  let state: FullStateDto = initialState;
+  let switches: FootswitchAssignment[] = JSON.parse(JSON.stringify(state.rig.footswitches || []));
+  if (switches.length === 0) {
+    switches = [{ index: 0, label: "FS 1", color: "#3ddc97", mode: "none", target_slot: null, scene_slots: {} }];
+  }
+  let pedals: ExpressionPedalAssignment[] = JSON.parse(JSON.stringify(state.rig.expression_pedals || []));
 
-  openModalShell("Footswitches, Scenes & MIDI Learn", (body) => {
-    const saveSwitches = () => apiPost("/api/footswitches/save", { footswitches: switches }).catch(() => {});
+  const palette: [string, string][] = [
+    ["#3ddc97", "Mint"],
+    ["#3b82f6", "Blue"],
+    ["#f59e0b", "Amber"],
+    ["#ec4899", "Pink"],
+    ["#a855f7", "Purple"],
+    ["#ef4444", "Red"],
+    ["#06b6d4", "Cyan"],
+    ["#84cc16", "Lime"],
+    ["#14b8a6", "Teal"],
+    ["#f97316", "Orange"],
+  ];
 
-    const render = () => {
-      const slotOpts = state.rig.slots
-        .map((s, i) => (s ? `<option value="${i}">Slot ${i + 1}: ${escapeHtml(s.name)}</option>` : ""))
-        .join("");
+  const makeDefaultSwitch = (idx: number): FootswitchAssignment => ({
+    index: idx,
+    label: `FS ${idx + 1}`,
+    color: palette[idx % palette.length][0],
+    mode: "none",
+    target_slot: null,
+    scene_slots: {},
+  });
 
-      body.innerHTML = `
-        <div class="section-bar" style="margin-top:0">
-          <span class="section-title">Stage Footswitches &amp; Scenes (Shown in Perform Mode)</span>
-          <span class="label-xs">Keyboard 1–6 triggers pads in /perform</span>
-        </div>
-        <div class="fs-assign-grid">
-          ${switches
-            .map((fs, idx) => {
-              const sceneChips =
-                fs.mode === "scene"
-                  ? `<div class="scene-slot-chips">
-                      ${state.rig.slots
-                        .map((sl, si) => {
-                          if (!sl) return "";
-                          const st: SceneSlotState = fs.scene_slots[String(si)] || "no_change";
-                          const cls = st === "on" ? "on" : st === "off" ? "off" : "";
-                          return `<button type="button" class="scene-chip ${cls}" data-fs="${idx}" data-slot="${si}" title="Click to cycle: No Change → ON → OFF">${escapeHtml(sl.name)}: ${st === "no_change" ? "—" : st.toUpperCase()}</button>`;
-                        })
-                        .join("")}
-                    </div>`
-                  : "";
+  const makeDefaultPedal = (idx: number): ExpressionPedalAssignment =>
+    idx === 0
+      ? {
+          index: 0,
+          label: "EXP 1",
+          color: "#3ddc97",
+          mode: "output_level",
+          target_slot: null,
+          target_param: null,
+          min_value: -48,
+          max_value: 0,
+          value: 1,
+        }
+      : {
+          index: idx,
+          label: `EXP ${idx + 1}`,
+          color: "#3b82f6",
+          mode: "none",
+          target_slot: null,
+          target_param: null,
+          min_value: 0,
+          max_value: 1,
+          value: 0.5,
+        };
 
-              return `
-                <div class="fs-card" style="border-top:3px solid ${escapeHtml(fs.color)}">
-                  <div style="display:flex;gap:6px;align-items:center">
-                    <span class="pill">FS ${idx + 1}</span>
-                    <input class="input-field" data-fs-label="${idx}" value="${escapeHtml(fs.label)}" style="flex:1;padding:4px 8px;font-size:12px" />
-                    <select class="select-field" data-fs-color="${idx}" style="padding:4px;font-size:11px;width:64px">
-                      ${palette.map((c) => `<option value="${c}" ${fs.color === c ? "selected" : ""}>${c}</option>`).join("")}
-                    </select>
-                  </div>
-                  <div style="display:flex;gap:6px;align-items:center">
-                    <select class="select-field" data-fs-mode="${idx}" style="padding:5px 8px;font-size:12px">
-                      <option value="stomp" ${fs.mode === "stomp" ? "selected" : ""}>Stomp (Toggle Slot)</option>
-                      <option value="scene" ${fs.mode === "scene" ? "selected" : ""}>Scene (Multi-Slot)</option>
-                      <option value="none" ${fs.mode === "none" ? "selected" : ""}>Unassigned</option>
-                    </select>
-                    ${
-                      fs.mode === "stomp"
-                        ? `<select class="select-field" data-fs-target="${idx}" style="flex:1;padding:5px 8px;font-size:12px">
-                            <option value="">Choose slot…</option>${slotOpts}
-                          </select>`
-                        : ""
-                    }
-                  </div>
-                  ${sceneChips}
-                </div>
-              `;
-            })
-            .join("")}
-        </div>
+  const findBindingBadge = (matchType: string, idx: number): string | null => {
+    const b = state.config.midi_bindings.find(
+      (x) => x.target?.type === matchType && x.target?.index === idx,
+    );
+    if (!b) return null;
+    if (b.trigger.kind === "cc") return `CC ${b.trigger.controller}`;
+    if (b.trigger.kind === "note") return `Note ${b.trigger.note}`;
+    if (b.trigger.kind === "program_change") return `PC ${b.trigger.program}`;
+    return b.trigger.kind.toUpperCase();
+  };
 
-        <div class="strip-divider">
+  openModalShell(
+    "Perform & MIDI Assignments",
+    (body) => {
+      const saveAll = () => {
+        switches.forEach((s, i) => { s.index = i; });
+        pedals.forEach((p, i) => { p.index = i; });
+        return apiPost("/api/footswitches/save", {
+          footswitches: switches,
+          expression_pedals: pedals,
+        }).catch(() => {});
+      };
+
+      const refreshMidiState = async () => {
+        try {
+          state = await getState();
+          render();
+        } catch {
+          // ignore
+        }
+      };
+
+      const render = () => {
+        const slotOpts = state.rig.slots
+          .map((s, i) => (s ? `<option value="${i}">Slot ${i + 1}: ${escapeHtml(s.name)}</option>` : ""))
+          .join("");
+
+        body.innerHTML = `
           <div class="section-bar" style="margin-top:0">
-            <span class="section-title">Hardware MIDI Controller &amp; MIDI Learn</span>
-            <div style="display:flex;gap:8px;align-items:center">
-              <select class="select-field" id="midiPortSel" style="padding:5px 8px;font-size:12px">
-                <option value="">Disconnected</option>
-                ${state.midi_ports.map((p) => `<option value="${escapeHtml(p.name)}" ${state.midi_connected === p.name ? "selected" : ""}>${escapeHtml(p.name)}</option>`).join("")}
-              </select>
-              ${state.midi_learn_target ? `<button type="button" class="btn warn-pill" id="cancelLearn">Listening… Click to Cancel</button>` : ""}
+            <span class="section-title">Stage Footswitches &amp; Scenes (${switches.length})</span>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+              <span class="label-xs">Keys 1–9, 0 in /perform</span>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px">
+                <span class="label-xs">Switches</span>
+                <select class="select-field" id="fsCountSel" style="padding:4px 8px;font-size:12px">
+                  ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                    .map((n) => `<option value="${n}" ${switches.length === n ? "selected" : ""}>${n}</option>`)
+                    .join("")}
+                </select>
+              </label>
             </div>
           </div>
 
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
-            <button type="button" class="btn" data-learn='{"type":"rig_prev"}'>Learn: Prev Rig</button>
-            <button type="button" class="btn" data-learn='{"type":"rig_next"}'>Learn: Next Rig</button>
-            <button type="button" class="btn" data-learn='{"type":"tuner_toggle"}'>Learn: Tuner</button>
-            ${[0, 1, 2, 3, 4, 5].map((i) => `<button type="button" class="btn" data-learn='{"type":"footswitch","index":${i}}'>Learn: FS ${i + 1}</button>`).join("")}
-            <button type="button" class="btn" data-learn='{"type":"output_level","min_db":-24,"max_db":6}'>Learn: Master Vol Pedal</button>
+          <div class="fs-assign-grid">
+            ${switches
+              .map((fs, idx) => {
+                const midiBadge = findBindingBadge("footswitch", idx);
+                const sceneChips =
+                  fs.mode === "scene"
+                    ? `<div class="scene-slot-chips">
+                        ${state.rig.slots
+                          .map((sl, si) => {
+                            if (!sl) return "";
+                            const st: SceneSlotState = fs.scene_slots[String(si)] || "no_change";
+                            const cls = st === "on" ? "on" : st === "off" ? "off" : "";
+                            return `<button type="button" class="scene-chip ${cls}" data-fs="${idx}" data-slot="${si}" title="Click to cycle: No Change → ON → OFF">${escapeHtml(sl.name)}: ${st === "no_change" ? "—" : st.toUpperCase()}</button>`;
+                          })
+                          .join("")}
+                      </div>`
+                    : "";
+
+                return `
+                  <div class="fs-card" style="border-top:3px solid ${escapeHtml(fs.color)}">
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <span class="pill">FS ${idx + 1}</span>
+                      <input class="input-field" data-fs-label="${idx}" value="${escapeHtml(fs.label)}" style="flex:1;min-width:0;padding:4px 8px;font-size:12px" />
+                      <select class="select-field" data-fs-color="${idx}" style="padding:4px 6px;font-size:11px;width:72px">
+                        ${palette.map(([hex, name]) => `<option value="${hex}" ${fs.color === hex ? "selected" : ""}>${name}</option>`).join("")}
+                      </select>
+                      <button type="button" class="btn ${midiBadge ? "active-pill" : ""}" data-learn='{"type":"footswitch","index":${idx}}' style="padding:3px 7px;font-size:10px" title="MIDI Learn FS ${idx + 1}">${midiBadge ? escapeHtml(midiBadge) : "MIDI"}</button>
+                    </div>
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <select class="select-field" data-fs-mode="${idx}" style="padding:5px 8px;font-size:12px">
+                        <option value="stomp" ${fs.mode === "stomp" ? "selected" : ""}>Stomp (Toggle Slot)</option>
+                        <option value="scene" ${fs.mode === "scene" ? "selected" : ""}>Scene (Multi-Slot)</option>
+                        <option value="none" ${fs.mode === "none" ? "selected" : ""}>Unassigned</option>
+                      </select>
+                      ${
+                        fs.mode === "stomp"
+                          ? `<select class="select-field" data-fs-target="${idx}" style="flex:1;min-width:0;padding:5px 8px;font-size:12px">
+                              <option value="">Choose slot…</option>${slotOpts}
+                            </select>`
+                          : ""
+                      }
+                    </div>
+                    ${sceneChips}
+                  </div>
+                `;
+              })
+              .join("")}
           </div>
 
-          <div style="display:flex;flex-direction:column;gap:5px">
+          <div class="strip-divider">
+            <div class="section-bar" style="margin-top:0">
+              <span class="section-title">Expression Pedals (${pedals.length})</span>
+              <div style="display:flex;gap:8px;align-items:center">
+                <span class="label-xs">Count</span>
+                <div class="seg" id="expCountSeg">
+                  ${[0, 1, 2]
+                    .map((n) => `<button type="button" data-exp-count="${n}" class="${pedals.length === n ? "active" : ""}">${n}</button>`)
+                    .join("")}
+                </div>
+              </div>
+            </div>
+
             ${
-              state.config.midi_bindings.length === 0
-                ? `<div class="label-xs" style="padding:6px">No MIDI bindings yet. Click any "Learn" button above (or the "M" badge on any plugin knob) and step on your MIDI controller.</div>`
-                : state.config.midi_bindings
-                    .map(
-                      (b) => `<div class="midi-row">
-                        <span>${escapeHtml(b.label)}</span>
-                        <span class="pill">${escapeHtml(b.trigger.kind.toUpperCase())} Ch ${b.trigger.channel}</span>
-                        <button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" data-del-midi="${b.id}">Remove</button>
-                      </div>`,
-                    )
-                    .join("")
+              pedals.length === 0
+                ? `<div class="label-xs" style="padding:8px 4px;opacity:.8">No expression pedals configured for this rig. Choose <strong>1</strong> or <strong>2</strong> above to assign hardware or touch expression pedals.</div>`
+                : `<div class="exp-assign-grid">
+                    ${pedals
+                      .map((ep, idx) => {
+                        const midiBadge = findBindingBadge("expression_pedal", idx);
+                        const slotBlock = ep.target_slot !== null ? state.rig.slots[ep.target_slot] : null;
+                        const slotRt = ep.target_slot !== null ? state.slot_runtimes[ep.target_slot] : null;
+                        const paramOpts = (slotRt?.params || [])
+                          .map((p) => {
+                            const custom = slotBlock?.param_labels?.[String(p.index)];
+                            const lbl = custom ? `${custom} (${p.name})` : p.name;
+                            return `<option value="${p.index}" ${ep.target_param === p.index ? "selected" : ""}>${escapeHtml(lbl)}</option>`;
+                          })
+                          .join("");
+                        const isVol = ep.mode === "output_level";
+                        const isParam = ep.mode === "slot_param";
+                        const minDisplay = isVol ? ep.min_value.toFixed(1) : Math.round(ep.min_value * 100).toString();
+                        const maxDisplay = isVol ? ep.max_value.toFixed(1) : Math.round(ep.max_value * 100).toString();
+                        const liveReadout = isVol
+                          ? `${(ep.min_value + (ep.max_value - ep.min_value) * ep.value).toFixed(1)} dB`
+                          : `${Math.round(ep.value * 100)} %`;
+
+                        return `
+                          <div class="fs-card" style="border-top:3px solid ${escapeHtml(ep.color)}">
+                            <div style="display:flex;gap:6px;align-items:center">
+                              <span class="pill">EXP ${idx + 1}</span>
+                              <input class="input-field" data-ep-label="${idx}" value="${escapeHtml(ep.label)}" style="flex:1;min-width:0;padding:4px 8px;font-size:12px" />
+                              <select class="select-field" data-ep-color="${idx}" style="padding:4px 6px;font-size:11px;width:72px">
+                                ${palette.map(([hex, name]) => `<option value="${hex}" ${ep.color === hex ? "selected" : ""}>${name}</option>`).join("")}
+                              </select>
+                              <button type="button" class="btn ${midiBadge ? "active-pill" : ""}" data-learn='{"type":"expression_pedal","index":${idx}}' style="padding:3px 7px;font-size:10px" title="MIDI Learn EXP ${idx + 1} pedal">${midiBadge ? escapeHtml(midiBadge) : "MIDI"}</button>
+                            </div>
+
+                            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                              <select class="select-field" data-ep-mode="${idx}" style="padding:5px 8px;font-size:12px">
+                                <option value="output_level" ${isVol ? "selected" : ""}>Output Volume (dB)</option>
+                                <option value="slot_param" ${isParam ? "selected" : ""}>Slot Parameter</option>
+                                <option value="none" ${ep.mode === "none" ? "selected" : ""}>Unassigned</option>
+                              </select>
+                              ${
+                                isParam
+                                  ? `<select class="select-field" data-ep-slot="${idx}" style="flex:1;min-width:120px;padding:5px 8px;font-size:12px">
+                                      <option value="">Choose slot…</option>${slotOpts}
+                                    </select>
+                                    <select class="select-field" data-ep-param="${idx}" style="flex:1;min-width:130px;padding:5px 8px;font-size:12px" ${ep.target_slot === null ? "disabled" : ""}>
+                                      <option value="">Choose parameter…</option>${paramOpts}
+                                    </select>`
+                                  : ""
+                              }
+                            </div>
+
+                            ${
+                              ep.mode !== "none"
+                                ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                                    <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--muted)">
+                                      <span>Heel ${isVol ? "(dB)" : "(%)"}</span>
+                                      <input type="number" class="input-field" data-ep-min="${idx}" value="${minDisplay}"
+                                        min="${isVol ? -48 : 0}" max="${isVol ? 12 : 100}" step="${isVol ? 0.5 : 1}"
+                                        style="width:68px;padding:3px 6px;font-size:12px;text-align:center" />
+                                    </label>
+                                    <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--muted)">
+                                      <span>Toe ${isVol ? "(dB)" : "(%)"}</span>
+                                      <input type="number" class="input-field" data-ep-max="${idx}" value="${maxDisplay}"
+                                        min="${isVol ? -48 : 0}" max="${isVol ? 12 : 100}" step="${isVol ? 0.5 : 1}"
+                                        style="width:68px;padding:3px 6px;font-size:12px;text-align:center" />
+                                    </label>
+                                    <div style="display:flex;align-items:center;gap:6px;flex:1;min-width:130px">
+                                      <input type="range" data-ep-test="${idx}" min="0" max="1" step="0.005" value="${ep.value}"
+                                        style="flex:1;accent-color:${escapeHtml(ep.color)}" title="Sweep pedal live (Heel → Toe)" />
+                                      <strong data-ep-readout="${idx}" style="font-size:11px;min-width:48px;text-align:right;font-variant-numeric:tabular-nums">${liveReadout}</strong>
+                                    </div>
+                                  </div>`
+                                : ""
+                            }
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>`
             }
           </div>
-        </div>
-      `;
 
-      // Sync target select values
-      switches.forEach((fs, idx) => {
-        const sel = body.querySelector<HTMLSelectElement>(`[data-fs-target="${idx}"]`);
-        if (sel && fs.target_slot !== null) sel.value = String(fs.target_slot);
-      });
+          <div class="strip-divider">
+            <div class="section-bar" style="margin-top:0">
+              <span class="section-title">Hardware MIDI Controller &amp; MIDI Learn</span>
+              <div style="display:flex;gap:8px;align-items:center">
+                <select class="select-field" id="midiPortSel" style="padding:5px 8px;font-size:12px">
+                  <option value="">Disconnected</option>
+                  ${state.midi_ports.map((p) => `<option value="${escapeHtml(p.name)}" ${state.midi_connected === p.name ? "selected" : ""}>${escapeHtml(p.name)}</option>`).join("")}
+                </select>
+                ${state.midi_learn_target ? `<button type="button" class="btn warn-pill" id="cancelLearn">Listening… Click to Cancel</button>` : ""}
+              </div>
+            </div>
 
-      body.querySelectorAll<HTMLInputElement>("[data-fs-label]").forEach((inp) => {
-        inp.addEventListener("change", () => {
-          switches[parseInt(inp.dataset.fsLabel!, 10)].label = inp.value;
-          saveSwitches();
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+              <button type="button" class="btn" data-learn='{"type":"rig_prev"}'>Learn: Prev Rig</button>
+              <button type="button" class="btn" data-learn='{"type":"rig_next"}'>Learn: Next Rig</button>
+              <button type="button" class="btn" data-learn='{"type":"tuner_toggle"}'>Learn: Tuner</button>
+              ${switches.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"footswitch","index":${i}}'>Learn: FS ${i + 1}</button>`).join("")}
+              ${pedals.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"expression_pedal","index":${i}}'>Learn: EXP ${i + 1}</button>`).join("")}
+              <button type="button" class="btn" data-learn='{"type":"output_level","min_db":-24,"max_db":6}'>Learn: Master Vol</button>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:5px">
+              ${
+                state.config.midi_bindings.length === 0
+                  ? `<div class="label-xs" style="padding:6px">No MIDI bindings yet. Click any "MIDI" or "Learn" button above (or the "M" badge on any plugin knob) and step on your MIDI controller or move an expression pedal.</div>`
+                  : state.config.midi_bindings
+                      .map(
+                        (b) => `<div class="midi-row">
+                          <span>${escapeHtml(b.label)}</span>
+                          <span class="pill">${escapeHtml(b.trigger.kind.toUpperCase())} Ch ${b.trigger.channel}</span>
+                          <button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" data-del-midi="${b.id}">Remove</button>
+                        </div>`,
+                      )
+                      .join("")
+              }
+            </div>
+          </div>
+        `;
+
+        // Sync footswitch target select values
+        switches.forEach((fs, idx) => {
+          const sel = body.querySelector<HTMLSelectElement>(`[data-fs-target="${idx}"]`);
+          if (sel && fs.target_slot !== null) sel.value = String(fs.target_slot);
         });
-      });
-      body.querySelectorAll<HTMLSelectElement>("[data-fs-color]").forEach((sel) => {
-        sel.addEventListener("change", () => {
-          switches[parseInt(sel.dataset.fsColor!, 10)].color = sel.value;
-          saveSwitches();
+        // Sync expression pedal slot select values
+        pedals.forEach((ep, idx) => {
+          const slotSel = body.querySelector<HTMLSelectElement>(`[data-ep-slot="${idx}"]`);
+          if (slotSel && ep.target_slot !== null) slotSel.value = String(ep.target_slot);
+        });
+
+        // Switch count 1..10
+        body.querySelector<HTMLSelectElement>("#fsCountSel")?.addEventListener("change", (e) => {
+          const nextCount = Math.max(1, Math.min(10, parseInt((e.target as HTMLSelectElement).value, 10) || 6));
+          while (switches.length < nextCount) switches.push(makeDefaultSwitch(switches.length));
+          if (switches.length > nextCount) switches = switches.slice(0, nextCount);
+          saveAll();
           render();
         });
-      });
-      body.querySelectorAll<HTMLSelectElement>("[data-fs-mode]").forEach((sel) => {
-        sel.addEventListener("change", () => {
-          switches[parseInt(sel.dataset.fsMode!, 10)].mode = sel.value;
-          saveSwitches();
-          render();
-        });
-      });
-      body.querySelectorAll<HTMLSelectElement>("[data-fs-target]").forEach((sel) => {
-        sel.addEventListener("change", () => {
-          switches[parseInt(sel.dataset.fsTarget!, 10)].target_slot = sel.value === "" ? null : parseInt(sel.value, 10);
-          saveSwitches();
-        });
-      });
-      body.querySelectorAll<HTMLButtonElement>(".scene-chip").forEach((chip) => {
-        chip.addEventListener("click", () => {
-          const fi = parseInt(chip.dataset.fs!, 10);
-          const si = chip.dataset.slot!;
-          const cur: SceneSlotState = switches[fi].scene_slots[si] || "no_change";
-          const next: SceneSlotState = cur === "no_change" ? "on" : cur === "on" ? "off" : "no_change";
-          switches[fi].scene_slots[si] = next;
-          saveSwitches();
-          render();
-        });
-      });
 
-      body.querySelector("#midiPortSel")?.addEventListener("change", async (e) => {
-        const val = (e.target as HTMLSelectElement).value;
-        await apiPost("/api/midi/connect", { port: val });
-        showToast(val ? `Connected MIDI: ${val}` : "MIDI disconnected", true);
-      });
-
-      body.querySelector("#cancelLearn")?.addEventListener("click", () => {
-        apiPost("/api/midi/learn/cancel");
-      });
-
-      body.querySelectorAll<HTMLButtonElement>("[data-learn]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          const target = JSON.parse(b.dataset.learn!);
-          await apiPost("/api/midi/learn/start", { target });
-          showToast("MIDI Learn armed — move pedal or press footswitch…", true);
+        // Expression pedal count 0..2
+        body.querySelectorAll<HTMLButtonElement>("#expCountSeg button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const nextCount = Math.max(0, Math.min(2, parseInt(btn.dataset.expCount!, 10) || 0));
+            while (pedals.length < nextCount) pedals.push(makeDefaultPedal(pedals.length));
+            if (pedals.length > nextCount) pedals = pedals.slice(0, nextCount);
+            saveAll();
+            render();
+          });
         });
-      });
 
-      body.querySelectorAll<HTMLButtonElement>("[data-del-midi]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          await apiPost("/api/midi/binding/delete", { id: b.dataset.delMidi! });
+        // Footswitch card bindings
+        body.querySelectorAll<HTMLInputElement>("[data-fs-label]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            switches[parseInt(inp.dataset.fsLabel!, 10)].label = inp.value;
+            saveAll();
+          });
         });
-      });
-    };
+        body.querySelectorAll<HTMLSelectElement>("[data-fs-color]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            switches[parseInt(sel.dataset.fsColor!, 10)].color = sel.value;
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-fs-mode]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            switches[parseInt(sel.dataset.fsMode!, 10)].mode = sel.value;
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-fs-target]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            switches[parseInt(sel.dataset.fsTarget!, 10)].target_slot = sel.value === "" ? null : parseInt(sel.value, 10);
+            saveAll();
+          });
+        });
+        body.querySelectorAll<HTMLButtonElement>(".scene-chip").forEach((chip) => {
+          chip.addEventListener("click", () => {
+            const fi = parseInt(chip.dataset.fs!, 10);
+            const si = chip.dataset.slot!;
+            const cur: SceneSlotState = switches[fi].scene_slots[si] || "no_change";
+            const next: SceneSlotState = cur === "no_change" ? "on" : cur === "on" ? "off" : "no_change";
+            switches[fi].scene_slots[si] = next;
+            saveAll();
+            render();
+          });
+        });
 
-    render();
-  });
+        // Expression pedal card bindings
+        body.querySelectorAll<HTMLInputElement>("[data-ep-label]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            pedals[parseInt(inp.dataset.epLabel!, 10)].label = inp.value;
+            saveAll();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-ep-color]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            pedals[parseInt(sel.dataset.epColor!, 10)].color = sel.value;
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-ep-mode]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            const idx = parseInt(sel.dataset.epMode!, 10);
+            const nextMode = sel.value;
+            const ep = pedals[idx];
+            ep.mode = nextMode;
+            if (nextMode === "output_level") {
+              ep.min_value = -48;
+              ep.max_value = 0;
+              ep.value = 1;
+            } else if (nextMode === "slot_param") {
+              ep.min_value = 0;
+              ep.max_value = 1;
+              if (ep.target_slot === null) {
+                const firstPopulated = state.rig.slots.findIndex((s) => s !== null);
+                ep.target_slot = firstPopulated >= 0 ? firstPopulated : null;
+              }
+              if (ep.target_slot !== null && ep.target_param === null) {
+                ep.target_param = state.slot_runtimes[ep.target_slot]?.params?.[0]?.index ?? 0;
+              }
+            }
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-ep-slot]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            const idx = parseInt(sel.dataset.epSlot!, 10);
+            const nextSlot = sel.value === "" ? null : parseInt(sel.value, 10);
+            pedals[idx].target_slot = nextSlot;
+            pedals[idx].target_param =
+              nextSlot !== null ? (state.slot_runtimes[nextSlot]?.params?.[0]?.index ?? 0) : null;
+            saveAll();
+            render();
+          });
+        });
+        body.querySelectorAll<HTMLSelectElement>("[data-ep-param]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            const idx = parseInt(sel.dataset.epParam!, 10);
+            pedals[idx].target_param = sel.value === "" ? null : parseInt(sel.value, 10);
+            saveAll();
+          });
+        });
+        body.querySelectorAll<HTMLInputElement>("[data-ep-min]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            const idx = parseInt(inp.dataset.epMin!, 10);
+            const ep = pedals[idx];
+            const v = parseFloat(inp.value);
+            if (!Number.isFinite(v)) return;
+            ep.min_value = ep.mode === "output_level" ? Math.max(-48, Math.min(12, v)) : Math.max(0, Math.min(100, v)) / 100;
+            saveAll();
+          });
+        });
+        body.querySelectorAll<HTMLInputElement>("[data-ep-max]").forEach((inp) => {
+          inp.addEventListener("change", () => {
+            const idx = parseInt(inp.dataset.epMax!, 10);
+            const ep = pedals[idx];
+            const v = parseFloat(inp.value);
+            if (!Number.isFinite(v)) return;
+            ep.max_value = ep.mode === "output_level" ? Math.max(-48, Math.min(12, v)) : Math.max(0, Math.min(100, v)) / 100;
+            saveAll();
+          });
+        });
+        body.querySelectorAll<HTMLInputElement>("[data-ep-test]").forEach((inp) => {
+          const idx = parseInt(inp.dataset.epTest!, 10);
+          const readout = body.querySelector<HTMLElement>(`[data-ep-readout="${idx}"]`);
+          const updateSweep = (live: boolean) => {
+            const ep = pedals[idx];
+            ep.value = Math.max(0, Math.min(1, parseFloat(inp.value)));
+            if (readout) {
+              readout.textContent =
+                ep.mode === "output_level"
+                  ? `${(ep.min_value + (ep.max_value - ep.min_value) * ep.value).toFixed(1)} dB`
+                  : `${Math.round(ep.value * 100)} %`;
+            }
+            apiPost("/api/expression/move", { index: idx, value: ep.value, live }).catch(() => {});
+          };
+          inp.addEventListener("input", () => updateSweep(true));
+          inp.addEventListener("change", () => updateSweep(false));
+        });
+
+        // MIDI controls
+        body.querySelector("#midiPortSel")?.addEventListener("change", async (e) => {
+          const val = (e.target as HTMLSelectElement).value;
+          await apiPost("/api/midi/connect", { port: val });
+          showToast(val ? `Connected MIDI: ${val}` : "MIDI disconnected", true);
+          refreshMidiState();
+        });
+
+        body.querySelector("#cancelLearn")?.addEventListener("click", async () => {
+          await apiPost("/api/midi/learn/cancel");
+          refreshMidiState();
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-learn]").forEach((b) => {
+          b.addEventListener("click", async () => {
+            const target = JSON.parse(b.dataset.learn!);
+            await apiPost("/api/midi/learn/start", { target });
+            showToast("MIDI Learn armed — move pedal or press footswitch…", true);
+            refreshMidiState();
+          });
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-del-midi]").forEach((b) => {
+          b.addEventListener("click", async () => {
+            await apiPost("/api/midi/binding/delete", { id: b.dataset.delMidi! });
+            refreshMidiState();
+          });
+        });
+      };
+
+      render();
+    },
+    true,
+    "rigbuilder.modalSize.assign",
+  );
 }
 
 // ---- 5. Searchable NAM / IR Capture Browser Modal ----

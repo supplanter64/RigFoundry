@@ -132,6 +132,18 @@ export interface FootswitchAssignment {
   scene_slots: Record<string, SceneSlotState>;
 }
 
+export interface ExpressionPedalAssignment {
+  index: number;
+  label: string;
+  color: string;
+  mode: "output_level" | "slot_param" | "none" | string;
+  target_slot: number | null;
+  target_param: number | null;
+  min_value: number;
+  max_value: number;
+  value: number;
+}
+
 export interface Rig {
   id: string;
   name: string;
@@ -143,6 +155,7 @@ export interface Rig {
   output: OutputConfig;
   slots: (SlotBlock | null)[];
   footswitches: FootswitchAssignment[];
+  expression_pedals?: ExpressionPedalAssignment[];
   updated_at: string;
 }
 

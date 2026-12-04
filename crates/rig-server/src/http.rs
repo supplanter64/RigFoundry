@@ -9,8 +9,8 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rig_audio::{AudioStreamConfig, TestGuitarStyle};
 use rig_core::{
-    FootswitchAssignment, GlobalEqConfig, InputConfig, MidiTarget, MixConfig, OutputConfig, Rig,
-    RoutingTopology, Setlist, SlotStrip,
+    ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, InputConfig, MidiTarget,
+    MixConfig, OutputConfig, Rig, RoutingTopology, Setlist, SlotStrip,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -85,6 +85,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/io/global-eq/presets/delete", post(delete_global_eq_preset))
         .route("/api/footswitches/save", post(set_footswitches))
         .route("/api/footswitches/trigger", post(trigger_footswitch))
+        .route("/api/expression/move", post(move_expression_pedal))
         .route("/api/history/undo", post(undo))
         .route("/api/history/redo", post(redo))
         .route("/api/history/jump", post(jump_history))
@@ -477,10 +478,14 @@ async fn delete_global_eq_preset(
 }
 
 #[derive(Deserialize)]
-struct FootswitchesReq { footswitches: Vec<FootswitchAssignment> }
+struct FootswitchesReq {
+    footswitches: Vec<FootswitchAssignment>,
+    #[serde(default)]
+    expression_pedals: Option<Vec<ExpressionPedalAssignment>>,
+}
 
 async fn set_footswitches(State(eng): State<Arc<RigEngine>>, Json(req): Json<FootswitchesReq>) -> ApiResult {
-    eng.set_footswitches(req.footswitches);
+    eng.set_footswitches_and_pedals(req.footswitches, req.expression_pedals);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -489,6 +494,22 @@ struct IndexReq { index: usize }
 
 async fn trigger_footswitch(State(eng): State<Arc<RigEngine>>, Json(req): Json<IndexReq>) -> ApiResult {
     eng.trigger_footswitch(req.index);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ExpressionMoveReq {
+    index: usize,
+    value: f32,
+    #[serde(default)]
+    live: bool,
+}
+
+async fn move_expression_pedal(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<ExpressionMoveReq>,
+) -> ApiResult {
+    eng.apply_expression_pedal(req.index, req.value, !req.live);
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -395,7 +395,11 @@ pub enum SceneSlotState {
     Off,
 }
 
-/// Footswitch / Scene pad assignment (6 or 8 pads in Performance Mode).
+pub const MIN_FOOTSWITCHES: usize = 1;
+pub const MAX_FOOTSWITCHES: usize = 10;
+pub const MAX_EXPRESSION_PEDALS: usize = 2;
+
+/// Footswitch / Scene pad assignment (1 to 10 pads in Performance Mode).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FootswitchAssignment {
     pub index: usize,
@@ -413,8 +417,10 @@ pub struct FootswitchAssignment {
 
 impl FootswitchAssignment {
     pub fn default_bank(count: usize) -> Vec<Self> {
+        let count = count.clamp(MIN_FOOTSWITCHES, MAX_FOOTSWITCHES);
         let palette = [
             "#3ddc97", "#3b82f6", "#f59e0b", "#ec4899", "#a855f7", "#ef4444", "#06b6d4", "#84cc16",
+            "#14b8a6", "#f97316",
         ];
         (0..count)
             .map(|i| Self {
@@ -429,6 +435,62 @@ impl FootswitchAssignment {
     }
 }
 
+fn default_exp_value() -> f32 {
+    1.0
+}
+
+/// Expression pedal assignment (0 to 2 pedals per rig: EXP 1, EXP 2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpressionPedalAssignment {
+    pub index: usize,
+    pub label: String,
+    /// Hex color for the pedal meter / accent bar.
+    pub color: String,
+    /// "output_level" (master output dB), "slot_param" (plugin/DSP knob), or "none".
+    pub mode: String,
+    /// Target slot index when mode == "slot_param".
+    pub target_slot: Option<usize>,
+    /// Target parameter index when mode == "slot_param".
+    pub target_param: Option<usize>,
+    /// Heel position (0.0..=1.0 for slot_param, or dB e.g. -48.0..=12.0 for output_level).
+    pub min_value: f32,
+    /// Toe position (0.0..=1.0 for slot_param, or dB e.g. -48.0..=12.0 for output_level).
+    pub max_value: f32,
+    /// Last normalized pedal position (0.0 = heel, 1.0 = toe).
+    #[serde(default = "default_exp_value")]
+    pub value: f32,
+}
+
+impl ExpressionPedalAssignment {
+    pub fn default_pedal(index: usize) -> Self {
+        if index == 0 {
+            Self {
+                index,
+                label: "EXP 1".into(),
+                color: "#3ddc97".into(),
+                mode: "output_level".into(),
+                target_slot: None,
+                target_param: None,
+                min_value: -48.0,
+                max_value: 0.0,
+                value: 1.0,
+            }
+        } else {
+            Self {
+                index,
+                label: format!("EXP {}", index + 1),
+                color: "#3b82f6".into(),
+                mode: "none".into(),
+                target_slot: None,
+                target_param: None,
+                min_value: 0.0,
+                max_value: 1.0,
+                value: 0.5,
+            }
+        }
+    }
+}
+
 /// MIDI target action bound via MIDI Learn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -436,6 +498,7 @@ pub enum MidiTarget {
     RigPrev,
     RigNext,
     Footswitch { index: usize },
+    ExpressionPedal { index: usize },
     SlotBypass { slot: usize },
     SlotParam { slot: usize, param_index: usize, min: f32, max: f32 },
     TapTempo,
@@ -480,6 +543,8 @@ pub struct Rig {
     #[serde(default)]
     pub footswitches: Vec<FootswitchAssignment>,
     #[serde(default)]
+    pub expression_pedals: Vec<ExpressionPedalAssignment>,
+    #[serde(default)]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -496,11 +561,12 @@ impl Rig {
             output: OutputConfig::default(),
             slots: vec![None; DEFAULT_SLOTS],
             footswitches: FootswitchAssignment::default_bank(6),
+            expression_pedals: Vec::new(),
             updated_at: Utc::now(),
         }
     }
 
-    /// Ensure invariants (slot count between DEFAULT_SLOTS..=MAX_SLOTS & footswitch bank size).
+    /// Ensure invariants (slot count, 1..=10 footswitches, 0..=2 expression pedals).
     pub fn normalize(&mut self) {
         if self.slots.len() < DEFAULT_SLOTS {
             self.slots.resize(DEFAULT_SLOTS, None);
@@ -510,6 +576,18 @@ impl Rig {
         self.routing = RoutingTopology::Straight;
         if self.footswitches.is_empty() {
             self.footswitches = FootswitchAssignment::default_bank(6);
+        } else if self.footswitches.len() > MAX_FOOTSWITCHES {
+            self.footswitches.truncate(MAX_FOOTSWITCHES);
+        }
+        for (i, fs) in self.footswitches.iter_mut().enumerate() {
+            fs.index = i;
+        }
+        if self.expression_pedals.len() > MAX_EXPRESSION_PEDALS {
+            self.expression_pedals.truncate(MAX_EXPRESSION_PEDALS);
+        }
+        for (i, ep) in self.expression_pedals.iter_mut().enumerate() {
+            ep.index = i;
+            ep.value = ep.value.clamp(0.0, 1.0);
         }
         self.tempo_bpm = self.tempo_bpm.clamp(30.0, 260.0);
     }

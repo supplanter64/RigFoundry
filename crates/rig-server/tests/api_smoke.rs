@@ -88,6 +88,22 @@ fn test_engine_rig_lifecycle_and_scenes() {
     engine.set_slot_param_labels_bulk(0, std::collections::HashMap::new(), None).unwrap();
     assert!(engine.full_state().rig.slots[0].as_ref().unwrap().param_labels.is_empty());
 
+    // 1..=10 footswitches and 0..=2 expression pedals clamp, persist, and sweep targets live
+    let bank10 = rig_core::FootswitchAssignment::default_bank(10);
+    let mut exp0 = rig_core::ExpressionPedalAssignment::default_pedal(0);
+    exp0.mode = "slot_param".into();
+    exp0.target_slot = Some(0);
+    exp0.target_param = Some(0);
+    exp0.min_value = 0.2;
+    exp0.max_value = 0.8;
+    let exp1 = rig_core::ExpressionPedalAssignment::default_pedal(1);
+    engine.set_footswitches_and_pedals(bank10, Some(vec![exp0, exp1]));
+    assert_eq!(engine.full_state().rig.footswitches.len(), 10);
+    assert_eq!(engine.full_state().rig.expression_pedals.len(), 2);
+    engine.apply_expression_pedal(0, 0.5, true);
+    let swept = engine.full_state().rig.slots[0].as_ref().unwrap().params[&0];
+    assert!((swept - 0.5).abs() < 1e-4, "expected exp midpoint 0.5, got {}", swept);
+
     // Real-time spectrum telemetry toggles cleanly
     assert!(engine.telemetry().spectrum_db.is_none());
     engine.set_spectrum_active(true);

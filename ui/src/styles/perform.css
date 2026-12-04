@@ -44,18 +44,138 @@
 }
 .perf-next { margin-top: 12px; font-size: 14px; color: var(--muted); }
 
-.perf-pads {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 14px;
-  padding: 18px 20px 24px;
-  max-width: 1400px;
+.perf-deck {
+  display: flex;
+  align-items: stretch;
+  gap: 16px;
+  padding: 16px 20px 24px;
+  max-width: 1480px;
   width: 100%;
   margin: 0 auto;
 }
 
+.perf-pads {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr));
+  gap: 12px;
+}
+
+.perf-exps {
+  display: flex;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.exp-treadle {
+  --c: #3ddc97;
+  width: 132px;
+  border-radius: 14px;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  user-select: none;
+}
+
+.exp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.exp-badge {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--c);
+}
+
+.exp-readout {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.exp-track {
+  position: relative;
+  flex: 1;
+  min-height: 140px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.exp-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: linear-gradient(to top, color-mix(in srgb, var(--c) 55%, transparent), color-mix(in srgb, var(--c) 18%, transparent));
+  pointer-events: none;
+}
+
+.exp-thumb {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--c);
+  box-shadow: 0 0 12px var(--c);
+  transform: translateY(50%);
+  pointer-events: none;
+}
+
+.exp-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.exp-label {
+  font-size: 13px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exp-sub {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .perf-deck { flex-direction: column; }
+  .perf-exps { justify-content: center; }
+  .exp-treadle { flex: 1; max-width: 240px; }
+  .exp-track { min-height: 110px; }
+}
+
 @media (max-width: 720px) {
   .perf-pads { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+}
+
+.fs-pad.compact {
+  min-height: 98px;
+  padding: 14px 14px 12px;
+}
+.fs-pad.compact .fs-label {
+  font-size: clamp(15px, 1.7vw, 21px);
 }
 
 .fs-pad {
