@@ -1187,12 +1187,20 @@ impl RigEngine {
     }
 
     pub fn set_global_eq(&self, eq: GlobalEqConfig) {
+        self.set_global_eq_live(eq, true);
+    }
+
+    pub fn set_global_eq_live(&self, eq: GlobalEqConfig, persist: bool) {
         self.audio.lock().handle.send(DspCommand::SetGlobalEq(eq.clone()));
         let mut cfg = self.config.lock();
         cfg.global_eq = eq;
-        let _ = self.storage.save_config(&cfg);
+        if persist {
+            let _ = self.storage.save_config(&cfg);
+        }
         drop(cfg);
-        self.emit_state_changed();
+        if persist {
+            self.emit_state_changed();
+        }
     }
 
     pub fn set_tempo(&self, bpm: f32) {

@@ -48,6 +48,18 @@ fn test_engine_rig_lifecycle_and_scenes() {
     assert!(!engine.toggle_plugin_favorite("builtin:ir_cab".into()).unwrap());
     assert!(engine.catalog().iter().all(|p| p.uid != "builtin:ir_cab" || !p.favorite));
 
+    // Global EQ live updates apply immediately without spamming StateChanged; commit emits StateChanged
+    let mut rx = engine.subscribe();
+    while rx.try_recv().is_ok() {}
+    let mut eq = engine.full_state().config.global_eq;
+    eq.enabled = true;
+    eq.bands[1].gain_db = 4.5;
+    engine.set_global_eq_live(eq.clone(), false);
+    assert!(rx.try_recv().is_err(), "live EQ update should not broadcast StateChanged");
+    assert!((engine.full_state().config.global_eq.bands[1].gain_db - 4.5).abs() < 1e-4);
+    engine.set_global_eq_live(eq, true);
+    assert!(rx.try_recv().is_ok(), "commit EQ update should broadcast StateChanged");
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

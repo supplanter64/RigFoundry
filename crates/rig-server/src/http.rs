@@ -403,8 +403,19 @@ async fn set_output(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<OutputCon
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn set_global_eq(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<GlobalEqConfig>) -> ApiResult {
-    eng.set_global_eq(cfg);
+#[derive(Deserialize, Default)]
+struct LiveQuery {
+    #[serde(default)]
+    live: Option<String>,
+}
+
+async fn set_global_eq(
+    State(eng): State<Arc<RigEngine>>,
+    axum::extract::Query(q): axum::extract::Query<LiveQuery>,
+    Json(cfg): Json<GlobalEqConfig>,
+) -> ApiResult {
+    let is_live = matches!(q.live.as_deref(), Some("1") | Some("true"));
+    eng.set_global_eq_live(cfg, !is_live);
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -147,6 +147,81 @@ impl Biquad {
     }
 }
 
+/// Per-sample coefficient-smoothed biquad for zipper-free realtime EQ sweeping and bypass.
+///
+/// Because the 2nd-order Schur-Cohn stability triangle (`|a2| < 1`, `|a1| < 1 + a2`) is convex,
+/// linear interpolation between any two stable coefficient sets (including unity bypass `a1=a2=0`)
+/// is unconditionally stable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SmoothedBiquad {
+    cur: Biquad,
+    target: Biquad,
+    settled: bool,
+}
+
+impl SmoothedBiquad {
+    pub fn snap_params(&mut self, mode: BiquadMode, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
+        self.target.set_params(mode, sample_rate, freq_hz, q, gain_db);
+        self.cur.b0 = self.target.b0;
+        self.cur.b1 = self.target.b1;
+        self.cur.b2 = self.target.b2;
+        self.cur.a1 = self.target.a1;
+        self.cur.a2 = self.target.a2;
+        self.settled = true;
+    }
+
+    pub fn snap_bypass(&mut self) {
+        self.target = Biquad::default();
+        self.cur.b0 = 1.0;
+        self.cur.b1 = 0.0;
+        self.cur.b2 = 0.0;
+        self.cur.a1 = 0.0;
+        self.cur.a2 = 0.0;
+        self.settled = true;
+    }
+
+    pub fn set_target_params(&mut self, mode: BiquadMode, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
+        self.target.set_params(mode, sample_rate, freq_hz, q, gain_db);
+        self.settled = false;
+    }
+
+    pub fn set_target_bypass(&mut self) {
+        self.target.b0 = 1.0;
+        self.target.b1 = 0.0;
+        self.target.b2 = 0.0;
+        self.target.a1 = 0.0;
+        self.target.a2 = 0.0;
+        self.settled = false;
+    }
+
+    #[inline(always)]
+    pub fn process(&mut self, x: f32, slew: f32) -> f32 {
+        if !self.settled {
+            let db0 = self.target.b0 - self.cur.b0;
+            let db1 = self.target.b1 - self.cur.b1;
+            let db2 = self.target.b2 - self.cur.b2;
+            let da1 = self.target.a1 - self.cur.a1;
+            let da2 = self.target.a2 - self.cur.a2;
+            let err = db0.abs().max(db1.abs()).max(db2.abs()).max(da1.abs()).max(da2.abs());
+            if err < 1e-6 {
+                self.cur.b0 = self.target.b0;
+                self.cur.b1 = self.target.b1;
+                self.cur.b2 = self.target.b2;
+                self.cur.a1 = self.target.a1;
+                self.cur.a2 = self.target.a2;
+                self.settled = true;
+            } else {
+                self.cur.b0 += db0 * slew;
+                self.cur.b1 += db1 * slew;
+                self.cur.b2 += db2 * slew;
+                self.cur.a1 += da1 * slew;
+                self.cur.a2 += da2 * slew;
+            }
+        }
+        self.cur.process(x)
+    }
+}
+
 /// Compute log-spaced frequency response points (20 Hz .. 20 kHz) for Global EQ SVG plot.
 pub fn compute_eq_curve(eq: &GlobalEqConfig, sample_rate: f32, num_points: usize) -> Vec<(f32, f32)> {
     let n = num_points.max(16);
@@ -180,4 +255,70 @@ pub fn compute_eq_curve(eq: &GlobalEqConfig, sample_rate: f32, num_points: usize
             (freq, db.clamp(-24.0, 24.0))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_smoothed_biquad_sweeps_cleanly_and_converges() {
+        let sr = 48000.0_f32;
+        let slew = 1.0 - (-1.0 / (0.006 * sr)).exp();
+        let mut f = SmoothedBiquad::default();
+        f.snap_params(BiquadMode::Peak, sr, 400.0, 1.5, 0.0);
+
+        // Rapid sweep across wide frequency & gain range while feeding a 1 kHz sine wave
+        let mut phase = 0.0_f32;
+        let dp = 2.0 * PI * 1000.0 / sr;
+        for step in 0..40 {
+            let freq = 80.0 + step as f32 * 250.0;
+            let gain = -12.0 + step as f32 * 0.6;
+            f.set_target_params(BiquadMode::Peak, sr, freq, 2.5, gain);
+            for _ in 0..64 {
+                let x = phase.sin() * 0.25;
+                phase += dp;
+                let y = f.process(x, slew);
+                assert!(y.is_finite() && y.abs() < 4.0, "unstable sample: {}", y);
+            }
+        }
+
+        // Now settle on +6 dB boost at 1 kHz and verify RMS gain matches ~2x (~+6 dB)
+        f.set_target_params(BiquadMode::Peak, sr, 1000.0, 1.0, 6.0);
+        for _ in 0..4800 {
+            let x = phase.sin() * 0.25;
+            phase += dp;
+            let _ = f.process(x, slew);
+        }
+        let mut in_sq = 0.0_f32;
+        let mut out_sq = 0.0_f32;
+        for _ in 0..2400 {
+            let x = phase.sin() * 0.25;
+            phase += dp;
+            let y = f.process(x, slew);
+            in_sq += x * x;
+            out_sq += y * y;
+        }
+        let gain_db = 10.0 * (out_sq / in_sq).log10();
+        assert!((gain_db - 6.0).abs() < 0.25, "expected ~6 dB, got {:.2} dB", gain_db);
+
+        // Smooth transition to bypass should return to unity (~0 dB)
+        f.set_target_bypass();
+        for _ in 0..4800 {
+            let x = phase.sin() * 0.25;
+            phase += dp;
+            let _ = f.process(x, slew);
+        }
+        let mut in_sq2 = 0.0_f32;
+        let mut out_sq2 = 0.0_f32;
+        for _ in 0..2400 {
+            let x = phase.sin() * 0.25;
+            phase += dp;
+            let y = f.process(x, slew);
+            in_sq2 += x * x;
+            out_sq2 += y * y;
+        }
+        let bypass_db = 10.0 * (out_sq2 / in_sq2).log10();
+        assert!(bypass_db.abs() < 0.05, "expected ~0 dB bypass, got {:.2} dB", bypass_db);
+    }
 }

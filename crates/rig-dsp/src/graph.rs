@@ -1,4 +1,4 @@
-use crate::biquad::{Biquad, BiquadMode};
+use crate::biquad::{Biquad, BiquadMode, SmoothedBiquad};
 use crate::tuner::ChromaticTuner;
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -252,8 +252,10 @@ pub struct DspGraph {
     mix_cfg: MixConfig,
     output_cfg: OutputConfig,
     global_eq_cfg: GlobalEqConfig,
-    global_eq_l: [Biquad; 4],
-    global_eq_r: [Biquad; 4],
+    global_eq_l: [SmoothedBiquad; 4],
+    global_eq_r: [SmoothedBiquad; 4],
+    global_eq_wet_mix: f32,
+    global_eq_master_smooth: f32,
     slots: Vec<SlotRuntime>,
     active_slots: usize,
     // Pre-allocated scratch buffers
@@ -292,8 +294,10 @@ impl DspGraph {
             mix_cfg: MixConfig::default(),
             output_cfg: OutputConfig::default(),
             global_eq_cfg: GlobalEqConfig::default(),
-            global_eq_l: [Biquad::default(); 4],
-            global_eq_r: [Biquad::default(); 4],
+            global_eq_l: [SmoothedBiquad::default(); 4],
+            global_eq_r: [SmoothedBiquad::default(); 4],
+            global_eq_wet_mix: 0.0,
+            global_eq_master_smooth: 1.0,
             slots,
             active_slots: DEFAULT_SLOTS,
             a_l: vec![0.0; cap],
@@ -310,15 +314,32 @@ impl DspGraph {
             cmd_rx,
             telemetry,
         };
-        g.update_global_eq();
+        g.update_global_eq(true);
         g
     }
 
-    fn update_global_eq(&mut self) {
+    fn update_global_eq(&mut self, snap: bool) {
         for (i, band) in self.global_eq_cfg.bands.iter().enumerate() {
             let mode = BiquadMode::from_str(&band.mode);
-            self.global_eq_l[i].set_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
-            self.global_eq_r[i].set_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+            if band.enabled {
+                if snap {
+                    self.global_eq_l[i].snap_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+                    self.global_eq_r[i].snap_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+                } else {
+                    self.global_eq_l[i].set_target_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+                    self.global_eq_r[i].set_target_params(mode, self.sample_rate, band.freq_hz, band.q, band.gain_db);
+                }
+            } else if snap {
+                self.global_eq_l[i].snap_bypass();
+                self.global_eq_r[i].snap_bypass();
+            } else {
+                self.global_eq_l[i].set_target_bypass();
+                self.global_eq_r[i].set_target_bypass();
+            }
+        }
+        if snap {
+            self.global_eq_wet_mix = if self.global_eq_cfg.enabled { 1.0 } else { 0.0 };
+            self.global_eq_master_smooth = 10.0_f32.powf(self.global_eq_cfg.master_gain_db / 20.0);
         }
     }
 
@@ -378,7 +399,7 @@ impl DspGraph {
                 DspCommand::SetOutput(c) => self.output_cfg = c,
                 DspCommand::SetGlobalEq(eq) => {
                     self.global_eq_cfg = eq;
-                    self.update_global_eq();
+                    self.update_global_eq(false);
                 }
                 DspCommand::SetTunerActive(active) => self.tuner_active = active,
                 DspCommand::SwapSlots(a, b) => {
@@ -623,8 +644,10 @@ impl DspGraph {
         }
 
         // 3. Global 4-band EQ + Output stage + Limiter + Output meters
-        let eq_on = self.global_eq_cfg.enabled;
-        let eq_master = 10.0_f32.powf(self.global_eq_cfg.master_gain_db / 20.0);
+        let eq_target_wet = if self.global_eq_cfg.enabled { 1.0_f32 } else { 0.0_f32 };
+        let eq_target_master = 10.0_f32.powf(self.global_eq_cfg.master_gain_db / 20.0);
+        let eq_slew = 1.0 - (-1.0 / (0.006 * self.sample_rate.max(8000.0))).exp();
+        let eq_active = eq_target_wet > 0.0 || self.global_eq_wet_mix > 1e-4;
         let out_gain = 10.0_f32.powf(self.output_cfg.level_db / 20.0);
         let (out_pl, out_pr) = pan_gains(self.output_cfg.pan);
         let limiter = self.output_cfg.limiter_enabled;
@@ -635,15 +658,25 @@ impl DspGraph {
             let mut l = self.a_l[i];
             let mut r = self.a_r[i];
 
-            if eq_on {
+            if eq_active {
+                self.global_eq_wet_mix += (eq_target_wet - self.global_eq_wet_mix) * eq_slew;
+                self.global_eq_master_smooth += (eq_target_master - self.global_eq_master_smooth) * eq_slew;
+                let dry_l = l;
+                let dry_r = r;
+                let mut eq_l = l;
+                let mut eq_r = r;
                 for b in 0..4 {
-                    if self.global_eq_cfg.bands[b].enabled {
-                        l = self.global_eq_l[b].process(l);
-                        r = self.global_eq_r[b].process(r);
-                    }
+                    eq_l = self.global_eq_l[b].process(eq_l, eq_slew);
+                    eq_r = self.global_eq_r[b].process(eq_r, eq_slew);
                 }
-                l *= eq_master;
-                r *= eq_master;
+                eq_l *= self.global_eq_master_smooth;
+                eq_r *= self.global_eq_master_smooth;
+                let w = self.global_eq_wet_mix;
+                l = dry_l + (eq_l - dry_l) * w;
+                r = dry_r + (eq_r - dry_r) * w;
+            } else {
+                self.global_eq_wet_mix = 0.0;
+                self.global_eq_master_smooth = eq_target_master;
             }
 
             l *= out_gain * out_pl;
