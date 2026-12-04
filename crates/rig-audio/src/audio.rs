@@ -234,9 +234,19 @@ impl AudioEngine {
                 }
             })?;
 
-        let handle = init_rx
-            .recv()
-            .map_err(|_| anyhow!("Audio host thread terminated unexpectedly"))??;
+        let handle = match init_rx.recv_timeout(std::time::Duration::from_secs(6)) {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = stop_tx.send(());
+                return Err(anyhow!(
+                    "Timed out opening CoreAudio device (audio daemon did not respond within 6s)"
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("Audio host thread terminated unexpectedly"));
+            }
+        };
 
         Ok(Self {
             stop_tx: Some(stop_tx),
@@ -287,21 +297,24 @@ fn start_streams_on_current_thread(
     // `input_devices()`, because cpal's filtered iterators probe *every* CoreAudio device
     // (including idle Bluetooth headsets) with `AudioDeviceCreateIOProcID`, which can hang
     // startup for 30+ seconds on macOS.
-    let out_dev = host
+    let (out_dev, out_default) = host
         .devices()?
         .filter(|d| d.name().ok().as_deref() == Some(out_name))
-        .find(|d| d.default_output_config().is_ok())
+        .find_map(|d| d.default_output_config().ok().map(|cfg| (d, cfg)))
         .ok_or_else(|| anyhow!("Audio output device '{}' not found", out_name))?;
 
     let in_dev = match cfg.input_device.as_deref() {
         Some(name) if !name.is_empty() => {
-            let found = host
-                .devices()
-                .ok()
-                .and_then(|it| {
+            // If input & output share the same device name, try reusing `out_dev` first
+            // to avoid creating an extra AUHAL probe when it already supports input.
+            let found = if name == out_name && out_dev.default_input_config().is_ok() {
+                Some(out_dev.clone())
+            } else {
+                host.devices().ok().and_then(|it| {
                     it.filter(|d| d.name().ok().as_deref() == Some(name))
                         .find(|d| d.default_input_config().is_ok())
-                });
+                })
+            };
             if found.is_none() {
                 warn!("Requested input device '{}' not found; running output-only", name);
             }
@@ -310,7 +323,6 @@ fn start_streams_on_current_thread(
         _ => None,
     };
 
-    let out_default = out_dev.default_output_config()?;
     let out_channels = out_default.channels().max(1);
     let buffer_size = cfg.buffer_size.clamp(32, 1024);
 
