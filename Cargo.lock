@@ -3199,6 +3199,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
+ "hound",
  "midir",
  "parking_lot",
  "rig-core",

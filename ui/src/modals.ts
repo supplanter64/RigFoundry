@@ -1,4 +1,15 @@
-import { apiPost, getAudioDevices, getIrFiles, getPlugins, rescanPlugins, showToast, type CaptureFileEntry } from "./api/client";
+import {
+  apiPost,
+  getAudioDevices,
+  getDiFiles,
+  getIrFiles,
+  getPlugins,
+  rescanPlugins,
+  showToast,
+  uploadTestWav,
+  type CaptureFileEntry,
+  type DiFileEntry,
+} from "./api/client";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { escapeHtml } from "./knobs";
 import type {
@@ -903,4 +914,135 @@ export function openSetlistManagerModal(initialState: FullStateDto) {
 
     render();
   });
+}
+
+/**
+ * Custom Dry DI .wav Loop Picker / Uploader for Test Guitar auditioning.
+ */
+export function openDiWavModal(state: FullStateDto) {
+  openModalShell(
+    "Load Custom Dry DI Guitar (.wav)",
+    (body, close) => {
+      let files: DiFileEntry[] = [];
+      let diDir = "";
+      let query = "";
+      let loading = true;
+
+      const render = () => {
+        const q = query.trim().toLowerCase();
+        const filtered = files.filter(
+          (f) => !q || f.name.toLowerCase().includes(q) || f.folder.toLowerCase().includes(q),
+        );
+
+        body.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line)">
+              <div style="min-width:0;flex:1">
+                <div style="font-size:13px;font-weight:600">Pick any dry guitar DI .wav file</div>
+                <div style="font-size:11px;color:var(--muted);margin-top:2px">
+                  Supports 16/24/32-bit PCM &amp; 32-bit float mono/stereo WAV at any sample rate. Loops seamlessly through your rig.
+                </div>
+                ${state.test_wav_name ? `<div style="font-size:11px;color:var(--accent);margin-top:4px">Currently loaded: <b>${escapeHtml(state.test_wav_name)}</b></div>` : ""}
+              </div>
+              <label class="btn primary" style="cursor:pointer;flex:none">
+                Choose .wav File…
+                <input type="file" id="diWavFileInput" accept=".wav,audio/wav" hidden />
+              </label>
+            </div>
+
+            <div style="display:flex;gap:8px;align-items:center">
+              <input type="text" class="input-field" id="diSearchInput" placeholder="Filter saved / local DI .wav files…" value="${escapeHtml(query)}" style="flex:1" />
+              <button type="button" class="btn" id="diPathBtn">Load by Path…</button>
+            </div>
+
+            ${diDir ? `<div style="font-size:11px;color:var(--muted)">Saved DI library folder: <code>${escapeHtml(diDir)}</code></div>` : ""}
+
+            <div style="display:flex;flex-direction:column;gap:6px;max-height:320px;overflow-y:auto">
+              ${
+                loading
+                  ? `<div style="font-size:12px;color:var(--muted);padding:12px">Scanning local DI folders…</div>`
+                  : filtered.length === 0
+                    ? `<div style="font-size:12px;color:var(--muted);padding:12px">No .wav files found in your DI folders yet. Click <b>Choose .wav File…</b> above to import one.</div>`
+                    : filtered
+                        .map(
+                          (f) => `
+                            <button type="button" class="rig-row ${state.test_wav_path === f.path ? "current" : ""}" data-di-path="${escapeHtml(f.path)}" style="width:100%;text-align:left">
+                              <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">${escapeHtml(f.name)}</span>
+                              <span class="pill">${escapeHtml(f.folder)}</span>
+                            </button>
+                          `,
+                        )
+                        .join("")
+              }
+            </div>
+          </div>
+        `;
+
+        const fileInput = body.querySelector<HTMLInputElement>("#diWavFileInput");
+        fileInput?.addEventListener("change", async () => {
+          const file = fileInput.files?.[0];
+          if (!file) return;
+          try {
+            showToast(`Loading ${file.name}…`, true);
+            await uploadTestWav(file, true);
+            close();
+          } catch {
+            // toast shown by uploadTestWav
+          }
+        });
+
+        const searchEl = body.querySelector<HTMLInputElement>("#diSearchInput");
+        searchEl?.addEventListener("input", () => {
+          query = searchEl.value;
+          render();
+          const next = body.querySelector<HTMLInputElement>("#diSearchInput");
+          if (next) {
+            next.focus();
+            next.setSelectionRange(next.value.length, next.value.length);
+          }
+        });
+
+        body.querySelector("#diPathBtn")?.addEventListener("click", () => {
+          openPromptModal(
+            "Load Dry DI .wav by Path",
+            {
+              label: "Absolute path to a local .wav file",
+              defaultValue: state.test_wav_path || "",
+              placeholder: "/Users/.../my-guitar-di.wav",
+              confirmText: "Load & Play",
+            },
+            async (p) => {
+              await apiPost("/api/audio/test-tone", { wav_path: p, active: true });
+              close();
+            },
+          );
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-di-path]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiPost("/api/audio/test-tone", { wav_path: btn.dataset.diPath!, active: true });
+              close();
+            } catch {
+              // toast shown by apiPost
+            }
+          });
+        });
+      };
+
+      render();
+      getDiFiles()
+        .then((res) => {
+          files = res.files || [];
+          diDir = res.dir || "";
+          loading = false;
+          render();
+        })
+        .catch(() => {
+          loading = false;
+          render();
+        });
+    },
+    false,
+  );
 }

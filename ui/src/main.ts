@@ -2,7 +2,7 @@ import { apiPost, connectWs, getState, showToast } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createKnobControl, escapeHtml, isAnyControlDragging, onAllDragsEnded, type KnobElement } from "./knobs";
-import { openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openGlobalEqModal, openPluginPicker, openPromptModal, openSetlistManagerModal } from "./modals";
+import { openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openPluginPicker, openPromptModal, openSetlistManagerModal } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
 
@@ -267,8 +267,10 @@ function render() {
                     <option value="fingerstyle" ${s.test_style === "fingerstyle" ? "selected" : ""}>Fingerstyle</option>
                     <option value="swells" ${s.test_style === "swells" ? "selected" : ""}>Gentle Swells</option>
                     <option value="slide" ${s.test_style === "slide" ? "selected" : ""}>Slide</option>
+                    <option value="custom_wav" ${s.test_style === "custom_wav" ? "selected" : ""}>${escapeHtml(s.test_wav_name ? `WAV: ${s.test_wav_name}` : "Custom WAV…")}</option>
                   </select>
-                  <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px">${s.test_tone ? "■ Stop" : "▶ Play"}</button>
+                  <button type="button" class="btn" id="lanLoadWavBtn" title="Load a custom dry DI .wav loop" style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">📂</button>
+                  <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px;border-left:1px solid var(--btn-line)">${s.test_tone ? "■ Stop" : "▶ Play"}</button>
                 </div>
               </div>
             </div>
@@ -290,7 +292,7 @@ function render() {
           <span class="label-xs" style="opacity:.75">Drag blocks to reorder · Click LED or double-click to bypass</span>
           <span class="spacer"></span>
 
-          <div class="test-guitar-group" title="Audition your signal chain with a built-in physical-modeled DI guitar">
+          <div class="test-guitar-group" title="Audition your signal chain with a built-in DI guitar or custom .wav loop">
             <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone">${s.test_tone ? "■ Stop" : "▶ Test Guitar"}</button>
             <select class="test-style-sel ${s.test_tone ? "playing" : ""}" id="quickTestStyle" aria-label="Test guitar style">
               <option value="rock" ${s.test_style === "rock" ? "selected" : ""}>Rock</option>
@@ -298,7 +300,9 @@ function render() {
               <option value="fingerstyle" ${s.test_style === "fingerstyle" ? "selected" : ""}>Fingerstyle</option>
               <option value="swells" ${s.test_style === "swells" ? "selected" : ""}>Gentle Swells</option>
               <option value="slide" ${s.test_style === "slide" ? "selected" : ""}>Slide</option>
+              <option value="custom_wav" ${s.test_style === "custom_wav" ? "selected" : ""}>${escapeHtml(s.test_wav_name ? `WAV: ${s.test_wav_name}` : "Custom WAV…")}</option>
             </select>
+            <button type="button" class="btn" id="quickLoadWavBtn" title="Load a custom dry DI .wav loop" style="padding:5px 8px;border-left:1px solid var(--btn-line)">📂</button>
           </div>
 
           <div class="seg" id="ctrlSeg">
@@ -1014,15 +1018,28 @@ function wireHeaderEvents(s: FullStateDto) {
     showToast("Copied Perform LAN URL", true);
   });
 
-  const toggleTest = () => apiPost("/api/audio/test-tone", { active: !s.test_tone });
+  const toggleTest = () => {
+    if (!s.test_tone && s.test_style === "custom_wav" && !s.test_wav_name) {
+      openDiWavModal(s);
+      return;
+    }
+    apiPost("/api/audio/test-tone", { active: !s.test_tone });
+  };
   const changeTestStyle = (e: Event) => {
     const style = (e.target as HTMLSelectElement).value;
+    if (style === "custom_wav" && !s.test_wav_name) {
+      openDiWavModal(s);
+      render();
+      return;
+    }
     apiPost("/api/audio/test-tone", { style });
   };
   document.getElementById("toggleTestTone")?.addEventListener("click", toggleTest);
   document.getElementById("quickTestTone")?.addEventListener("click", toggleTest);
   document.getElementById("quickTestStyle")?.addEventListener("change", changeTestStyle);
   document.getElementById("lanTestStyle")?.addEventListener("change", changeTestStyle);
+  document.getElementById("quickLoadWavBtn")?.addEventListener("click", () => openDiWavModal(s));
+  document.getElementById("lanLoadWavBtn")?.addEventListener("click", () => openDiWavModal(s));
 
   document.querySelectorAll<HTMLButtonElement>("#ctrlSeg button").forEach((b) => {
     b.addEventListener("click", () => {

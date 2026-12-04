@@ -9,6 +9,7 @@ rig-core = { path = "../rig-core" }
 rig-dsp = { path = "../rig-dsp" }
 anyhow.workspace = true
 cpal = "0.15"
+hound = "3.5"
 midir = "0.10"
 parking_lot.workspace = true
 rtrb.workspace = true

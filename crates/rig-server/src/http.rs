@@ -1,6 +1,7 @@
 use crate::engine::{RigEngine, ServerEvent};
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -88,6 +89,11 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/stop", post(stop_audio))
         .route("/api/audio/tuner", post(set_tuner))
         .route("/api/audio/test-tone", post(set_test_tone))
+        .route("/api/audio/di-files", get(get_di_files))
+        .route(
+            "/api/audio/test-wav-upload",
+            post(upload_test_wav).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/midi/connect", post(connect_midi))
         .route("/api/midi/learn/start", post(start_midi_learn))
         .route("/api/midi/learn/cancel", post(cancel_midi_learn))
@@ -446,12 +452,42 @@ struct TestToneReq {
     active: Option<bool>,
     #[serde(default)]
     style: Option<String>,
+    #[serde(default)]
+    wav_path: Option<String>,
 }
 
 async fn set_test_tone(State(eng): State<Arc<RigEngine>>, Json(req): Json<TestToneReq>) -> ApiResult {
+    if let Some(path) = req.wav_path {
+        let auto_play = req.active.unwrap_or(true);
+        eng.load_test_wav_file(&path, auto_play)?;
+        return Ok(Json(json!({ "ok": true })));
+    }
     let style = req.style.as_deref().and_then(TestGuitarStyle::from_str_id);
     eng.set_test_tone(req.active, style);
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_di_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    Ok(Json(json!({ "files": eng.list_di_files(), "dir": eng.storage.di_dir() })))
+}
+
+#[derive(Deserialize)]
+struct WavUploadQuery {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    play: Option<bool>,
+}
+
+async fn upload_test_wav(
+    State(eng): State<Arc<RigEngine>>,
+    Query(q): Query<WavUploadQuery>,
+    body: Bytes,
+) -> ApiResult {
+    let filename = q.name.unwrap_or_else(|| "custom-di.wav".into());
+    let auto_play = q.play.unwrap_or(true);
+    let path = eng.upload_test_wav(&filename, &body, auto_play)?;
+    Ok(Json(json!({ "ok": true, "path": path })))
 }
 
 #[derive(Deserialize)]

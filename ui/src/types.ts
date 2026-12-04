@@ -257,7 +257,7 @@ export interface TelemetryFrame {
   tuner: TunerReading;
 }
 
-export type TestGuitarStyle = "rock" | "country" | "fingerstyle" | "swells" | "slide";
+export type TestGuitarStyle = "rock" | "country" | "fingerstyle" | "swells" | "slide" | "custom_wav";
 
 export interface FullStateDto {
   rig: Rig;
@@ -275,6 +275,8 @@ export interface FullStateDto {
   tuner_active: boolean;
   test_tone: boolean;
   test_style: TestGuitarStyle;
+  test_wav_name: string | null;
+  test_wav_path: string | null;
   active_scene: number | null;
   lan: LanInfoDto;
   eq_curve: [number, number][];

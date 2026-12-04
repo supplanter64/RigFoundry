@@ -1,7 +1,10 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use qrcode::{render::svg, QrCode};
-use rig_audio::{AudioDevices, AudioEngine, AudioStreamConfig, MidiEventMsg, MidiManager, MidiPortInfo, TestGuitarStyle};
+use rig_audio::{
+    AudioDevices, AudioEngine, AudioStreamConfig, CustomWavClip, MidiEventMsg, MidiManager,
+    MidiPortInfo, TestGuitarStyle,
+};
 use rig_core::{
     AppConfig, FootswitchAssignment, GlobalEqConfig, HistoryEntry, InputConfig, MidiBinding,
     MidiTarget, MixConfig, OutputConfig, ParameterDescriptor, PluginDescriptor, PluginFormat,
@@ -66,6 +69,8 @@ pub struct FullStateDto {
     pub tuner_active: bool,
     pub test_tone: bool,
     pub test_style: String,
+    pub test_wav_name: Option<String>,
+    pub test_wav_path: Option<String>,
     pub active_scene: Option<usize>,
     pub lan: LanInfoDto,
     pub eq_curve: Vec<(f32, f32)>,
@@ -183,6 +188,13 @@ impl RigEngine {
         // Auto-connect MIDI if configured
         if cfg.midi_input_port.is_some() {
             let _ = engine.connect_midi(cfg.midi_input_port.clone());
+        }
+
+        // Pre-load last used custom DI WAV loop if still present
+        if let Some(ref p) = cfg.test_wav_path {
+            if let Ok(clip) = CustomWavClip::load_from_wav(std::path::Path::new(p)) {
+                engine.audio.lock().handle.set_custom_wav(Some(Arc::new(clip)));
+            }
         }
 
         Ok(engine)
@@ -379,6 +391,8 @@ impl RigEngine {
             tuner_active: self.tuner_active.load(Ordering::Relaxed),
             test_tone: handle.test_tone_enabled(),
             test_style: handle.test_style().as_str().to_string(),
+            test_wav_name: handle.custom_wav().map(|c| c.name.clone()),
+            test_wav_path: handle.custom_wav().map(|c| c.path.clone()),
             active_scene: *self.active_scene.lock(),
             lan,
             eq_curve,
@@ -1268,9 +1282,13 @@ impl RigEngine {
     // ---- Audio / Tuner / Theme ----
 
     pub fn reconfigure_audio(&self, stream_cfg: AudioStreamConfig) -> Result<()> {
-        let prev_style = self.audio.lock().handle.test_style();
+        let (prev_style, prev_wav) = {
+            let a = self.audio.lock();
+            (a.handle.test_style(), a.handle.custom_wav())
+        };
         let new_audio = AudioEngine::start(stream_cfg.clone())?;
         new_audio.handle.set_test_style(prev_style);
+        new_audio.handle.set_custom_wav(prev_wav);
         let is_running = new_audio.handle.is_running();
         *self.audio.lock() = new_audio;
         let rig = self.active_rig.lock().clone();
@@ -1319,6 +1337,94 @@ impl RigEngine {
         }
         drop(a);
         self.emit_state_changed();
+    }
+
+    pub fn load_test_wav_file(&self, path: &str, auto_play: bool) -> Result<()> {
+        let clip = CustomWavClip::load_from_wav(std::path::Path::new(path))?;
+        let name = clip.name.clone();
+        let dur = clip.duration_secs();
+        {
+            let a = self.audio.lock();
+            a.handle.set_custom_wav(Some(Arc::new(clip)));
+            a.handle.set_test_style(TestGuitarStyle::CustomWav);
+            if auto_play {
+                a.handle.set_test_tone(true);
+            }
+        }
+        {
+            let mut cfg = self.config.lock();
+            cfg.test_wav_path = Some(path.to_string());
+            let _ = self.storage.save_config(&cfg);
+        }
+        self.emit_state_changed();
+        self.emit_toast(format!("Loaded DI loop: {} ({:.1}s)", name, dur), true);
+        Ok(())
+    }
+
+    pub fn upload_test_wav(&self, filename: &str, bytes: &[u8], auto_play: bool) -> Result<String> {
+        if bytes.is_empty() {
+            return Err(anyhow!("Uploaded WAV file is empty"));
+        }
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-di");
+        let safe: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+            .collect();
+        let clean = safe.trim();
+        let final_name = if clean.is_empty() { "custom-di" } else { clean };
+        let dest = self.storage.di_dir().join(format!("{}.wav", final_name));
+        std::fs::write(&dest, bytes)?;
+        let path_str = dest.to_string_lossy().to_string();
+        if let Err(e) = self.load_test_wav_file(&path_str, auto_play) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
+        }
+        Ok(path_str)
+    }
+
+    pub fn list_di_files(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        let mut dirs_to_scan = vec![self.storage.di_dir()];
+        if let Some(home) = dirs::home_dir() {
+            for rel in ["Music/DI", "Documents/DI", "Desktop", "Downloads"] {
+                let p = home.join(rel);
+                if p.exists() {
+                    dirs_to_scan.push(p);
+                }
+            }
+        }
+        for (i, dir) in dirs_to_scan.iter().enumerate() {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue; };
+            let folder = if i == 0 {
+                "RigBuilder DI".to_string()
+            } else {
+                dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if ext.eq_ignore_ascii_case("wav") {
+                            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                            out.push(serde_json::json!({
+                                "name": name,
+                                "folder": folder,
+                                "path": p.to_string_lossy().to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            let an = a["name"].as_str().unwrap_or("").to_lowercase();
+            let bn = b["name"].as_str().unwrap_or("").to_lowercase();
+            an.cmp(&bn)
+        });
+        out
     }
 
     pub fn set_theme(&self, theme: String) {

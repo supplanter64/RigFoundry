@@ -530,6 +530,8 @@ pub struct AppConfig {
     pub midi_bindings: Vec<MidiBinding>,
     pub last_rig_id: Option<String>,
     pub last_setlist_id: Option<String>,
+    #[serde(default)]
+    pub test_wav_path: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -548,6 +550,7 @@ impl Default for AppConfig {
             midi_bindings: Vec::new(),
             last_rig_id: None,
             last_setlist_id: None,
+            test_wav_path: None,
         }
     }
 }

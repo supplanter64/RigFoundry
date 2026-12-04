@@ -1,9 +1,102 @@
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use std::path::Path;
 
 const BUF_LEN: usize = 4096;
 const BUF_MASK: usize = BUF_LEN - 1;
 const NUM_STRINGS: usize = 6;
+
+#[derive(Debug, Clone)]
+pub struct CustomWavClip {
+    pub name: String,
+    pub path: String,
+    pub sample_rate: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+impl CustomWavClip {
+    pub fn load_from_wav(path: &Path) -> Result<Self> {
+        let mut reader = hound::WavReader::open(path)
+            .map_err(|e| anyhow!("Failed to open WAV '{}': {}", path.display(), e))?;
+        let spec = reader.spec();
+        if spec.channels == 0 {
+            return Err(anyhow!("WAV file has 0 channels"));
+        }
+        let channels = spec.channels as usize;
+        // Cap at 5 minutes @ 96 kHz to guard against malformed headers
+        let max_frames: usize = 96_000 * 300;
+
+        let raw: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => reader
+                .samples::<f32>()
+                .take(max_frames.saturating_mul(channels))
+                .map(|s| s.unwrap_or(0.0))
+                .collect(),
+            hound::SampleFormat::Int => {
+                let bits = spec.bits_per_sample.clamp(8, 32);
+                let scale = (1i64 << (bits - 1)) as f32;
+                reader
+                    .samples::<i32>()
+                    .take(max_frames.saturating_mul(channels))
+                    .map(|s| (s.unwrap_or(0) as f32) / scale)
+                    .collect()
+            }
+        };
+
+        let frames = raw.len() / channels;
+        if frames == 0 {
+            return Err(anyhow!("WAV file '{}' contains no audio samples", path.display()));
+        }
+
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        if channels == 1 {
+            for &s in &raw {
+                let v = if s.is_finite() { s.clamp(-1.5, 1.5) } else { 0.0 };
+                left.push(v);
+                right.push(v);
+            }
+        } else {
+            for ch in raw.chunks_exact(channels) {
+                let l = if ch[0].is_finite() { ch[0].clamp(-1.5, 1.5) } else { 0.0 };
+                let r = if ch[1].is_finite() { ch[1].clamp(-1.5, 1.5) } else { 0.0 };
+                left.push(l);
+                right.push(r);
+            }
+        }
+
+        // Gentle 64-sample micro-fade at loop edges so arbitrary DI trims loop click-free
+        let fade = 64usize.min(frames / 4);
+        for i in 0..fade {
+            let g = i as f32 / fade as f32;
+            left[i] *= g;
+            right[i] *= g;
+            let tail = frames - 1 - i;
+            left[tail] *= g;
+            right[tail] *= g;
+        }
+
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Custom DI")
+            .to_string();
+
+        Ok(Self {
+            name,
+            path: path.to_string_lossy().to_string(),
+            sample_rate: spec.sample_rate.max(8000),
+            left,
+            right,
+        })
+    }
+
+    pub fn duration_secs(&self) -> f32 {
+        self.left.len() as f32 / self.sample_rate.max(1) as f32
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,6 +106,7 @@ pub enum TestGuitarStyle {
     Fingerstyle,
     Swells,
     Slide,
+    CustomWav,
 }
 
 impl Default for TestGuitarStyle {
@@ -29,6 +123,7 @@ impl TestGuitarStyle {
             2 => Self::Fingerstyle,
             3 => Self::Swells,
             4 => Self::Slide,
+            5 => Self::CustomWav,
             _ => Self::Rock,
         }
     }
@@ -40,6 +135,7 @@ impl TestGuitarStyle {
             Self::Fingerstyle => 2,
             Self::Swells => 3,
             Self::Slide => 4,
+            Self::CustomWav => 5,
         }
     }
 
@@ -50,6 +146,7 @@ impl TestGuitarStyle {
             "fingerstyle" | "finger_style" | "finger-style" => Some(Self::Fingerstyle),
             "swells" | "gentle_swells" | "gentle-swells" => Some(Self::Swells),
             "slide" => Some(Self::Slide),
+            "custom_wav" | "custom-wav" | "wav" | "custom" => Some(Self::CustomWav),
             _ => None,
         }
     }
@@ -61,6 +158,7 @@ impl TestGuitarStyle {
             Self::Fingerstyle => "fingerstyle",
             Self::Swells => "swells",
             Self::Slide => "slide",
+            Self::CustomWav => "custom_wav",
         }
     }
 
@@ -71,6 +169,7 @@ impl TestGuitarStyle {
             Self::Fingerstyle => 90.0,
             Self::Swells => 68.0,
             Self::Slide => 84.0,
+            Self::CustomWav => 120.0,
         }
     }
 
@@ -465,7 +564,7 @@ impl GuitarString {
 
         // Pick position comb fraction & tonal properties per style
         let (pick_pos, excite_lp, base_fb, base_bright) = match style {
-            TestGuitarStyle::Rock => (0.16, 0.55, 0.9962, 0.62),
+            TestGuitarStyle::Rock | TestGuitarStyle::CustomWav => (0.16, 0.55, 0.9962, 0.62),
             TestGuitarStyle::Country => (0.10, 0.72, 0.9935, 0.78),
             TestGuitarStyle::Fingerstyle => (0.28, 0.34, 0.9972, 0.38),
             TestGuitarStyle::Swells => (0.32, 0.30, 0.9984, 0.35),
@@ -673,6 +772,7 @@ pub struct TestGuitarSynth {
     strings: [GuitarString; NUM_STRINGS],
     beat_pos: f32,
     next_event_idx: usize,
+    wav_pos: f64,
     was_running: bool,
     rng: XorShift32,
     dc_x1: f32,
@@ -692,6 +792,7 @@ impl TestGuitarSynth {
             strings: std::array::from_fn(|_| GuitarString::new()),
             beat_pos: 0.0,
             next_event_idx: 0,
+            wav_pos: 0.0,
             was_running: false,
             rng: XorShift32(0x1357_9BDF),
             dc_x1: 0.0,
@@ -704,7 +805,7 @@ impl TestGuitarSynth {
     fn build_pickup_filters(sr: f32, style: TestGuitarStyle) -> (PickupBiquad, PickupBiquad) {
         match style {
             // Fat humbucker bridge DI
-            TestGuitarStyle::Rock => (
+            TestGuitarStyle::Rock | TestGuitarStyle::CustomWav => (
                 PickupBiquad::peaking(sr, 2400.0, 1.4, 3.8),
                 PickupBiquad::lowpass(sr, 5200.0, 0.85),
             ),
@@ -733,7 +834,7 @@ impl TestGuitarSynth {
 
     fn pattern(&self) -> &'static [NoteEvent] {
         match self.style {
-            TestGuitarStyle::Rock => ROCK_PATTERN,
+            TestGuitarStyle::Rock | TestGuitarStyle::CustomWav => ROCK_PATTERN,
             TestGuitarStyle::Country => COUNTRY_PATTERN,
             TestGuitarStyle::Fingerstyle => FINGERSTYLE_PATTERN,
             TestGuitarStyle::Swells => SWELLS_PATTERN,
@@ -748,6 +849,7 @@ impl TestGuitarSynth {
         }
         self.beat_pos = 0.0;
         self.next_event_idx = 0;
+        self.wav_pos = 0.0;
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
         let (peak, lpf) = Self::build_pickup_filters(self.sr, style);
@@ -755,10 +857,44 @@ impl TestGuitarSynth {
         self.pickup_lpf = lpf;
     }
 
+    pub fn reset_wav_pos(&mut self) {
+        self.wav_pos = 0.0;
+    }
+
     pub fn mark_stopped(&mut self) {
         if self.was_running {
             self.was_running = false;
             self.reset(self.style);
+        }
+    }
+
+    /// Loop a user-loaded dry DI WAV clip with exact sample-rate ratio linear interpolation.
+    pub fn render_wav(&mut self, clip: &CustomWavClip, out_l: &mut [f32], out_r: &mut [f32]) {
+        if !self.was_running || self.style != TestGuitarStyle::CustomWav {
+            self.reset(TestGuitarStyle::CustomWav);
+            self.was_running = true;
+        }
+        let frames = out_l.len().min(out_r.len());
+        let len = clip.left.len();
+        if len == 0 {
+            out_l[..frames].fill(0.0);
+            out_r[..frames].fill(0.0);
+            return;
+        }
+        let len_f = len as f64;
+        let step = (clip.sample_rate as f64) / (self.sr as f64);
+
+        for i in 0..frames {
+            let idx0 = (self.wav_pos as usize) % len;
+            let idx1 = (idx0 + 1) % len;
+            let frac = (self.wav_pos - self.wav_pos.floor()) as f32;
+            out_l[i] = clip.left[idx0] + frac * (clip.left[idx1] - clip.left[idx0]);
+            out_r[i] = clip.right[idx0] + frac * (clip.right[idx1] - clip.right[idx0]);
+
+            self.wav_pos += step;
+            if self.wav_pos >= len_f {
+                self.wav_pos %= len_f;
+            }
         }
     }
 
@@ -775,7 +911,7 @@ impl TestGuitarSynth {
         let loop_beats = self.style.loop_beats();
         let pat = self.pattern();
         let output_trim = match self.style {
-            TestGuitarStyle::Rock => 0.42,
+            TestGuitarStyle::Rock | TestGuitarStyle::CustomWav => 0.42,
             TestGuitarStyle::Country => 0.40,
             TestGuitarStyle::Fingerstyle => 0.44,
             TestGuitarStyle::Swells => 0.36,
@@ -850,5 +986,44 @@ mod tests {
             assert!(peak > 0.05 && peak < 0.98, "{:?} peak out of range: {}", style, peak);
             assert!(rms > 0.008, "{:?} RMS too quiet: {}", style, rms);
         }
+    }
+
+    #[test]
+    fn test_custom_wav_clip_loads_and_loops_with_resampling() {
+        let tmp = std::env::temp_dir().join("rigbuilder-test-di-loop.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::create(&tmp, spec).unwrap();
+            for n in 0..4410 {
+                let s = (2.0 * PI * 220.0 * (n as f32) / 44_100.0).sin() * 0.5;
+                writer.write_sample((s * 32767.0) as i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let clip = CustomWavClip::load_from_wav(&tmp).unwrap();
+        assert_eq!(clip.sample_rate, 44_100);
+        assert_eq!(clip.left.len(), 4410);
+
+        let mut synth = TestGuitarSynth::new(48_000.0);
+        let mut l = vec![0.0f32; 512];
+        let mut r = vec![0.0f32; 512];
+        let mut peak = 0.0f32;
+        // Render 20 blocks (~0.21s > 0.1s clip length) to verify wraparound loop
+        for _ in 0..20 {
+            synth.render_wav(&clip, &mut l, &mut r);
+            for i in 0..512 {
+                assert!(l[i].is_finite() && r[i].is_finite());
+                assert!((l[i] - r[i]).abs() < 1e-6);
+                peak = peak.max(l[i].abs());
+            }
+        }
+        assert!(peak > 0.4 && peak < 0.6, "unexpected custom WAV peak: {}", peak);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

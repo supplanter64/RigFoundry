@@ -27,6 +27,7 @@ impl Storage {
         fs::create_dir_all(root.join("setlists"))?;
         fs::create_dir_all(root.join("irs"))?;
         fs::create_dir_all(root.join("nam"))?;
+        fs::create_dir_all(root.join("di"))?;
         Ok(Self { root })
     }
 
@@ -40,6 +41,10 @@ impl Storage {
 
     pub fn nam_dir(&self) -> PathBuf {
         self.root.join("nam")
+    }
+
+    pub fn di_dir(&self) -> PathBuf {
+        self.root.join("di")
     }
 
     fn rigs_dir(&self) -> PathBuf {

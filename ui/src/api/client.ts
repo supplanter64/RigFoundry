@@ -60,6 +60,30 @@ export interface CaptureFileEntry {
 
 export const getIrFiles = () => apiGet<{ files: CaptureFileEntry[]; dir: string }>("/api/ir-files");
 
+export interface DiFileEntry {
+  name: string;
+  folder: string;
+  path: string;
+}
+
+export const getDiFiles = () => apiGet<{ files: DiFileEntry[]; dir: string }>("/api/audio/di-files");
+
+export async function uploadTestWav(file: File, play = true): Promise<{ ok: boolean; path: string }> {
+  const qs = new URLSearchParams({ name: file.name, play: play ? "true" : "false" });
+  const res = await fetch(`${BASE}/api/audio/test-wav-upload?${qs.toString()}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = data.error || `HTTP ${res.status}`;
+    showToast(err, false);
+    throw new Error(err);
+  }
+  return data;
+}
+
 export interface WsCallbacks {
   onStateChanged: () => void;
   onParamSync?: (slot: number, updates: [number, number][]) => void;

@@ -1,4 +1,4 @@
-use crate::test_guitar::{TestGuitarStyle, TestGuitarSynth};
+use crate::test_guitar::{CustomWavClip, TestGuitarStyle, TestGuitarSynth};
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Sample, SampleFormat, SampleRate, Stream, StreamConfig};
@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use rig_dsp::{DspCommand, DspGraph, SharedTelemetry};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -54,6 +54,8 @@ pub struct AudioEngineHandle {
     running: AtomicBool,
     test_tone: AtomicBool,
     test_style: AtomicU8,
+    custom_wav: Mutex<Option<Arc<CustomWavClip>>>,
+    custom_wav_gen: AtomicU64,
 }
 
 impl AudioEngineHandle {
@@ -90,6 +92,23 @@ impl AudioEngineHandle {
 
     pub fn test_style(&self) -> TestGuitarStyle {
         TestGuitarStyle::from_u8(self.test_style.load(Ordering::Relaxed))
+    }
+
+    pub fn set_custom_wav(&self, clip: Option<Arc<CustomWavClip>>) {
+        *self.custom_wav.lock() = clip;
+        self.custom_wav_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn custom_wav(&self) -> Option<Arc<CustomWavClip>> {
+        self.custom_wav.lock().clone()
+    }
+
+    pub fn custom_wav_gen(&self) -> u64 {
+        self.custom_wav_gen.load(Ordering::Acquire)
+    }
+
+    pub fn try_get_custom_wav(&self) -> Option<Option<Arc<CustomWavClip>>> {
+        self.custom_wav.try_lock().map(|g| g.clone())
     }
 
     pub fn latency_ms(&self) -> f32 {
@@ -211,6 +230,8 @@ impl AudioEngine {
             running: AtomicBool::new(false),
             test_tone: AtomicBool::new(false),
             test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
+            custom_wav: Mutex::new(None),
+            custom_wav_gen: AtomicU64::new(0),
         });
         Self {
             stop_tx: None,
@@ -266,6 +287,8 @@ fn start_streams_on_current_thread(
         running: AtomicBool::new(false),
         test_tone: AtomicBool::new(false),
         test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
+        custom_wav: Mutex::new(None),
+        custom_wav_gen: AtomicU64::new(0),
     });
 
     let ring_cap = (buffer_size as usize * 8).max(4096);
@@ -304,10 +327,21 @@ fn start_streams_on_current_thread(
 
     let mut out_stream_opt = None;
     let mut last_out_err = None;
-    let mut shared_state = Some((graph, test_guitar, buf_in_l, buf_in_r, buf_out_l, buf_out_r, in_cons_l, in_cons_r));
+    let mut shared_state = Some((
+        graph,
+        test_guitar,
+        None::<Arc<CustomWavClip>>,
+        0u64,
+        buf_in_l,
+        buf_in_r,
+        buf_out_l,
+        buf_out_r,
+        in_cons_l,
+        in_cons_r,
+    ));
 
     for out_stream_cfg in out_candidates {
-        let Some((mut g, mut tg, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
+        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut il, mut ir, mut ol, mut or_, mut cl, mut cr)) = shared_state.take() else {
             break;
         };
         let h_cb = handle_cb.clone();
@@ -316,7 +350,7 @@ fn start_streams_on_current_thread(
         let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
             || device_supports_output_config(&out_dev, &out_stream_cfg);
         if !supports_fixed {
-            shared_state = Some((g, tg, il, ir, ol, or_, cl, cr));
+            shared_state = Some((g, tg, cached_wav, cached_wav_gen, il, ir, ol, or_, cl, cr));
             continue;
         }
         match out_dev.build_output_stream(
@@ -327,7 +361,24 @@ fn start_streams_on_current_thread(
 
                 if test_on {
                     let style = h_cb.test_style();
-                    tg.render(style, &mut il[..frames], &mut ir[..frames]);
+                    if style == TestGuitarStyle::CustomWav {
+                        let gen_now = h_cb.custom_wav_gen();
+                        if gen_now != cached_wav_gen {
+                            if let Some(next_clip) = h_cb.try_get_custom_wav() {
+                                cached_wav = next_clip;
+                                cached_wav_gen = gen_now;
+                                tg.reset_wav_pos();
+                            }
+                        }
+                        if let Some(ref clip) = cached_wav {
+                            tg.render_wav(clip, &mut il[..frames], &mut ir[..frames]);
+                        } else {
+                            il[..frames].fill(0.0);
+                            ir[..frames].fill(0.0);
+                        }
+                    } else {
+                        tg.render(style, &mut il[..frames], &mut ir[..frames]);
+                    }
                     while cl.slots() > frames { let _ = cl.pop(); }
                     while cr.slots() > frames { let _ = cr.pop(); }
                 } else {
