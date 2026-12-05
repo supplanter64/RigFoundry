@@ -62,6 +62,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/rigs/step", post(step_rig))
         .route("/api/rigs/import", post(import_rig))
         .route("/api/rigs/color", post(set_rig_color))
+        .route("/api/rigs/spillover", post(set_rig_spillover))
         .route("/api/rigs/tempo", post(set_tempo))
         .route("/api/setlists/save", post(save_setlist))
         .route("/api/setlists/delete", post(delete_setlist))
@@ -332,10 +333,12 @@ struct RenameReq {
     name: String,
     #[serde(default)]
     color: Option<String>,
+    #[serde(default)]
+    clear_spillover: Option<bool>,
 }
 
 async fn rename_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<RenameReq>) -> ApiResult {
-    eng.rename_rig(&req.id, req.name, req.color)?;
+    eng.rename_rig(&req.id, req.name, req.color, req.clear_spillover)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -364,6 +367,14 @@ struct ColorReq { color: String }
 
 async fn set_rig_color(State(eng): State<Arc<RigEngine>>, Json(req): Json<ColorReq>) -> ApiResult {
     eng.set_rig_color(req.color);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SpilloverReq { clear_spillover: bool }
+
+async fn set_rig_spillover(State(eng): State<Arc<RigEngine>>, Json(req): Json<SpilloverReq>) -> ApiResult {
+    eng.set_rig_clear_spillover(req.clear_spillover);
     Ok(Json(json!({ "ok": true })))
 }
 

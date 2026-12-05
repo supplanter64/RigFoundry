@@ -669,6 +669,9 @@ pub struct Rig {
     pub mix: MixConfig,
     #[serde(default)]
     pub output: OutputConfig,
+    /// When true, switching into this rig flushes all delay/reverb tails from the previous rig.
+    #[serde(default)]
+    pub clear_spillover: bool,
     /// Fixed 12-slot signal chain (None = empty slot).
     pub slots: Vec<Option<SlotBlock>>,
     #[serde(default)]
@@ -690,6 +693,7 @@ impl Rig {
             input: InputConfig::default(),
             mix: MixConfig::default(),
             output: OutputConfig::default(),
+            clear_spillover: false,
             slots: vec![None; DEFAULT_SLOTS],
             footswitches: FootswitchAssignment::default_bank(6),
             expression_pedals: Vec::new(),

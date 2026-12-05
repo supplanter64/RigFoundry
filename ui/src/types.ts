@@ -168,6 +168,7 @@ export interface Rig {
   input: InputConfig;
   mix: MixConfig;
   output: OutputConfig;
+  clear_spillover?: boolean;
   slots: (SlotBlock | null)[];
   footswitches: FootswitchAssignment[];
   expression_pedals?: ExpressionPedalAssignment[];

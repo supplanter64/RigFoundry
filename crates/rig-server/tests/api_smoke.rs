@@ -323,6 +323,15 @@ fn test_engine_rig_lifecycle_and_scenes() {
     assert!(!engine.full_state().config.nam_library_dirs.contains(&added_nam));
     assert!(!engine.full_state().config.ir_library_dirs.contains(&added_ir));
 
+    // Per-rig clear_spillover toggles & persists via set_rig_clear_spillover and rename_rig
+    assert!(!engine.full_state().rig.clear_spillover);
+    engine.set_rig_clear_spillover(true);
+    assert!(engine.full_state().rig.clear_spillover);
+    let cur_id = engine.full_state().rig.id.clone();
+    let cur_name = engine.full_state().rig.name.clone();
+    engine.rename_rig(&cur_id, cur_name, None, Some(false)).unwrap();
+    assert!(!engine.full_state().rig.clear_spillover);
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

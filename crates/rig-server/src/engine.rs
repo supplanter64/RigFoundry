@@ -25,7 +25,7 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-const WARM_POOL_CAPACITY: usize = 16;
+const WARM_POOL_CAPACITY: usize = 24;
 
 #[derive(Clone)]
 struct SlotMeta {
@@ -33,6 +33,9 @@ struct SlotMeta {
     sample_rate: u32,
     max_block_size: usize,
     file_path: Option<String>,
+    /// Deterministic hash of the block's loaded state (state_b64 + params + file_path),
+    /// allowing instant zero-warp reuse when an already-settled instance matches.
+    state_hash: Option<u64>,
 }
 
 struct WarmPluginEntry {
@@ -42,6 +45,67 @@ struct WarmPluginEntry {
 
 fn should_pool_uid(uid: &str) -> bool {
     !uid.starts_with("builtin:") || uid == "builtin:nam" || uid == "builtin:ir_cab"
+}
+
+fn compute_slot_state_hash(block: &SlotBlock) -> u64 {
+    // Stable FNV-1a 64-bit hash over uid + state_b64 + file_path + sorted params
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    feed(block.plugin_uid.as_bytes());
+    if let Some(ref st) = block.state_b64 {
+        feed(b"S");
+        feed(st.as_bytes());
+    }
+    if let Some(ref fp) = block.file_path {
+        feed(b"F");
+        feed(fp.as_bytes());
+    }
+    let mut pairs: Vec<(usize, u32)> = block
+        .params
+        .iter()
+        .map(|(&k, &v)| (k, (v * 10000.0).round() as i32 as u32))
+        .collect();
+    pairs.sort_unstable_by_key(|&(k, _)| k);
+    for (k, vq) in pairs {
+        feed(&(k as u32).to_le_bytes());
+        feed(&vq.to_le_bytes());
+    }
+    h
+}
+
+/// Process silent blocks off the audio thread so delay-time / reverb-size parameter smoothers
+/// converge completely BEFORE the plugin enters live audio (eliminating 1–2s pitch warping).
+fn settle_plugin_smoothers(
+    proc: &mut dyn rig_dsp::AudioProcessor,
+    sample_rate: u32,
+    max_audio_ms: u32,
+    max_wall_ms: u64,
+) {
+    let chunk: usize = 256;
+    let target_samples = ((max_audio_ms as f64 * 0.001) * (sample_rate.max(8000) as f64)) as usize;
+    if target_samples == 0 {
+        return;
+    }
+    let zeros = [0.0_f32; 256];
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+    let t0 = std::time::Instant::now();
+    let deadline = std::time::Duration::from_millis(max_wall_ms);
+    let mut done = 0usize;
+    while done < target_samples {
+        proc.process(&zeros[..chunk], &zeros[..chunk], &mut out_l[..chunk], &mut out_r[..chunk]);
+        done += chunk;
+        if t0.elapsed() >= deadline {
+            break;
+        }
+    }
 }
 
 pub type MainThreadRunner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
@@ -504,6 +568,9 @@ impl RigEngine {
         if !should_pool_uid(&meta.uid) {
             return;
         }
+        // Flush any ringing audio tails when parking into the warm pool so returning to this
+        // rig later never replays stale frozen reverb/delay buffers (parameters stay intact).
+        processor.lock().reset();
         let mut pool = self.warm_plugin_pool.lock();
         pool.push_front(WarmPluginEntry { meta, processor });
         while pool.len() > WARM_POOL_CAPACITY {
@@ -517,32 +584,40 @@ impl RigEngine {
         sr: u32,
         max_bs: usize,
         preferred_file: Option<&str>,
+        preferred_state_hash: Option<u64>,
     ) -> Option<(SlotMeta, SharedProcessor)> {
         if !should_pool_uid(uid) {
             return None;
         }
         let mut pool = self.warm_plugin_pool.lock();
-        // Prefer an entry that already has the exact same file loaded (e.g. NAM / IR)
-        let idx = if let Some(fp) = preferred_file {
-            pool.iter()
-                .position(|e| {
+        // Priority 1: Exact state_hash match (already configured & settled for this exact rig!)
+        let idx = preferred_state_hash
+            .and_then(|sh| {
+                pool.iter().position(|e| {
                     e.meta.uid == uid
                         && e.meta.sample_rate == sr
                         && e.meta.max_block_size == max_bs
-                        && e.meta.file_path.as_deref() == Some(fp)
+                        && e.meta.file_path.as_deref() == preferred_file
+                        && e.meta.state_hash == Some(sh)
                 })
-                .or_else(|| {
+            })
+            // Priority 2: Same file loaded (e.g. NAM / IR)
+            .or_else(|| {
+                preferred_file.and_then(|fp| {
                     pool.iter().position(|e| {
                         e.meta.uid == uid
                             && e.meta.sample_rate == sr
                             && e.meta.max_block_size == max_bs
+                            && e.meta.file_path.as_deref() == Some(fp)
                     })
                 })
-        } else {
-            pool.iter().position(|e| {
-                e.meta.uid == uid && e.meta.sample_rate == sr && e.meta.max_block_size == max_bs
             })
-        };
+            // Priority 3: Any warm instance of the same plugin
+            .or_else(|| {
+                pool.iter().position(|e| {
+                    e.meta.uid == uid && e.meta.sample_rate == sr && e.meta.max_block_size == max_bs
+                })
+            });
         idx.and_then(|i| pool.remove(i))
             .map(|e| (e.meta, e.processor))
     }
@@ -642,19 +717,63 @@ impl RigEngine {
 
             let role = SlotRole::from_uid(&block.plugin_uid);
             let want_file = block.file_path.as_deref();
+            let want_hash = compute_slot_state_hash(block);
 
-            // Try 1: Reuse from previous rig (prefer exact same slot & file, then same file, then same uid)
-            let from_current = current_available
+            // Resolution priority:
+            // 1. Exact state_hash match in current rig (keeps natural spillover unless clear_spillover)
+            // 2. Exact state_hash match in warm pool (already pre-configured & pre-settled -> ZERO warp!)
+            // 3. Same uid/file in current rig or warm pool (re-applies state + settles smoothers)
+            // 4. Cold instantiate + settle smoothers
+            // Tuple: (meta, processor, from_current_rig, exact_state_match)
+            let exact_current = current_available
                 .iter()
                 .position(|(prev_idx, m, _)| {
                     *prev_idx == slot_idx
                         && m.uid == block.plugin_uid
                         && m.sample_rate == sr_u32
                         && m.max_block_size == max_bs
-                        && (want_file.is_none() || m.file_path.as_deref() == want_file)
+                        && m.file_path.as_deref() == want_file
+                        && m.state_hash == Some(want_hash)
                 })
                 .or_else(|| {
-                    want_file.and_then(|fp| {
+                    current_available.iter().position(|(_, m, _)| {
+                        m.uid == block.plugin_uid
+                            && m.sample_rate == sr_u32
+                            && m.max_block_size == max_bs
+                            && m.file_path.as_deref() == want_file
+                            && m.state_hash == Some(want_hash)
+                    })
+                })
+                .map(|pos| {
+                    let (_, m, p) = current_available.remove(pos);
+                    reused_count += 1;
+                    (m, p, true, true)
+                });
+
+            let exact_pool = if exact_current.is_some() {
+                exact_current
+            } else {
+                // Only take from warm pool right now if it's an EXACT state match!
+                let mut pool = self.warm_plugin_pool.lock();
+                let pos = pool.iter().position(|e| {
+                    e.meta.uid == block.plugin_uid
+                        && e.meta.sample_rate == sr_u32
+                        && e.meta.max_block_size == max_bs
+                        && e.meta.file_path.as_deref() == want_file
+                        && e.meta.state_hash == Some(want_hash)
+                });
+                pos.and_then(|i| pool.remove(i)).map(|e| {
+                    pooled_count += 1;
+                    (e.meta, e.processor, false, true)
+                })
+            };
+
+            let fallback_reuse = if exact_pool.is_some() {
+                exact_pool
+            } else {
+                // Prefer same file/uid from current rig, then any from warm pool
+                let from_cur = want_file
+                    .and_then(|fp| {
                         current_available.iter().position(|(_, m, _)| {
                             m.uid == block.plugin_uid
                                 && m.sample_rate == sr_u32
@@ -662,33 +781,38 @@ impl RigEngine {
                                 && m.file_path.as_deref() == Some(fp)
                         })
                     })
-                })
-                .or_else(|| {
-                    current_available.iter().position(|(_, m, _)| {
-                        m.uid == block.plugin_uid
-                            && m.sample_rate == sr_u32
-                            && m.max_block_size == max_bs
+                    .or_else(|| {
+                        current_available.iter().position(|(_, m, _)| {
+                            m.uid == block.plugin_uid
+                                && m.sample_rate == sr_u32
+                                && m.max_block_size == max_bs
+                        })
                     })
-                })
-                .map(|pos| {
-                    let (_, m, p) = current_available.remove(pos);
-                    reused_count += 1;
-                    (m, p, true)
-                });
+                    .map(|pos| {
+                        let (_, m, p) = current_available.remove(pos);
+                        reused_count += 1;
+                        (m, p, true, false)
+                    });
 
-            // Try 2: Reuse from warm LRU pool
-            let from_pool = if from_current.is_some() {
-                from_current
-            } else {
-                self.take_warm_plugin(&block.plugin_uid, sr_u32, max_bs, want_file)
+                if from_cur.is_some() {
+                    from_cur
+                } else {
+                    self.take_warm_plugin(
+                        &block.plugin_uid,
+                        sr_u32,
+                        max_bs,
+                        want_file,
+                        Some(want_hash),
+                    )
                     .map(|(m, p)| {
                         pooled_count += 1;
-                        (m, p, true)
+                        let exact = m.state_hash == Some(want_hash) && m.file_path.as_deref() == want_file;
+                        (m, p, false, exact)
                     })
+                }
             };
 
-            // Try 3: Cold instantiate
-            let resolved: Result<(SlotMeta, SharedProcessor, bool)> = match from_pool {
+            let resolved: Result<(SlotMeta, SharedProcessor, bool, bool)> = match fallback_reuse {
                 Some(hit) => Ok(hit),
                 None => self
                     .plugin_host
@@ -701,39 +825,59 @@ impl RigEngine {
                                 sample_rate: sr_u32,
                                 max_block_size: max_bs,
                                 file_path: None,
+                                state_hash: None,
                             },
                             Arc::new(Mutex::new(proc)),
+                            false,
                             false,
                         )
                     }),
             };
 
             match resolved {
-                Ok((mut meta, shared, was_reused)) => {
+                Ok((mut meta, shared, from_current, exact_state)) => {
                     let routing_params = {
                         let mut proc = shared.lock();
-                        if was_reused {
+                        let need_state_apply = !exact_state || apply_params_after_state;
+                        if need_state_apply {
+                            let mut state_restored = false;
+                            if let Some(ref state_b64) = block.state_b64 {
+                                if proc.set_state_b64(state_b64).is_ok() {
+                                    state_restored = true;
+                                }
+                            }
+                            if let Some(ref fp) = block.file_path {
+                                if meta.file_path.as_deref() != Some(fp.as_str()) {
+                                    if proc.set_file(fp).is_ok() {
+                                        meta.file_path = Some(fp.clone());
+                                    }
+                                }
+                            }
+                            // Skip redundant param storm on AU/VST3 when state_b64 already restored everything!
+                            if !state_restored
+                                || apply_params_after_state
+                                || block.format == PluginFormat::Builtin
+                            {
+                                for (&pidx, &val) in &block.params {
+                                    proc.set_param(pidx, val);
+                                }
+                            }
+                            // Reset AFTER loading state/params, then run a fast silent settle pre-roll
+                            // so delay-time / reverb-size smoothers converge before live audio starts!
                             proc.reset();
-                        }
-                        let mut state_restored = false;
-                        if let Some(ref state_b64) = block.state_b64 {
-                            if proc.set_state_b64(state_b64).is_ok() {
-                                state_restored = true;
+                            if block.format != PluginFormat::Builtin {
+                                settle_plugin_smoothers(&mut **proc, sr_u32, 1200, 35);
                             }
-                        }
-                        if let Some(ref fp) = block.file_path {
-                            if proc.set_file(fp).is_ok() {
-                                meta.file_path = Some(fp.clone());
+                            meta.state_hash = Some(want_hash);
+                        } else if rig.clear_spillover && from_current {
+                            // Exact-state instance carried over from previous rig, but this rig asked
+                            // to silence previous reverb/delay spillover cleanly.
+                            proc.reset();
+                            if block.format != PluginFormat::Builtin {
+                                settle_plugin_smoothers(&mut **proc, sr_u32, 80, 12);
                             }
-                        }
-                        // Skip redundant 500–2000 param storm on AU/VST3 when state_b64 already restored everything!
-                        if !state_restored
-                            || apply_params_after_state
-                            || block.format == PluginFormat::Builtin
-                        {
-                            for (&pidx, &val) in &block.params {
-                                proc.set_param(pidx, val);
-                            }
+                        } else if rig.clear_spillover {
+                            proc.reset();
                         }
                         let mut rp = [0.0_f32; 5];
                         if matches!(role, SlotRole::Split | SlotRole::Mix) {
@@ -862,48 +1006,64 @@ impl RigEngine {
         let sr = sr_u32 as f64;
         let max_bs = handle.buffer_size() as usize;
 
-        // Compute peak needed count per (uid, optional file_path) across upcoming rigs,
-        // minus instances already active in the current rig or already in the warm pool.
-        let mut active_counts: HashMap<(String, Option<String>), usize> = HashMap::new();
+        // Pre-warm exact (uid, file_path, state_hash) instances for upcoming rigs in priority order,
+        // with their state already loaded, reset, and smoothers settled in the background!
+        let mut active_exact: HashMap<(String, Option<String>, u64), usize> = HashMap::new();
         {
             let metas = self.slot_meta.lock();
             for m in metas.iter().flatten() {
                 if m.sample_rate == sr_u32 && m.max_block_size == max_bs && should_pool_uid(&m.uid) {
-                    *active_counts.entry((m.uid.clone(), m.file_path.clone())).or_insert(0) += 1;
+                    if let Some(sh) = m.state_hash {
+                        *active_exact
+                            .entry((m.uid.clone(), m.file_path.clone(), sh))
+                            .or_insert(0) += 1;
+                    }
                 }
             }
         }
 
-        let mut needed: HashMap<(String, Option<String>), usize> = HashMap::new();
+        // Preserve rig priority order (Next -> Prev -> rest of setlist)
+        let mut ordered_specs: Vec<(SlotBlock, u64, usize)> = Vec::new();
+        let mut spec_index: HashMap<(String, Option<String>, u64), usize> = HashMap::new();
         for rig_id in &target_ids {
             if self.prewarm_gen.load(Ordering::SeqCst) != gen {
                 return;
             }
             let Ok(rig) = self.storage.load_rig(rig_id) else { continue };
-            let mut per_rig: HashMap<(String, Option<String>), usize> = HashMap::new();
+            let mut per_rig: HashMap<(String, Option<String>, u64), (SlotBlock, usize)> = HashMap::new();
             for b in rig.slots.iter().flatten() {
                 if should_pool_uid(&b.plugin_uid) {
-                    *per_rig.entry((b.plugin_uid.clone(), b.file_path.clone())).or_insert(0) += 1;
+                    let sh = compute_slot_state_hash(b);
+                    let key = (b.plugin_uid.clone(), b.file_path.clone(), sh);
+                    let entry = per_rig.entry(key).or_insert_with(|| (b.clone(), 0));
+                    entry.1 += 1;
                 }
             }
-            for (k, cnt) in per_rig {
-                let entry = needed.entry(k).or_insert(0);
-                if cnt > *entry {
-                    *entry = cnt;
+            for (key, (blk, cnt)) in per_rig {
+                if let Some(&pos) = spec_index.get(&key) {
+                    if cnt > ordered_specs[pos].2 {
+                        ordered_specs[pos].2 = cnt;
+                    }
+                } else {
+                    let pos = ordered_specs.len();
+                    spec_index.insert(key.clone(), pos);
+                    ordered_specs.push((blk, key.2, cnt));
                 }
             }
         }
 
-        for ((uid, file_path), want_cnt) in needed {
-            let have_active = active_counts.get(&(uid.clone(), file_path.clone())).copied().unwrap_or(0);
+        for (blk, want_hash, want_cnt) in ordered_specs {
+            let key = (blk.plugin_uid.clone(), blk.file_path.clone(), want_hash);
+            let have_active = active_exact.get(&key).copied().unwrap_or(0);
             let have_pooled = {
                 let pool = self.warm_plugin_pool.lock();
                 pool.iter()
                     .filter(|e| {
-                        e.meta.uid == uid
+                        e.meta.uid == blk.plugin_uid
                             && e.meta.sample_rate == sr_u32
                             && e.meta.max_block_size == max_bs
-                            && e.meta.file_path == file_path
+                            && e.meta.file_path == blk.file_path
+                            && e.meta.state_hash == Some(want_hash)
                     })
                     .count()
             };
@@ -916,28 +1076,47 @@ impl RigEngine {
                     return;
                 }
                 let t0 = std::time::Instant::now();
-                if let Ok((_, mut proc)) = self.plugin_host.load_processor(&uid, sr, max_bs) {
+                if let Ok((_, mut proc)) = self.plugin_host.load_processor(&blk.plugin_uid, sr, max_bs) {
+                    let mut state_restored = false;
+                    if let Some(ref st) = blk.state_b64 {
+                        if proc.set_state_b64(st).is_ok() {
+                            state_restored = true;
+                        }
+                    }
                     let mut loaded_fp = None;
-                    if let Some(ref fp) = file_path {
+                    if let Some(ref fp) = blk.file_path {
                         if proc.set_file(fp).is_ok() {
                             loaded_fp = Some(fp.clone());
                         }
+                    }
+                    if !state_restored || blk.format == PluginFormat::Builtin {
+                        for (&pidx, &val) in &blk.params {
+                            proc.set_param(pidx, val);
+                        }
+                    }
+                    proc.reset();
+                    if blk.format != PluginFormat::Builtin {
+                        // Pre-settle smoothers off-thread (up to 1.5s audio / 120ms wall)
+                        // so switching to this rig has ZERO delay/reverb warping!
+                        settle_plugin_smoothers(proc.as_mut(), sr_u32, 1500, 120);
                     }
                     if self.prewarm_gen.load(Ordering::SeqCst) != gen {
                         return;
                     }
                     self.park_warm_plugin(
                         SlotMeta {
-                            uid: uid.clone(),
+                            uid: blk.plugin_uid.clone(),
                             sample_rate: sr_u32,
                             max_block_size: max_bs,
                             file_path: loaded_fp,
+                            state_hash: Some(want_hash),
                         },
                         Arc::new(Mutex::new(proc)),
                     );
                     info!(
-                        "Pre-warmed {} in {:.1} ms (pool={}/{})",
-                        uid,
+                        "Pre-warmed & settled {} (hash={:016x}) in {:.1} ms (pool={}/{})",
+                        blk.plugin_uid,
+                        want_hash,
                         t0.elapsed().as_secs_f64() * 1000.0,
                         self.warm_pool_count(),
                         WARM_POOL_CAPACITY
@@ -966,6 +1145,7 @@ impl RigEngine {
     /// Capture live opaque binary states & params from loaded AU/VST3 plugins into `active_rig`.
     fn capture_live_states_into_rig(&self, rig: &mut Rig) {
         let procs = self.slot_processors.lock();
+        let mut metas = self.slot_meta.lock();
         for (i, slot_opt) in rig.slots.iter_mut().enumerate().take(MAX_SLOTS) {
             if let (Some(block), Some(proc_arc)) = (slot_opt.as_mut(), procs[i].as_ref()) {
                 let g = proc_arc.lock();
@@ -974,6 +1154,9 @@ impl RigEngine {
                 }
                 for p in g.parameters() {
                     block.params.insert(p.index, p.value);
+                }
+                if let Some(m) = metas[i].as_mut() {
+                    m.state_hash = Some(compute_slot_state_hash(block));
                 }
             }
         }
@@ -1063,7 +1246,13 @@ impl RigEngine {
         Ok(rig)
     }
 
-    pub fn rename_rig(&self, id: &str, name: String, color: Option<String>) -> Result<()> {
+    pub fn rename_rig(
+        &self,
+        id: &str,
+        name: String,
+        color: Option<String>,
+        clear_spillover: Option<bool>,
+    ) -> Result<()> {
         let clean = name.trim();
         if clean.is_empty() {
             return Err(anyhow!("Name cannot be empty"));
@@ -1074,6 +1263,9 @@ impl RigEngine {
         if let Some(ref c) = clean_color {
             rig.color = c.clone();
         }
+        if let Some(cs) = clear_spillover {
+            rig.clear_spillover = cs;
+        }
         self.storage.save_rig(&mut rig)?;
         {
             let mut active = self.active_rig.lock();
@@ -1082,11 +1274,32 @@ impl RigEngine {
                 if let Some(ref c) = clean_color {
                     active.color = c.clone();
                 }
+                if let Some(cs) = clear_spillover {
+                    active.clear_spillover = cs;
+                }
             }
         }
         *self.rigs.lock() = self.storage.list_rigs()?;
         self.emit_state_changed();
         Ok(())
+    }
+
+    pub fn set_rig_clear_spillover(&self, clear_spillover: bool) {
+        let snap = {
+            let mut rig = self.active_rig.lock();
+            rig.clear_spillover = clear_spillover;
+            rig.clone()
+        };
+        self.history.lock().push(
+            if clear_spillover {
+                "Spillover: Cut Previous Tails"
+            } else {
+                "Spillover: Allow Tails"
+            },
+            None,
+            snap,
+        );
+        self.emit_state_changed();
     }
 
     pub fn delete_rig(&self, id: &str) -> Result<()> {
@@ -1159,11 +1372,12 @@ impl RigEngine {
         let max_bs = handle.buffer_size() as usize;
 
         let (desc, shared, meta) = if let Some((mut pooled_meta, pooled_proc)) =
-            self.take_warm_plugin(uid, sr_u32, max_bs, None)
+            self.take_warm_plugin(uid, sr_u32, max_bs, None, None)
         {
             if let Some(d) = self.plugin_host.catalog().into_iter().find(|p| p.uid == uid) {
                 pooled_proc.lock().reset();
                 pooled_meta.file_path = None;
+                pooled_meta.state_hash = None;
                 (d, pooled_proc, pooled_meta)
             } else {
                 let (d, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
@@ -1175,6 +1389,7 @@ impl RigEngine {
                         sample_rate: sr_u32,
                         max_block_size: max_bs,
                         file_path: None,
+                        state_hash: None,
                     },
                 )
             }
@@ -1188,6 +1403,7 @@ impl RigEngine {
                     sample_rate: sr_u32,
                     max_block_size: max_bs,
                     file_path: None,
+                    state_hash: None,
                 },
             )
         };
@@ -1624,6 +1840,9 @@ impl RigEngine {
             }
         }
 
+        if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
+            m.state_hash = None;
+        }
         let mut rig = self.active_rig.lock();
         let label = if let Some(b) = rig.slots[slot].as_mut() {
             b.params.insert(param_index, v);
@@ -1844,6 +2063,9 @@ impl RigEngine {
             let st = g.get_state_b64().ok().flatten();
             (map, st)
         };
+        if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
+            m.state_hash = None;
+        }
         let mut rig = self.active_rig.lock();
         if let Some(b) = rig.slots[slot].as_mut() {
             b.params = params_map;
@@ -1872,6 +2094,7 @@ impl RigEngine {
         proc_arc.lock().set_file(&path)?;
         if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
             m.file_path = if path.trim().is_empty() { None } else { Some(path.clone()) };
+            m.state_hash = None;
         }
 
         let mut rig = self.active_rig.lock();

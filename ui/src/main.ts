@@ -595,6 +595,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <div><h2>Rig Output Stage</h2><div class="ed-sub">Master Level, Balance &amp; Clip Guard</div></div>
         </div>
         <div class="ed-actions">
+          <button type="button" class="btn ${rig.clear_spillover ? "warn-pill" : ""}" id="outSpilloverBtn" title="When Cut, switching into this rig flushes lingering reverb and delay tails from the previous rig">Prev Spillover: ${rig.clear_spillover ? "Cut" : "Keep"}</button>
           <button type="button" class="btn ${out.limiter_enabled ? "primary" : ""}" id="outLimBtn">Soft Clip Guard: ${out.limiter_enabled ? "ON" : "OFF"}</button>
         </div>
       </div>
@@ -620,6 +621,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       mode,
       onChange: (n) => { out.pan = n * 2 - 1; push(); },
     }));
+    el.querySelector("#outSpilloverBtn")?.addEventListener("click", () => {
+      apiPost("/api/rigs/spillover", { clear_spillover: !rig.clear_spillover });
+    });
     el.querySelector("#outLimBtn")?.addEventListener("click", () => {
       out.limiter_enabled = !out.limiter_enabled;
       apiPost("/api/io/output", out);
@@ -1092,8 +1096,12 @@ function wireHeaderEvents(s: FullStateDto) {
 
   const openRigRename = () => {
     openPop = null;
-    openRenameRigModal(s.rig.name, s.rig.color, (name, color) =>
-      apiPost("/api/rigs/rename", { id: s.rig.id, name, color }).then(() => undefined),
+    openRenameRigModal(
+      s.rig.name,
+      s.rig.color,
+      (name, color, clear_spillover) =>
+        apiPost("/api/rigs/rename", { id: s.rig.id, name, color, clear_spillover }).then(() => undefined),
+      !!s.rig.clear_spillover,
     );
   };
 

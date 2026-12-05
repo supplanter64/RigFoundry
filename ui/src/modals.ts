@@ -192,11 +192,12 @@ const RIG_COLOR_SWATCHES: [string, string][] = [
 export function openRenameRigModal(
   currentName: string,
   currentColor: string,
-  onSubmit: (name: string, color: string) => void | Promise<void>,
+  onSubmit: (name: string, color: string, clearSpillover: boolean) => void | Promise<void>,
+  currentClearSpillover = false,
 ) {
   let chosenColor = currentColor || "#3ddc97";
   openModalShell(
-    "Rename Rig",
+    "Rig Settings",
     (body, close) => {
       body.innerHTML = `
         <form id="renameRigForm" style="display:flex;flex-direction:column;gap:14px">
@@ -217,6 +218,13 @@ export function openRenameRigModal(
               ).join("")}
             </div>
           </div>
+          <label style="display:flex;align-items:flex-start;gap:8px;padding:9px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:12px;line-height:1.35">
+            <input type="checkbox" id="renameClearSpillover" ${currentClearSpillover ? "checked" : ""} style="margin-top:2px" />
+            <span>
+              <strong>Silence previous rig spillover</strong><br />
+              <span style="color:var(--muted)">Flush lingering reverb &amp; delay tails when switching into this rig</span>
+            </span>
+          </label>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
             <button type="button" class="btn" data-cancel>Cancel</button>
             <button type="submit" class="btn primary">Save</button>
@@ -225,6 +233,7 @@ export function openRenameRigModal(
       `;
 
       const input = body.querySelector("#renameRigInput") as HTMLInputElement;
+      const spillCb = body.querySelector("#renameClearSpillover") as HTMLInputElement;
       const form = body.querySelector("#renameRigForm") as HTMLFormElement;
       const swatches = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-swatch]"));
 
@@ -244,8 +253,9 @@ export function openRenameRigModal(
         e.preventDefault();
         const val = input.value.trim();
         if (!val) return;
+        const clearSpill = !!spillCb.checked;
         close();
-        await onSubmit(val, chosenColor);
+        await onSubmit(val, chosenColor, clearSpill);
       });
 
       requestAnimationFrame(() => {
