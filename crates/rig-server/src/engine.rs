@@ -139,6 +139,12 @@ pub struct LanInfoDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentDiWavDto {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullStateDto {
     pub rig: Rig,
     pub slot_runtimes: Vec<Option<SlotRuntimeDto>>,
@@ -157,6 +163,7 @@ pub struct FullStateDto {
     pub test_style: String,
     pub test_wav_name: Option<String>,
     pub test_wav_path: Option<String>,
+    pub recent_di_wavs: Vec<RecentDiWavDto>,
     pub di_recording: bool,
     pub di_recording_secs: f32,
     pub active_scene: Option<usize>,
@@ -298,10 +305,69 @@ impl RigEngine {
             let _ = engine.connect_midi(cfg.midi_input_port.clone());
         }
 
-        // Pre-load last used custom DI WAV loop if still present
-        if let Some(ref p) = cfg.test_wav_path {
-            if let Ok(clip) = CustomWavClip::load_from_wav(std::path::Path::new(p)) {
-                engine.audio.lock().handle.set_custom_wav(Some(Arc::new(clip)));
+        // Always use recorded/custom DI WAV loops (no synthesized test guitar)
+        engine.audio.lock().handle.set_test_style(TestGuitarStyle::CustomWav);
+
+        // Seed recent DI loops list (up to 7) from RigBuilder's DI folder if not yet populated
+        {
+            let mut cfg_guard = engine.config.lock();
+            if cfg_guard.recent_di_wavs.is_empty() {
+                let mut seeded: Vec<String> = Vec::new();
+                if let Some(ref p) = cfg_guard.test_wav_path {
+                    if std::path::Path::new(p).is_file() {
+                        seeded.push(p.clone());
+                    }
+                }
+                let mut di_files: Vec<(std::time::SystemTime, String)> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(engine.storage.di_dir()) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("wav"))
+                                .unwrap_or(false)
+                        {
+                            let mtime = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(std::time::UNIX_EPOCH);
+                            di_files.push((mtime, p.to_string_lossy().to_string()));
+                        }
+                    }
+                }
+                di_files.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, p) in di_files {
+                    if !seeded.contains(&p) {
+                        seeded.push(p);
+                    }
+                    if seeded.len() >= 7 {
+                        break;
+                    }
+                }
+                if !seeded.is_empty() {
+                    cfg_guard.recent_di_wavs = seeded;
+                    let _ = engine.storage.save_config(&cfg_guard);
+                }
+            }
+            let initial_wav = cfg_guard
+                .test_wav_path
+                .clone()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .or_else(|| {
+                    cfg_guard
+                        .recent_di_wavs
+                        .iter()
+                        .find(|p| std::path::Path::new(p).is_file())
+                        .cloned()
+                });
+            drop(cfg_guard);
+
+            // Pre-load last used (or newest) recorded DI WAV loop if present
+            if let Some(p) = initial_wav {
+                if let Ok(clip) = CustomWavClip::load_from_wav(std::path::Path::new(&p)) {
+                    engine.audio.lock().handle.set_custom_wav(Some(Arc::new(clip)));
+                }
             }
         }
 
@@ -533,6 +599,9 @@ impl RigEngine {
         let eq_curve = compute_eq_curve(&cfg.global_eq, sr, 96);
         let lan = build_lan_info(&cfg);
 
+        let active_wav_path = handle.custom_wav().map(|c| c.path.clone());
+        let recent_di_wavs = self.build_recent_di_dtos(&cfg, active_wav_path.as_deref());
+
         FullStateDto {
             rig,
             slot_runtimes,
@@ -548,9 +617,10 @@ impl RigEngine {
             last_midi: self.last_midi.lock().clone(),
             tuner_active: self.tuner_active.load(Ordering::Relaxed),
             test_tone: handle.test_tone_enabled(),
-            test_style: handle.test_style().as_str().to_string(),
+            test_style: TestGuitarStyle::CustomWav.as_str().to_string(),
             test_wav_name: handle.custom_wav().map(|c| c.name.clone()),
-            test_wav_path: handle.custom_wav().map(|c| c.path.clone()),
+            test_wav_path: active_wav_path,
+            recent_di_wavs,
             di_recording: handle.is_di_recording(),
             di_recording_secs: self
                 .di_recording_buf
@@ -2741,15 +2811,95 @@ impl RigEngine {
         self.emit_state_changed();
     }
 
-    pub fn set_test_tone(&self, active: Option<bool>, style: Option<TestGuitarStyle>) {
-        let a = self.audio.lock();
-        if let Some(st) = style {
-            a.handle.set_test_style(st);
+    fn build_recent_di_dtos(
+        &self,
+        cfg: &AppConfig,
+        active_path: Option<&str>,
+    ) -> Vec<RecentDiWavDto> {
+        const MAX_RECENT_DI: usize = 7;
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<RecentDiWavDto> = Vec::new();
+        let mut push_if_valid = |p: &str| {
+            if out.len() >= MAX_RECENT_DI || seen.iter().any(|s| s == p) {
+                return;
+            }
+            let path_obj = std::path::Path::new(p);
+            if !path_obj.is_file() {
+                return;
+            }
+            let name = path_obj
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("DI Loop")
+                .to_string();
+            seen.push(p.to_string());
+            out.push(RecentDiWavDto {
+                name,
+                path: p.to_string(),
+            });
+        };
+
+        for p in &cfg.recent_di_wavs {
+            push_if_valid(p);
         }
+        if let Some(p) = active_path {
+            push_if_valid(p);
+        }
+        if let Some(ref p) = cfg.test_wav_path {
+            push_if_valid(p);
+        }
+        out
+    }
+
+    fn record_recent_di_wav(&self, path: &str) {
+        const MAX_RECENT_DI: usize = 7;
+        let mut cfg = self.config.lock();
+        cfg.test_wav_path = Some(path.to_string());
+        cfg.recent_di_wavs.retain(|p| p != path);
+        cfg.recent_di_wavs.insert(0, path.to_string());
+        cfg.recent_di_wavs.truncate(MAX_RECENT_DI);
+        let _ = self.storage.save_config(&cfg);
+    }
+
+    pub fn set_test_tone(&self, active: Option<bool>, _style: Option<TestGuitarStyle>) {
+        // Always use recorded/custom DI loops; synthesized test riffs are removed.
+        let handle = self.audio.lock().handle.clone();
+        handle.set_test_style(TestGuitarStyle::CustomWav);
+
         if let Some(on) = active {
-            a.handle.set_test_tone(on);
+            if on {
+                if let Some(clip) = handle.custom_wav() {
+                    self.record_recent_di_wav(&clip.path);
+                    handle.set_test_tone(true);
+                } else {
+                    // Try loading the most recent existing DI WAV before giving up
+                    let fallback = {
+                        let cfg = self.config.lock();
+                        cfg.test_wav_path
+                            .clone()
+                            .filter(|p| std::path::Path::new(p).is_file())
+                            .or_else(|| {
+                                cfg.recent_di_wavs
+                                    .iter()
+                                    .find(|p| std::path::Path::new(p).is_file())
+                                    .cloned()
+                            })
+                    };
+                    if let Some(p) = fallback {
+                        if self.load_test_wav_file(&p, true).is_ok() {
+                            return;
+                        }
+                    }
+                    handle.set_test_tone(false);
+                    self.emit_toast(
+                        "No DI loop loaded — click ● Rec DI or Browse to pick a .wav",
+                        false,
+                    );
+                }
+            } else {
+                handle.set_test_tone(false);
+            }
         }
-        drop(a);
         self.emit_state_changed();
     }
 
@@ -2765,14 +2915,100 @@ impl RigEngine {
                 a.handle.set_test_tone(true);
             }
         }
-        {
-            let mut cfg = self.config.lock();
-            cfg.test_wav_path = Some(path.to_string());
-            let _ = self.storage.save_config(&cfg);
-        }
+        self.record_recent_di_wav(path);
         self.emit_state_changed();
         self.emit_toast(format!("Loaded DI loop: {} ({:.1}s)", name, dur), true);
         Ok(())
+    }
+
+    pub fn rename_di_wav(&self, path: &str, new_name: String) -> Result<(String, String)> {
+        let src = std::path::Path::new(path);
+        if !src.is_file() {
+            return Err(anyhow!("DI loop file not found: {}", path));
+        }
+        let trimmed = new_name.trim();
+        let without_ext = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".wav") {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
+        let safe: String = without_ext
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | ' ' | '(' | ')' | '&' | '+' | '\'' | ',')
+                {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean = safe.trim().trim_matches('.').to_string();
+        if clean.is_empty() {
+            return Err(anyhow!("Please enter a non-empty name for the DI loop"));
+        }
+
+        let parent = src
+            .parent()
+            .ok_or_else(|| anyhow!("Cannot determine folder for DI loop"))?;
+        let dest = parent.join(format!("{}.wav", clean));
+        let dest_str = dest.to_string_lossy().to_string();
+
+        if dest == src {
+            return Ok((clean, dest_str));
+        }
+
+        let same_case_insensitive = path.eq_ignore_ascii_case(&dest_str);
+        if dest.exists() && !same_case_insensitive {
+            return Err(anyhow!(
+                "A DI loop named '{}' already exists in that folder",
+                clean
+            ));
+        }
+
+        std::fs::rename(src, &dest)
+            .map_err(|e| anyhow!("Failed to rename DI loop to '{}': {}", clean, e))?;
+
+        // Update persisted config references (active test_wav_path + recent_di_wavs)
+        {
+            let mut cfg = self.config.lock();
+            if cfg.test_wav_path.as_deref() == Some(path) {
+                cfg.test_wav_path = Some(dest_str.clone());
+            }
+            for entry in &mut cfg.recent_di_wavs {
+                if entry == path {
+                    *entry = dest_str.clone();
+                }
+            }
+            // Deduplicate in place preserving order
+            let mut deduped: Vec<String> = Vec::with_capacity(cfg.recent_di_wavs.len());
+            for entry in cfg.recent_di_wavs.drain(..) {
+                if !deduped.contains(&entry) {
+                    deduped.push(entry);
+                }
+            }
+            cfg.recent_di_wavs = deduped;
+            let _ = self.storage.save_config(&cfg);
+        }
+
+        // If this loop is currently loaded in the audio engine, update its clip metadata seamlessly
+        {
+            let handle = self.audio.lock().handle.clone();
+            let is_active = handle
+                .custom_wav()
+                .map(|c| c.path == path)
+                .unwrap_or(false);
+            if is_active {
+                if let Ok(clip) = CustomWavClip::load_from_wav(&dest) {
+                    handle.set_custom_wav(Some(Arc::new(clip)));
+                }
+            }
+        }
+
+        self.emit_state_changed();
+        self.emit_toast(format!("Renamed DI loop to '{}'", clean), true);
+        Ok((clean, dest_str))
     }
 
     pub fn upload_test_wav(&self, filename: &str, bytes: &[u8], auto_play: bool) -> Result<String> {

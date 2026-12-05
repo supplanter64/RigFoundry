@@ -105,6 +105,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/cpu-profiler", post(set_cpu_profiler))
         .route("/api/audio/test-tone", post(set_test_tone))
         .route("/api/audio/di-files", get(get_di_files))
+        .route("/api/audio/di-files/rename", post(rename_di_file))
         .route("/api/audio/di-record/start", post(start_di_record))
         .route("/api/audio/di-record/stop", post(stop_di_record))
         .route(
@@ -743,6 +744,17 @@ async fn set_test_tone(State(eng): State<Arc<RigEngine>>, Json(req): Json<TestTo
 
 async fn get_di_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     Ok(Json(json!({ "files": eng.list_di_files(), "dir": eng.storage.di_dir() })))
+}
+
+#[derive(Deserialize)]
+struct RenameDiReq {
+    path: String,
+    name: String,
+}
+
+async fn rename_di_file(State(eng): State<Arc<RigEngine>>, Json(req): Json<RenameDiReq>) -> ApiResult {
+    let (name, path) = eng.rename_di_wav(&req.path, req.name)?;
+    Ok(Json(json!({ "ok": true, "name": name, "path": path })))
 }
 
 async fn start_di_record(State(eng): State<Arc<RigEngine>>) -> ApiResult {

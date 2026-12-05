@@ -100,6 +100,9 @@ export interface DiFileEntry {
 
 export const getDiFiles = () => apiGet<{ files: DiFileEntry[]; dir: string }>("/api/audio/di-files");
 
+export const renameDiFile = (path: string, name: string) =>
+  apiPost<{ ok: boolean; name: string; path: string }>("/api/audio/di-files/rename", { path, name });
+
 export async function uploadTestWav(file: File, play = true): Promise<{ ok: boolean; path: string }> {
   const qs = new URLSearchParams({ name: file.name, play: play ? "true" : "false" });
   const res = await fetch(`${BASE}/api/audio/test-wav-upload?${qs.toString()}`, {

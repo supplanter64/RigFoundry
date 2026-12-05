@@ -261,6 +261,7 @@ export interface AppConfig {
   last_rig_id: string | null;
   last_setlist_id: string | null;
   test_wav_path?: string | null;
+  recent_di_wavs?: string[];
   favorite_plugins?: string[];
   recent_plugins?: string[];
   plugin_param_overrides?: Record<string, Record<string, ParamOverride>>;
@@ -308,6 +309,11 @@ export interface TelemetryFrame {
 
 export type TestGuitarStyle = "rock" | "country" | "fingerstyle" | "swells" | "slide" | "custom_wav";
 
+export interface RecentDiWavDto {
+  name: string;
+  path: string;
+}
+
 export interface FullStateDto {
   rig: Rig;
   slot_runtimes: (SlotRuntimeDto | null)[];
@@ -326,6 +332,7 @@ export interface FullStateDto {
   test_style: TestGuitarStyle;
   test_wav_name: string | null;
   test_wav_path: string | null;
+  recent_di_wavs?: RecentDiWavDto[];
   di_recording: boolean;
   di_recording_secs: number;
   active_scene: number | null;

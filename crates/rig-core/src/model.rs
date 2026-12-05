@@ -773,6 +773,9 @@ pub struct AppConfig {
     pub last_setlist_id: Option<String>,
     #[serde(default)]
     pub test_wav_path: Option<String>,
+    /// Last up to 7 played dry DI `.wav` loop file paths (newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_di_wavs: Vec<String>,
     #[serde(default)]
     pub favorite_plugins: Vec<String>,
     #[serde(default)]
@@ -814,6 +817,7 @@ impl Default for AppConfig {
             last_rig_id: None,
             last_setlist_id: None,
             test_wav_path: None,
+            recent_di_wavs: Vec::new(),
             favorite_plugins: Vec::new(),
             recent_plugins: Vec::new(),
             plugin_param_overrides: HashMap::new(),

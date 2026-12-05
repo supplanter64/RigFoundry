@@ -1,4 +1,4 @@
-import { apiPost, connectWs, getIrFiles, getState, showToast, type CaptureFileEntry } from "./api/client";
+import { apiPost, connectWs, getIrFiles, getState, renameDiFile, showToast, type CaptureFileEntry } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
@@ -403,18 +403,26 @@ function render() {
                   <button type="button" class="btn" id="copyLanUrl" style="font-size:12px;padding:5px 8px">Copy URL</button>
                 </div>
               </div>
-              <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px">
-                <span style="color:var(--muted)">Test Guitar</span>
+              <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap">
+                <span style="color:var(--muted)">DI Loops</span>
                 <div class="test-guitar-group">
-                  <select class="test-style-sel" id="lanTestStyle" title="Test guitar playing style">
-                    <option value="rock" ${s.test_style === "rock" ? "selected" : ""}>Rock</option>
-                    <option value="country" ${s.test_style === "country" ? "selected" : ""}>Country</option>
-                    <option value="fingerstyle" ${s.test_style === "fingerstyle" ? "selected" : ""}>Fingerstyle</option>
-                    <option value="swells" ${s.test_style === "swells" ? "selected" : ""}>Gentle Swells</option>
-                    <option value="slide" ${s.test_style === "slide" ? "selected" : ""}>Slide</option>
-                    <option value="custom_wav" ${s.test_style === "custom_wav" ? "selected" : ""}>${escapeHtml(s.test_wav_name ? `WAV: ${s.test_wav_name}` : "Custom WAV…")}</option>
+                  <select class="test-style-sel" id="lanTestStyle" title="Last 7 played DI guitar loops" style="max-width:165px">
+                    ${(() => {
+                      const recent = (s.recent_di_wavs || []).slice(0, 7);
+                      if (recent.length === 0) {
+                        return `<option value="" selected>No DI loops yet…</option><option value="__browse__">Browse / Import .wav…</option>`;
+                      }
+                      const opts = recent
+                        .map(
+                          (d) =>
+                            `<option value="${escapeHtml(d.path)}" ${s.test_wav_path === d.path ? "selected" : ""}>${escapeHtml(d.name)}</option>`,
+                        )
+                        .join("");
+                      return `${opts}<option value="__browse__">Browse / Manage DI Loops…</option>`;
+                    })()}
                   </select>
-                  <button type="button" class="btn" id="lanLoadWavBtn" title="Load a custom dry DI .wav loop" style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">📂</button>
+                  <button type="button" class="btn" id="lanRenameDiBtn" title="Rename current DI loop" ${s.test_wav_path ? "" : "disabled"} style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">✎</button>
+                  <button type="button" class="btn" id="lanLoadWavBtn" title="Browse &amp; manage recorded DI .wav loops" style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">📂</button>
                   <button type="button" class="btn ${s.di_recording ? "rec-active" : "rec-btn"}" id="lanRecDiBtn" title="${s.di_recording ? "Stop recording and loop your dry DI riff" : "Record a dry DI guitar loop from your audio interface"}" style="padding:5px 8px;font-size:12px;border-left:1px solid var(--btn-line)">${s.di_recording ? "■ Stop Rec" : "● Rec"}</button>
                   <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px;border-left:1px solid var(--btn-line)">${s.test_tone ? "■ Stop" : "▶ Play"}</button>
                 </div>
@@ -456,17 +464,25 @@ function render() {
           }
           <span class="spacer"></span>
 
-          <div class="test-guitar-group" title="Audition your signal chain with a built-in DI guitar or custom .wav loop">
-            <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone">${s.test_tone ? "■ Stop" : "▶ Test Guitar"}</button>
-            <select class="test-style-sel ${s.test_tone ? "playing" : ""}" id="quickTestStyle" aria-label="Test guitar style">
-              <option value="rock" ${s.test_style === "rock" ? "selected" : ""}>Rock</option>
-              <option value="country" ${s.test_style === "country" ? "selected" : ""}>Country</option>
-              <option value="fingerstyle" ${s.test_style === "fingerstyle" ? "selected" : ""}>Fingerstyle</option>
-              <option value="swells" ${s.test_style === "swells" ? "selected" : ""}>Gentle Swells</option>
-              <option value="slide" ${s.test_style === "slide" ? "selected" : ""}>Slide</option>
-              <option value="custom_wav" ${s.test_style === "custom_wav" ? "selected" : ""}>${escapeHtml(s.test_wav_name ? `WAV: ${s.test_wav_name}` : "Custom WAV…")}</option>
+          <div class="test-guitar-group" title="Audition your signal chain with recorded dry DI .wav loops (last 7 played)">
+            <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone">${s.test_tone ? "■ Stop" : "▶ DI Loop"}</button>
+            <select class="test-style-sel ${s.test_tone ? "playing" : ""}" id="quickTestStyle" aria-label="Recent DI guitar loops" style="max-width:210px">
+              ${(() => {
+                const recent = (s.recent_di_wavs || []).slice(0, 7);
+                if (recent.length === 0) {
+                  return `<option value="" selected>No DI loops yet…</option><option value="__browse__">Browse / Import .wav…</option>`;
+                }
+                const opts = recent
+                  .map(
+                    (d) =>
+                      `<option value="${escapeHtml(d.path)}" ${s.test_wav_path === d.path ? "selected" : ""}>${escapeHtml(d.name)}</option>`,
+                  )
+                  .join("");
+                return `${opts}<option value="__browse__">Browse / Manage DI Loops…</option>`;
+              })()}
             </select>
-            <button type="button" class="btn" id="quickLoadWavBtn" title="Load a custom dry DI .wav loop" style="padding:5px 8px;border-left:1px solid var(--btn-line)">📂</button>
+            <button type="button" class="btn" id="quickRenameDiBtn" title="Rename current DI loop" ${s.test_wav_path ? "" : "disabled"} style="padding:5px 8px;border-left:1px solid var(--btn-line)">✎</button>
+            <button type="button" class="btn" id="quickLoadWavBtn" title="Browse &amp; manage recorded dry DI .wav loops" style="padding:5px 8px;border-left:1px solid var(--btn-line)">📂</button>
             <button type="button" class="btn ${s.di_recording ? "rec-active" : "rec-btn"}" id="quickRecDiBtn" title="${s.di_recording ? "Stop recording and immediately loop your dry DI riff" : "Record a dry DI riff from your audio interface and loop it while dialing in your rig"}" style="padding:5px 9px;border-left:1px solid var(--btn-line)">${s.di_recording ? "■ Stop Rec" : "● Rec DI"}</button>
           </div>
 
@@ -1431,20 +1447,43 @@ function wireHeaderEvents(s: FullStateDto) {
   });
 
   const toggleTest = () => {
-    if (!s.test_tone && s.test_style === "custom_wav" && !s.test_wav_name) {
-      openDiWavModal(s);
+    if (!s.test_tone) {
+      if (s.test_wav_path) {
+        apiPost("/api/audio/test-tone", { active: true });
+      } else if (s.recent_di_wavs && s.recent_di_wavs.length > 0) {
+        apiPost("/api/audio/test-tone", { wav_path: s.recent_di_wavs[0].path, active: true });
+      } else {
+        openDiWavModal(s);
+      }
       return;
     }
-    apiPost("/api/audio/test-tone", { active: !s.test_tone });
+    apiPost("/api/audio/test-tone", { active: false });
   };
-  const changeTestStyle = (e: Event) => {
-    const style = (e.target as HTMLSelectElement).value;
-    if (style === "custom_wav" && !s.test_wav_name) {
+  const changeDiLoop = (e: Event) => {
+    const val = (e.target as HTMLSelectElement).value;
+    if (!val || val === "__browse__") {
       openDiWavModal(s);
       render();
       return;
     }
-    apiPost("/api/audio/test-tone", { style });
+    apiPost("/api/audio/test-tone", { wav_path: val, active: true });
+  };
+  const renameCurrentDi = () => {
+    if (!s.test_wav_path) return;
+    const currentPath = s.test_wav_path;
+    const currentName = s.test_wav_name || "";
+    openPromptModal(
+      "Rename DI Loop",
+      {
+        label: "Give this recorded DI loop a memorable name",
+        defaultValue: currentName,
+        placeholder: "e.g. Clean Strat Chords 110bpm",
+        confirmText: "Rename",
+      },
+      async (nextName) => {
+        await renameDiFile(currentPath, nextName);
+      },
+    );
   };
   const toggleRecDi = () => {
     if (s.di_recording) {
@@ -1455,8 +1494,10 @@ function wireHeaderEvents(s: FullStateDto) {
   };
   document.getElementById("toggleTestTone")?.addEventListener("click", toggleTest);
   document.getElementById("quickTestTone")?.addEventListener("click", toggleTest);
-  document.getElementById("quickTestStyle")?.addEventListener("change", changeTestStyle);
-  document.getElementById("lanTestStyle")?.addEventListener("change", changeTestStyle);
+  document.getElementById("quickTestStyle")?.addEventListener("change", changeDiLoop);
+  document.getElementById("lanTestStyle")?.addEventListener("change", changeDiLoop);
+  document.getElementById("quickRenameDiBtn")?.addEventListener("click", renameCurrentDi);
+  document.getElementById("lanRenameDiBtn")?.addEventListener("click", renameCurrentDi);
   document.getElementById("quickLoadWavBtn")?.addEventListener("click", () => openDiWavModal(s));
   document.getElementById("lanLoadWavBtn")?.addEventListener("click", () => openDiWavModal(s));
   document.getElementById("quickRecDiBtn")?.addEventListener("click", toggleRecDi);

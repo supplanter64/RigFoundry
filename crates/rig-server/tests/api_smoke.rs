@@ -547,6 +547,123 @@ fn profile_real_rig_switching() {
     let _ = std::fs::remove_dir_all(tmp2);
 }
 
+fn write_tiny_wav(path: &std::path::Path) {
+    let sr: u32 = 48_000;
+    let num_samples: u32 = 1200; // 25ms
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let data_bytes = num_samples * channels as u32 * (bits_per_sample as u32 / 8);
+    let riff_size = 36 + data_bytes;
+    let mut buf = Vec::with_capacity((riff_size + 8) as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sr.to_le_bytes());
+    let byte_rate = sr * channels as u32 * (bits_per_sample as u32 / 8);
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    let block_align = channels * (bits_per_sample / 8);
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let s = ((i as f32 * 0.05).sin() * 8000.0) as i16;
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, buf).unwrap();
+}
+
+#[tokio::test]
+async fn di_loops_recent_seven_and_rename() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-di-test-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let di_dir = storage.di_dir();
+
+    // Create 9 valid DI WAV files in isolated temp storage
+    let mut paths = Vec::new();
+    for i in 1..=9 {
+        let p = di_dir.join(format!("Loop {:02}.wav", i));
+        write_tiny_wav(&p);
+        paths.push(p.to_string_lossy().to_string());
+    }
+
+    let engine = RigEngine::new(storage).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_with_listener(engine.clone(), listener, None));
+
+    async fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            path,
+            addr,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await.unwrap();
+        buf
+    }
+
+    // Play all 9 loops in sequence via /api/audio/test-tone
+    for p in &paths {
+        let payload = serde_json::json!({ "wav_path": p, "active": true }).to_string();
+        let resp = http_post(addr, "/api/audio/test-tone", &payload).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "test-tone failed: {}", resp);
+    }
+
+    // Recent list must be capped at 7, newest first (Loop 09 down to Loop 03)
+    let state = engine.full_state();
+    assert_eq!(state.test_style, "custom_wav");
+    assert_eq!(state.recent_di_wavs.len(), 7);
+    assert_eq!(state.recent_di_wavs[0].name, "Loop 09");
+    assert_eq!(state.recent_di_wavs[6].name, "Loop 03");
+    assert_eq!(state.test_wav_name.as_deref(), Some("Loop 09"));
+
+    // Playing an older loop promotes it to index 0 without growing past 7
+    engine.load_test_wav_file(&paths[4], true).unwrap(); // Loop 05
+    let state = engine.full_state();
+    assert_eq!(state.recent_di_wavs.len(), 7);
+    assert_eq!(state.recent_di_wavs[0].name, "Loop 05");
+    assert_eq!(state.recent_di_wavs[1].name, "Loop 09");
+
+    // Rename the active loop ("Loop 05" -> "Funk Strat Riff 112bpm") via HTTP
+    let rename_payload = serde_json::json!({
+        "path": paths[4],
+        "name": "Funk Strat Riff 112bpm"
+    })
+    .to_string();
+    let resp = http_post(addr, "/api/audio/di-files/rename", &rename_payload).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "rename failed: {}", resp);
+    let body_str = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(body_str).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["name"], "Funk Strat Riff 112bpm");
+    let renamed_path = v["path"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&renamed_path).is_file());
+    assert!(!std::path::Path::new(&paths[4]).exists());
+
+    // State reflects renamed active loop and updated recent_di_wavs
+    let state = engine.full_state();
+    assert_eq!(state.test_wav_name.as_deref(), Some("Funk Strat Riff 112bpm"));
+    assert_eq!(state.test_wav_path.as_deref(), Some(renamed_path.as_str()));
+    assert_eq!(state.recent_di_wavs[0].name, "Funk Strat Riff 112bpm");
+    assert_eq!(state.recent_di_wavs[0].path, renamed_path);
+
+    // Duplicate collision & empty name are rejected cleanly
+    assert!(engine.rename_di_wav(&renamed_path, "Loop 09".into()).is_err());
+    assert!(engine.rename_di_wav(&renamed_path, "   ".into()).is_err());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
 #[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {

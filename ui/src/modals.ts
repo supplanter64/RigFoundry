@@ -8,6 +8,7 @@ import {
   getState,
   pickFolder,
   removeLibraryDir,
+  renameDiFile,
   rescanPlugins,
   showToast,
   toggleCaptureFavorite,
@@ -3009,12 +3010,28 @@ export function openSetlistManagerModal(initialState: FullStateDto) {
  */
 export function openDiWavModal(state: FullStateDto) {
   openModalShell(
-    "Load Custom Dry DI Guitar (.wav)",
+    "Recorded & Local Dry DI Loops (.wav)",
     (body, close) => {
       let files: DiFileEntry[] = [];
       let diDir = "";
       let query = "";
       let loading = true;
+      let activePath = state.test_wav_path;
+      let activeName = state.test_wav_name;
+
+      const reloadFiles = () => {
+        getDiFiles()
+          .then((res) => {
+            files = res.files || [];
+            diDir = res.dir || "";
+            loading = false;
+            render();
+          })
+          .catch(() => {
+            loading = false;
+            render();
+          });
+      };
 
       const render = () => {
         const q = query.trim().toLowerCase();
@@ -3026,38 +3043,41 @@ export function openDiWavModal(state: FullStateDto) {
           <div style="display:flex;flex-direction:column;gap:12px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line)">
               <div style="min-width:0;flex:1">
-                <div style="font-size:13px;font-weight:600">Pick any dry guitar DI .wav file</div>
+                <div style="font-size:13px;font-weight:600">Pick or rename any recorded dry guitar DI .wav loop</div>
                 <div style="font-size:11px;color:var(--muted);margin-top:2px">
                   Supports 16/24/32-bit PCM &amp; 32-bit float mono/stereo WAV at any sample rate. Loops seamlessly through your rig.
                 </div>
-                ${state.test_wav_name ? `<div style="font-size:11px;color:var(--accent);margin-top:4px">Currently loaded: <b>${escapeHtml(state.test_wav_name)}</b></div>` : ""}
+                ${activeName ? `<div style="font-size:11px;color:var(--accent);margin-top:4px">Currently loaded: <b>${escapeHtml(activeName)}</b></div>` : ""}
               </div>
               <label class="btn primary" style="cursor:pointer;flex:none">
-                Choose .wav File…
+                Import .wav File…
                 <input type="file" id="diWavFileInput" accept=".wav,audio/wav" hidden />
               </label>
             </div>
 
             <div style="display:flex;gap:8px;align-items:center">
-              <input type="text" class="input-field" id="diSearchInput" placeholder="Filter saved / local DI .wav files…" value="${escapeHtml(query)}" style="flex:1" />
+              <input type="text" class="input-field" id="diSearchInput" placeholder="Filter recorded / local DI .wav files…" value="${escapeHtml(query)}" style="flex:1" />
               <button type="button" class="btn" id="diPathBtn">Load by Path…</button>
             </div>
 
             ${diDir ? `<div style="font-size:11px;color:var(--muted)">Saved DI library folder: <code>${escapeHtml(diDir)}</code></div>` : ""}
 
-            <div style="display:flex;flex-direction:column;gap:6px;max-height:320px;overflow-y:auto">
+            <div style="display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto">
               ${
                 loading
                   ? `<div style="font-size:12px;color:var(--muted);padding:12px">Scanning local DI folders…</div>`
                   : filtered.length === 0
-                    ? `<div style="font-size:12px;color:var(--muted);padding:12px">No .wav files found in your DI folders yet. Click <b>Choose .wav File…</b> above to import one.</div>`
+                    ? `<div style="font-size:12px;color:var(--muted);padding:12px">No .wav files found in your DI folders yet. Click <b>● Rec DI</b> in the toolbar to record a riff, or <b>Import .wav File…</b> above.</div>`
                     : filtered
                         .map(
                           (f) => `
-                            <button type="button" class="rig-row ${state.test_wav_path === f.path ? "current" : ""}" data-di-path="${escapeHtml(f.path)}" style="width:100%;text-align:left">
-                              <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">${escapeHtml(f.name)}</span>
-                              <span class="pill">${escapeHtml(f.folder)}</span>
-                            </button>
+                            <div class="rig-row ${activePath === f.path ? "current" : ""}" style="width:100%;display:flex;align-items:center;gap:8px">
+                              <button type="button" data-di-path="${escapeHtml(f.path)}" style="flex:1;min-width:0;display:flex;align-items:center;gap:8px;background:none;border:none;color:inherit;text-align:left;cursor:pointer;padding:0;font:inherit">
+                                <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">${escapeHtml(f.name)}</span>
+                                <span class="pill">${escapeHtml(f.folder)}</span>
+                              </button>
+                              <button type="button" class="btn" data-di-rename="${escapeHtml(f.path)}" data-di-name="${escapeHtml(f.name)}" title="Rename DI loop" style="padding:4px 8px;font-size:12px;flex:none">✎</button>
+                            </div>
                           `,
                         )
                         .join("")
@@ -3095,7 +3115,7 @@ export function openDiWavModal(state: FullStateDto) {
             "Load Dry DI .wav by Path",
             {
               label: "Absolute path to a local .wav file",
-              defaultValue: state.test_wav_path || "",
+              defaultValue: activePath || "",
               placeholder: "/Users/.../my-guitar-di.wav",
               confirmText: "Load & Play",
             },
@@ -3116,20 +3136,35 @@ export function openDiWavModal(state: FullStateDto) {
             }
           });
         });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-di-rename]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const oldPath = btn.dataset.diRename!;
+            const oldName = btn.dataset.diName || "";
+            openPromptModal(
+              "Rename DI Loop",
+              {
+                label: "Give this recorded DI loop a memorable name",
+                defaultValue: oldName,
+                placeholder: "e.g. Clean Strat Chords 110bpm",
+                confirmText: "Rename",
+              },
+              async (nextName) => {
+                const res = await renameDiFile(oldPath, nextName);
+                if (activePath === oldPath) {
+                  activePath = res.path;
+                  activeName = res.name;
+                }
+                reloadFiles();
+              },
+            );
+          });
+        });
       };
 
       render();
-      getDiFiles()
-        .then((res) => {
-          files = res.files || [];
-          diDir = res.dir || "";
-          loading = false;
-          render();
-        })
-        .catch(() => {
-          loading = false;
-          render();
-        });
+      reloadFiles();
     },
     false,
   );
