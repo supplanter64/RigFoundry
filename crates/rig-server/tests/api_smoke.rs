@@ -332,6 +332,31 @@ fn test_engine_rig_lifecycle_and_scenes() {
     engine.rename_rig(&cur_id, cur_name, None, Some(false)).unwrap();
     assert!(!engine.full_state().rig.clear_spillover);
 
+    // Per-slot CPU profiler telemetry toggles cleanly
+    assert!(engine.telemetry().slot_cpu_pct.is_none());
+    engine.set_cpu_profiler_active(true);
+    assert!(engine.telemetry().slot_cpu_pct.is_some());
+    engine.set_cpu_profiler_active(false);
+    assert!(engine.telemetry().slot_cpu_pct.is_none());
+
+    // Trim Empty Slots (compact_slots) compacts sparse chains, remaps footswitches, and restores via Undo
+    engine.create_new_rig("Sparse Compact Test".into()).unwrap();
+    engine.load_plugin_into_slot(2, "builtin:nam", None).unwrap();
+    engine.load_plugin_into_slot(6, "builtin:ir_cab", None).unwrap();
+    let mut fs_c = engine.full_state().rig.footswitches;
+    fs_c[0].mode = "stomp".into();
+    fs_c[0].target_slot = Some(6);
+    engine.set_footswitches_and_pedals(fs_c, None);
+    let (removed, new_count) = engine.compact_slots().unwrap();
+    assert_eq!(new_count, 2);
+    assert_eq!(removed, 10);
+    let st_c = engine.full_state();
+    assert_eq!(st_c.rig.slots[0].as_ref().unwrap().plugin_uid, "builtin:nam");
+    assert_eq!(st_c.rig.slots[1].as_ref().unwrap().plugin_uid, "builtin:ir_cab");
+    assert_eq!(st_c.rig.footswitches[0].target_slot, Some(1));
+    engine.undo();
+    assert_eq!(engine.full_state().rig.slots.len(), 12);
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

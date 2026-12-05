@@ -203,6 +203,7 @@ pub struct RigEngine {
     prewarm_running: AtomicBool,
     tuner_active: AtomicBool,
     spectrum_active: AtomicBool,
+    cpu_profiler_active: AtomicBool,
     spectrum_analyzer: Mutex<SpectrumAnalyzer>,
     active_scene: Mutex<Option<usize>>,
     midi_learn_target: Arc<Mutex<Option<MidiTarget>>>,
@@ -273,6 +274,7 @@ impl RigEngine {
             prewarm_running: AtomicBool::new(false),
             tuner_active: AtomicBool::new(false),
             spectrum_active: AtomicBool::new(false),
+            cpu_profiler_active: AtomicBool::new(false),
             spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new()),
             active_scene: Mutex::new(None),
             midi_learn_target: Arc::new(Mutex::new(None)),
@@ -441,6 +443,12 @@ impl RigEngine {
         } else {
             None
         };
+        let slot_cpu_pct = if self.cpu_profiler_active.load(Ordering::Relaxed) {
+            let n = self.active_rig.lock().slots.len();
+            Some(handle.telemetry.slot_cpu_snapshot(n))
+        } else {
+            None
+        };
         TelemetryFrame {
             input_rms_db: snap.in_rms_db,
             input_peak_db: snap.in_peak_db,
@@ -455,6 +463,7 @@ impl RigEngine {
             audio_running: handle.is_running(),
             tuner: snap.tuner,
             spectrum_db,
+            slot_cpu_pct,
         }
     }
 
@@ -1697,6 +1706,84 @@ impl RigEngine {
         Ok(count)
     }
 
+    /// Remove all empty slots from the active rig (keeping at least 1 slot if all slots are empty),
+    /// remapping processors, metadata, footswitches, scenes, and expression pedals cleanly.
+    /// Returns `(removed_count, new_slot_count)`.
+    pub fn compact_slots(&self) -> Result<(usize, usize)> {
+        let (snap, removed) = {
+            let mut rig = self.active_rig.lock();
+            let orig_len = rig.slots.len();
+            let mut old_to_new: Vec<Option<usize>> = vec![None; orig_len];
+            let mut new_slots: Vec<Option<SlotBlock>> = Vec::with_capacity(orig_len);
+            for (old_i, slot_opt) in rig.slots.drain(..).enumerate() {
+                if slot_opt.is_some() {
+                    old_to_new[old_i] = Some(new_slots.len());
+                    new_slots.push(slot_opt);
+                }
+            }
+            if new_slots.is_empty() {
+                new_slots.push(None);
+            }
+            let removed = orig_len.saturating_sub(new_slots.len());
+            if removed == 0 {
+                rig.slots = new_slots;
+                return Ok((0, orig_len));
+            }
+            rig.slots = new_slots;
+
+            // Remap footswitches, scene slot snapshots, and expression pedals
+            for fs in &mut rig.footswitches {
+                fs.target_slot = fs
+                    .target_slot
+                    .and_then(|s| old_to_new.get(s).copied().flatten());
+                if !fs.scene_slots.is_empty() {
+                    fs.scene_slots = fs
+                        .scene_slots
+                        .drain()
+                        .filter_map(|(k, v)| old_to_new.get(k).copied().flatten().map(|nk| (nk, v)))
+                        .collect();
+                }
+            }
+            for ep in &mut rig.expression_pedals {
+                ep.target_slot = ep
+                    .target_slot
+                    .and_then(|s| old_to_new.get(s).copied().flatten());
+            }
+
+            // Compact slot_processors and slot_meta in lockstep
+            {
+                let mut procs = self.slot_processors.lock();
+                let mut metas = self.slot_meta.lock();
+                let mut next_procs: Vec<Option<SharedProcessor>> = vec![None; MAX_SLOTS];
+                let mut next_metas: Vec<Option<SlotMeta>> = vec![None; MAX_SLOTS];
+                for (old_i, mapped) in old_to_new.iter().enumerate() {
+                    if let Some(new_i) = *mapped {
+                        if old_i < procs.len() && new_i < MAX_SLOTS {
+                            next_procs[new_i] = procs[old_i].take();
+                        }
+                        if old_i < metas.len() && new_i < MAX_SLOTS {
+                            next_metas[new_i] = metas[old_i].take();
+                        }
+                    }
+                }
+                *procs = next_procs;
+                *metas = next_metas;
+            }
+
+            (rig.clone(), removed)
+        };
+
+        let new_len = snap.slots.len();
+        self.sync_slot_layout_to_dsp(&snap);
+        self.history.lock().push(
+            format!("Trim {} Empty Slot{} ({} total)", removed, if removed == 1 { "" } else { "s" }, new_len),
+            None,
+            snap,
+        );
+        self.emit_state_changed();
+        Ok((removed, new_len))
+    }
+
     fn remap_rig_slot_indices_on_insert(rig: &mut Rig, insert_at: usize) {
         for fs in &mut rig.footswitches {
             if let Some(s) = fs.target_slot.as_mut() {
@@ -2254,6 +2341,11 @@ impl RigEngine {
         if !active {
             self.spectrum_analyzer.lock().reset();
         }
+    }
+
+    pub fn set_cpu_profiler_active(&self, active: bool) {
+        self.cpu_profiler_active.store(active, Ordering::Relaxed);
+        self.audio.lock().handle.telemetry.set_slot_cpu_enabled(active);
     }
 
     pub fn set_tempo(&self, bpm: f32) {

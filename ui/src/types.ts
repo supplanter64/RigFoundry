@@ -303,6 +303,7 @@ export interface TelemetryFrame {
   audio_running: boolean;
   tuner: TunerReading;
   spectrum_db?: number[];
+  slot_cpu_pct?: number[];
 }
 
 export type TestGuitarStyle = "rock" | "country" | "fingerstyle" | "swells" | "slide" | "custom_wav";

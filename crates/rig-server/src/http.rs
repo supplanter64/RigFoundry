@@ -74,6 +74,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/lane", post(set_slot_lane))
         .route("/api/chain/slot/add", post(add_slot))
         .route("/api/chain/slot/delete", post(delete_slot))
+        .route("/api/chain/compact", post(compact_slots))
         .route("/api/chain/slot/bypass", post(set_slot_bypass))
         .route("/api/chain/slot/param", post(set_slot_param))
         .route("/api/chain/slot/strip", post(set_slot_strip))
@@ -101,6 +102,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/stop", post(stop_audio))
         .route("/api/audio/tuner", post(set_tuner))
         .route("/api/audio/spectrum", post(set_spectrum))
+        .route("/api/audio/cpu-profiler", post(set_cpu_profiler))
         .route("/api/audio/test-tone", post(set_test_tone))
         .route("/api/audio/di-files", get(get_di_files))
         .route("/api/audio/di-record/start", post(start_di_record))
@@ -475,6 +477,11 @@ async fn delete_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>
     Ok(Json(json!({ "ok": true, "slot_count": slot_count })))
 }
 
+async fn compact_slots(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let (removed, slot_count) = eng.compact_slots()?;
+    Ok(Json(json!({ "ok": true, "removed": removed, "slot_count": slot_count })))
+}
+
 #[derive(Deserialize)]
 struct BypassReq { slot: usize, enabled: bool }
 
@@ -705,6 +712,11 @@ async fn set_tuner(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>
 
 async fn set_spectrum(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
     eng.set_spectrum_active(req.active);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn set_cpu_profiler(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
+    eng.set_cpu_profiler_active(req.active);
     Ok(Json(json!({ "ok": true })))
 }
 

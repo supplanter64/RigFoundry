@@ -128,6 +128,8 @@ pub struct SharedTelemetry {
     spectrum_enabled: AtomicBool,
     spectrum_write_pos: AtomicUsize,
     spectrum_ring: Box<[AtomicU32]>,
+    slot_cpu_enabled: AtomicBool,
+    slot_cpu_pct: Box<[AtomicU32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +150,10 @@ impl Default for SharedTelemetry {
         for _ in 0..SPECTRUM_RING_SIZE {
             ring.push(AtomicU32::new(0));
         }
+        let mut slot_cpu = Vec::with_capacity(MAX_SLOTS);
+        for _ in 0..MAX_SLOTS {
+            slot_cpu.push(AtomicU32::new(0.0_f32.to_bits()));
+        }
         Self {
             in_rms: AtomicU32::new((-96.0_f32).to_bits()),
             in_peak: AtomicU32::new((-96.0_f32).to_bits()),
@@ -160,6 +166,8 @@ impl Default for SharedTelemetry {
             spectrum_enabled: AtomicBool::new(false),
             spectrum_write_pos: AtomicUsize::new(0),
             spectrum_ring: ring.into_boxed_slice(),
+            slot_cpu_enabled: AtomicBool::new(false),
+            slot_cpu_pct: slot_cpu.into_boxed_slice(),
         }
     }
 }
@@ -171,6 +179,35 @@ impl SharedTelemetry {
 
     pub fn is_spectrum_enabled(&self) -> bool {
         self.spectrum_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_slot_cpu_enabled(&self, enabled: bool) {
+        self.slot_cpu_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            for cell in self.slot_cpu_pct.iter() {
+                cell.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn is_slot_cpu_enabled(&self) -> bool {
+        self.slot_cpu_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn store_slot_cpu(&self, slot: usize, cpu_pct: f32) {
+        if let Some(cell) = self.slot_cpu_pct.get(slot) {
+            let prev = f32::from_bits(cell.load(Ordering::Relaxed));
+            let smooth = prev * 0.85 + cpu_pct * 0.15;
+            cell.store(smooth.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn slot_cpu_snapshot(&self, count: usize) -> Vec<f32> {
+        let len = count.min(self.slot_cpu_pct.len());
+        (0..len)
+            .map(|i| f32::from_bits(self.slot_cpu_pct[i].load(Ordering::Relaxed)))
+            .collect()
     }
 
     #[inline]
@@ -619,9 +656,12 @@ impl DspGraph {
 
         // 2. Dynamic signal chain execution (Straight + Placeable Signal Splitter / Signal Mixer blocks)
         let num_slots = self.active_slots.min(self.slots.len());
+        let profile_slots = self.telemetry.is_slot_cpu_enabled();
+        let budget_sec_for_slots = n as f32 / self.sample_rate;
         let mut in_split = false;
 
         for slot in 0..num_slots {
+            let slot_t0 = if profile_slots { Some(Instant::now()) } else { None };
             let role = self.slots[slot].role;
             let enabled = self.slots[slot].enabled;
             let lane = self.slots[slot].lane;
@@ -711,6 +751,15 @@ impl DspGraph {
                         self.process_slot_on_a(slot, n);
                     }
                 }
+            }
+            if let Some(st0) = slot_t0 {
+                let pct = (st0.elapsed().as_secs_f32() / budget_sec_for_slots * 100.0).clamp(0.0, 200.0);
+                self.telemetry.store_slot_cpu(slot, pct);
+            }
+        }
+        if profile_slots {
+            for slot in num_slots..MAX_SLOTS {
+                self.telemetry.store_slot_cpu(slot, 0.0);
             }
         }
 

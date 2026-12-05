@@ -1,4 +1,4 @@
-import { apiPost, connectWs, getState, showToast } from "./api/client";
+import { apiPost, connectWs, getIrFiles, getState, showToast, type CaptureFileEntry } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
@@ -12,10 +12,67 @@ let ctrlMode: "auto" | "knobs" | "sliders" = "auto";
 let paramQuery = "";
 let showAllParams = false;
 let drawerOpen = false;
-let openPop: null | "history" | "rigMenu" | "tempo" | "lan" = null;
+let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" = null;
 let wsConnected = false;
 let tapTimes: number[] = [];
 const tuner = new TunerOverlay();
+const captureListCache: Partial<Record<"nam" | "wav", { ts: number; files: CaptureFileEntry[] }>> = {};
+
+function setOpenPop(next: typeof openPop) {
+  const wasCpu = openPop === "cpu";
+  const isCpu = next === "cpu";
+  openPop = next;
+  if (wasCpu !== isCpu) {
+    apiPost("/api/audio/cpu-profiler", { active: isCpu }).catch(() => {});
+  }
+}
+
+async function stepSlotCapture(slot: number, kind: "nam" | "wav", currentPath: string | null, delta: -1 | 1) {
+  let cached = captureListCache[kind];
+  if (!cached || Date.now() - cached.ts > 30_000) {
+    try {
+      const res = await getIrFiles(kind);
+      const files = (res.files || []).filter((f) => f.kind === kind);
+      cached = { ts: Date.now(), files };
+      captureListCache[kind] = cached;
+    } catch {
+      return;
+    }
+  }
+  const all = cached.files;
+  if (all.length === 0) {
+    showToast(`No .${kind} files found in your library yet`, false);
+    return;
+  }
+
+  // Prefer stepping within the current file's folder if it has multiple captures; otherwise step across all files.
+  let pool = all;
+  let scopeLabel = "library";
+  if (currentPath) {
+    const cur = all.find((f) => f.path === currentPath);
+    if (cur) {
+      const siblings = all.filter(
+        (f) => (f.root_id || "") === (cur.root_id || "") && (f.rel_dir || "") === (cur.rel_dir || ""),
+      );
+      if (siblings.length >= 2) {
+        pool = siblings;
+        scopeLabel = cur.folder || cur.root_label || "folder";
+      }
+    }
+  }
+
+  const curIdx = currentPath ? pool.findIndex((f) => f.path === currentPath) : -1;
+  const nextIdx =
+    curIdx < 0
+      ? delta > 0
+        ? 0
+        : pool.length - 1
+      : (curIdx + delta + pool.length) % pool.length;
+  const next = pool[nextIdx];
+  if (!next) return;
+  await apiPost("/api/chain/slot/file", { slot, path: next.path });
+  showToast(`${next.name} (${nextIdx + 1}/${pool.length} · ${scopeLabel})`, true);
+}
 
 const app = document.getElementById("app") as HTMLElement;
 
@@ -43,12 +100,64 @@ function updateTelemetryDom(t: TelemetryFrame) {
   if (outFill) outFill.style.width = `${dbToMeterPct(t.output_rms_db).toFixed(1)}%`;
   if (gateLed) gateLed.classList.toggle("open", t.gate_open);
   if (cpuEl) cpuEl.textContent = `${t.cpu_percent.toFixed(1)}% CPU · ${t.latency_ms.toFixed(1)} ms`;
+  if (openPop === "cpu") {
+    updateCpuProfilerDom(t);
+  }
   if (connText) {
     connText.textContent = t.audio_running
       ? `Live · ${(t.sample_rate / 1000).toFixed(1)}k/${t.buffer_size}`
       : "Audio Idle";
   }
   tuner.update(t.tuner);
+}
+
+function updateCpuProfilerDom(t: TelemetryFrame) {
+  const body = document.getElementById("cpuPopBody");
+  const meta = document.getElementById("cpuPopMeta");
+  if (!body || !state) return;
+  const budgetMs = t.sample_rate > 0 ? (t.buffer_size / t.sample_rate) * 1000 : 0;
+  if (meta) {
+    meta.textContent = t.audio_running
+      ? `1 RT Core · ${(t.sample_rate / 1000).toFixed(1)} kHz · ${t.buffer_size} smp · ${budgetMs.toFixed(2)} ms budget`
+      : "Audio engine idle";
+  }
+  const slotPcts = t.slot_cpu_pct || [];
+  const rig = state.rig;
+  let slotsSum = 0;
+  const rows: { label: string; pct: number; color: string; bypassed?: boolean }[] = [];
+  for (let i = 0; i < rig.slots.length; i++) {
+    const blk = rig.slots[i];
+    if (!blk) continue;
+    const pct = slotPcts[i] ?? 0;
+    slotsSum += pct;
+    rows.push({
+      label: `#${i + 1} ${blk.name}`,
+      pct,
+      color: blockAccentColor(blk.plugin_uid, blk.category),
+      bypassed: !blk.enabled,
+    });
+  }
+  const overhead = Math.max(0, t.cpu_percent - slotsSum);
+  rows.push({ label: "IO / Gate / Global EQ / Overhead", pct: overhead, color: "#64748b" });
+
+  const toUs = (pct: number) => Math.round((pct / 100) * budgetMs * 1000);
+  body.innerHTML =
+    rows
+      .map((r) => {
+        const w = Math.max(0, Math.min(100, r.pct));
+        return `<div class="cpu-prof-row ${r.bypassed ? "dim" : ""}">
+          <div class="cpu-prof-top">
+            <span class="cpu-prof-name" title="${escapeHtml(r.label)}">${escapeHtml(r.label)}${r.bypassed ? " (bypass)" : ""}</span>
+            <span class="cpu-prof-val">${r.pct.toFixed(1)}% · ${toUs(r.pct)} µs</span>
+          </div>
+          <div class="cpu-prof-track"><div class="cpu-prof-fill" style="width:${w.toFixed(1)}%;background:${r.color}"></div></div>
+        </div>`;
+      })
+      .join("") +
+    `<div class="cpu-prof-total">
+       <span>Total DSP Load</span>
+       <strong>${t.cpu_percent.toFixed(1)}% · ${toUs(t.cpu_percent)} µs / ${Math.round(budgetMs * 1000)} µs</strong>
+     </div>`;
 }
 
 async function refresh() {
@@ -199,6 +308,9 @@ function render() {
   const activeSetlist = s.setlists.find((sl) => sl.id === s.active_setlist_id);
   const themeLabel = s.config.theme === "contrast" ? "Contrast" : s.config.theme === "sunlight" ? "Sunlight" : "Dark";
 
+  const emptySlotCount = rig.slots.filter((sl) => sl === null).length;
+  const trimmableEmpty = rig.slots.length > 1 ? Math.min(emptySlotCount, rig.slots.length - 1) : 0;
+
   app.innerHTML = `
     <header class="topbar">
       <div class="rig-head">
@@ -320,10 +432,28 @@ function render() {
             <span class="meter-bar-wrap">IN <span class="meter-track"><span class="meter-fill" id="meterIn"></span></span></span>
             <span class="meter-bar-wrap">GATE <span class="gate-led" id="gateLed"></span></span>
             <span class="meter-bar-wrap">OUT <span class="meter-track"><span class="meter-fill" id="meterOut"></span></span></span>
-            <span id="cpuStat">0.0% CPU</span>
+            <div class="pop-wrap">
+              <button type="button" class="cpu-stat-btn ${openPop === "cpu" ? "active" : ""}" id="cpuStatBtn" title="Click for live per-slot DSP CPU breakdown">
+                <span id="cpuStat">0.0% CPU</span> ▾
+              </button>
+              <div class="popover left" id="cpuPop" ${openPop === "cpu" ? "" : "hidden"} style="width:320px">
+                <div style="display:flex;flex-direction:column;gap:8px">
+                  <div class="label-xs">Per-Slot DSP Profiler</div>
+                  <div id="cpuPopMeta" style="font-size:11px;color:var(--muted)">Measuring…</div>
+                  <div id="cpuPopBody" style="display:flex;flex-direction:column;gap:7px">
+                    <div class="label-xs" style="opacity:.7">Collecting audio frames…</div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <span class="label-xs" style="opacity:.75">Drag blocks to reorder · Click LED or double-click to bypass</span>
+          ${
+            trimmableEmpty > 0
+              ? `<button type="button" class="btn" id="trimEmptySlotsBtn" style="padding:4px 9px;font-size:11px" title="Remove all ${trimmableEmpty} unused empty slot${trimmableEmpty === 1 ? "" : "s"} from this rig (Undo to restore)">Trim Empty (${trimmableEmpty})</button>`
+              : ""
+          }
           <span class="spacer"></span>
 
           <div class="test-guitar-group" title="Audition your signal chain with a built-in DI guitar or custom .wav loop">
@@ -749,8 +879,10 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
     ${
       isFileBlock
-        ? `<div style="display:flex;gap:8px;align-items:center;margin-bottom:14px;padding:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap">
+        ? `<div style="display:flex;gap:6px;align-items:center;margin-bottom:14px;padding:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap">
             <span class="label-xs">${block.plugin_uid === "builtin:ir_cab" ? "Impulse Response (.wav)" : "NAM Capture (.nam)"}</span>
+            <button type="button" class="btn" id="prevCapBtn" style="padding:5px 9px" title="Load previous ${block.plugin_uid === "builtin:nam" ? ".nam capture" : ".wav IR"} in folder">‹</button>
+            <button type="button" class="btn" id="nextCapBtn" style="padding:5px 9px" title="Load next ${block.plugin_uid === "builtin:nam" ? ".nam capture" : ".wav IR"} in folder">›</button>
             <input type="text" class="input-field" id="slotFilePath" value="${escapeHtml(block.file_path || "")}" placeholder="${block.plugin_uid === "builtin:ir_cab" ? "/path/to/cab-ir.wav" : "/path/to/amp-capture.nam"}" style="flex:1;min-width:min(220px,100%)" />
             <button type="button" class="btn" id="loadSlotFile">Load Path</button>
             <button type="button" class="btn primary" id="browseIrBtn">${block.plugin_uid === "builtin:nam" ? "Browse .nam Captures…" : "Browse .wav IRs…"}</button>
@@ -1067,21 +1199,54 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     apiPost("/api/chain/slot/strip", { slot, strip });
   });
 
+  el.querySelector("#prevCapBtn")?.addEventListener("click", () => {
+    const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
+    stepSlotCapture(slot, kind, block.file_path || null, -1);
+  });
+  el.querySelector("#nextCapBtn")?.addEventListener("click", () => {
+    const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
+    stepSlotCapture(slot, kind, block.file_path || null, 1);
+  });
   el.querySelector("#loadSlotFile")?.addEventListener("click", () => {
     const path = (el.querySelector("#slotFilePath") as HTMLInputElement)?.value.trim();
     if (path) apiPost("/api/chain/slot/file", { slot, path }).then(() => showToast("Loaded audio file", true));
   });
   el.querySelector("#browseIrBtn")?.addEventListener("click", () => {
     const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
+    delete captureListCache[kind];
     openCaptureBrowserModal(slot, kind, block.file_path || null);
   });
 }
 
 function wireHeaderEvents(s: FullStateDto) {
   const togglePop = (name: typeof openPop) => {
-    openPop = openPop === name ? null : name;
+    setOpenPop(openPop === name ? null : name);
     render();
   };
+
+  document.getElementById("cpuStatBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePop("cpu");
+  });
+
+  document.getElementById("trimEmptySlotsBtn")?.addEventListener("click", async () => {
+    // Track which occupied slot was selected so selection stays on the same block after compacting
+    let remappedSlot: number | null = null;
+    if (selected.kind === "slot" && s.rig.slots[selected.slot]) {
+      remappedSlot = s.rig.slots.slice(0, selected.slot).filter((x) => x !== null).length;
+    }
+    const res = await apiPost<{ ok: boolean; removed: number; slot_count: number }>("/api/chain/compact", {});
+    if (selected.kind === "slot") {
+      if (remappedSlot !== null) {
+        selected = { kind: "slot", slot: remappedSlot };
+      } else if (selected.slot >= res.slot_count) {
+        selected = { kind: "slot", slot: Math.max(0, res.slot_count - 1) };
+      }
+    }
+    if (res.removed > 0) {
+      showToast(`Trimmed ${res.removed} empty slot${res.removed === 1 ? "" : "s"} (Undo to restore)`, true);
+    }
+  });
 
   const triggerRigSwitch = (path: string, body: unknown) => {
     const pick = document.getElementById("openDrawer");
@@ -1349,7 +1514,7 @@ function wireHeaderEvents(s: FullStateDto) {
 // Global click outside popover & keyboard shortcuts
 document.addEventListener("click", (e) => {
   if (openPop && !(e.target as HTMLElement).closest(".pop-wrap")) {
-    openPop = null;
+    setOpenPop(null);
     render();
   }
 });
@@ -1358,7 +1523,7 @@ document.addEventListener("keydown", (e) => {
   if ((e.target as HTMLElement)?.matches("input, textarea, select")) return;
   if (e.key === "Escape") {
     if (tuner.isOpen()) { tuner.close(); render(); return; }
-    if (drawerOpen || openPop) { drawerOpen = false; openPop = null; render(); }
+    if (drawerOpen || openPop) { drawerOpen = false; setOpenPop(null); render(); }
   } else if (e.key === "t" || e.key === "T") {
     tuner.toggle();
     render();

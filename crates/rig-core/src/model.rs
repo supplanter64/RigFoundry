@@ -843,6 +843,9 @@ pub struct TelemetryFrame {
     /// Optional 64-bin log-spaced post-EQ spectrum (20 Hz..20 kHz, dBFS) streamed while Global EQ is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectrum_db: Option<Vec<f32>>,
+    /// Optional per-slot DSP CPU utilization (% of audio buffer budget) streamed while CPU profiler is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cpu_pct: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

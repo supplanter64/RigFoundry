@@ -194,6 +194,30 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #3ddc97 0%, #3ddc97 72%, #f2b84b 88%, #ef4444 100%); transition: width 45ms linear; }
 .gate-led { width: 7px; height: 7px; border-radius: 50%; background: var(--off); }
 .gate-led.open { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.cpu-stat-btn {
+  border: 1px solid transparent; background: transparent; color: var(--muted);
+  font-size: 11px; font-variant-numeric: tabular-nums; padding: 2px 6px; border-radius: 6px;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+}
+.cpu-stat-btn:hover, .cpu-stat-btn.active {
+  color: var(--text); background: var(--btn); border-color: var(--btn-line);
+}
+.cpu-prof-row { display: flex; flex-direction: column; gap: 3px; }
+.cpu-prof-row.dim { opacity: 0.52; }
+.cpu-prof-top {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 11px;
+}
+.cpu-prof-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.cpu-prof-val { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.cpu-prof-track {
+  height: 5px; border-radius: 99px; background: #0b0c0e; border: 1px solid var(--line); overflow: hidden;
+}
+.cpu-prof-fill { height: 100%; border-radius: 99px; transition: width 80ms linear; }
+.cpu-prof-total {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  padding-top: 7px; border-top: 1px solid var(--line); font-size: 11px; color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---- SVG Signal Chain ---- */
 .chain-scroll {
