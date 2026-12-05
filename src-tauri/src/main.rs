@@ -59,17 +59,29 @@ fn main() {
                 }
             }));
 
-            // Locate built UI dist directory for both desktop WebView and LAN remote (/ and /perform)
-            let ui_dist = app
+            // Locate built UI dist directory for both desktop WebView and LAN remote (/ and /perform).
+            // Inside a packaged macOS .app bundle, prefer the bundled resource_dir/ui; when running
+            // standalone from target/debug or target/release, prefer the live workspace ui/dist so
+            // `npm run build:ui` changes take effect immediately without re-bundling.
+            let in_app_bundle = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.contains(".app/Contents/MacOS/")))
+                .unwrap_or(false);
+            let bundled_ui = app
                 .path()
                 .resource_dir()
                 .ok()
                 .map(|d| d.join("ui"))
-                .filter(|p| p.exists())
-                .or_else(|| {
-                    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/dist");
-                    if dev.exists() { Some(dev) } else { None }
-                });
+                .filter(|p| p.exists());
+            let workspace_ui = {
+                let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/dist");
+                if dev.exists() { Some(dev) } else { None }
+            };
+            let ui_dist = if in_app_bundle {
+                bundled_ui.or(workspace_ui)
+            } else {
+                workspace_ui.or(bundled_ui)
+            };
             info!("Serving RigBuilder UI from: {:?}", ui_dist);
 
             let eng_server = engine_for_setup.clone();

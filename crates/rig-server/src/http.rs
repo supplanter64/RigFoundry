@@ -51,6 +51,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/ir-files", get(get_ir_files))
         .route("/api/files/library/add", post(add_library_dir))
         .route("/api/files/library/remove", post(remove_library_dir))
+        .route("/api/files/favorite", post(toggle_capture_favorite))
         .route("/api/files/pick-folder", post(pick_folder))
         .route("/api/rigs/load", post(load_rig))
         .route("/api/rigs/save", post(save_rig))
@@ -233,6 +234,19 @@ async fn remove_library_dir(
 ) -> ApiResult {
     eng.remove_capture_library_dir(&req.kind, &req.path)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct CaptureFavReq {
+    path: String,
+}
+
+async fn toggle_capture_favorite(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<CaptureFavReq>,
+) -> ApiResult {
+    let favorite = eng.toggle_capture_favorite(req.path)?;
+    Ok(Json(json!({ "ok": true, "favorite": favorite })))
 }
 
 #[derive(Deserialize, Default)]

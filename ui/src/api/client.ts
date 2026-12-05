@@ -59,6 +59,8 @@ export interface CaptureFileEntry {
   root_label?: string;
   kind: "nam" | "wav";
   path: string;
+  favorite?: boolean;
+  recent_rank?: number | null;
 }
 
 export interface CaptureLibraryRoot {
@@ -80,6 +82,9 @@ export const addLibraryDir = (kind: "nam" | "wav", path: string) =>
 
 export const removeLibraryDir = (kind: "nam" | "wav", path: string) =>
   apiPost<{ ok: boolean }>("/api/files/library/remove", { kind, path });
+
+export const toggleCaptureFavorite = (path: string) =>
+  apiPost<{ ok: boolean; favorite: boolean }>("/api/files/favorite", { path });
 
 export const pickFolder = (prompt?: string) =>
   apiPost<{ ok: boolean; path?: string; cancelled?: boolean; unsupported?: boolean }>(

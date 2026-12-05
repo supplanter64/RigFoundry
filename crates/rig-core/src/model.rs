@@ -782,6 +782,12 @@ pub struct AppConfig {
     /// User-configured library folders scanned for `.wav` cabinet impulse responses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ir_library_dirs: Vec<String>,
+    /// User-favorited `.nam` / `.wav` capture file paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_captures: Vec<String>,
+    /// Most-recently loaded `.nam` / `.wav` capture file paths (newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_captures: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -809,6 +815,8 @@ impl Default for AppConfig {
             plugin_param_overrides: HashMap::new(),
             nam_library_dirs: Vec::new(),
             ir_library_dirs: Vec::new(),
+            favorite_captures: Vec::new(),
+            recent_captures: Vec::new(),
         }
     }
 }

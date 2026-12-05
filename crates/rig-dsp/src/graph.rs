@@ -108,6 +108,10 @@ pub enum DspCommand {
     SetGlobalEq(GlobalEqConfig),
     SetTunerActive(bool),
     SwapSlots(usize, usize),
+    /// Smoothly ramp live output down to silence before swapping rig slots (raised-cosine S-curve).
+    BeginRigFadeOut { duration_ms: u32 },
+    /// Smoothly ramp newly loaded rig output up to unity after swapping rig slots (raised-cosine S-curve).
+    BeginRigFadeIn { duration_ms: u32 },
     ResetAll,
 }
 
@@ -317,6 +321,12 @@ pub struct DspGraph {
     tuner: ChromaticTuner,
     tuner_active: bool,
     tuner_frames_accum: usize,
+    // Smooth click-free rig-switch crossfade envelope (1.0 steady state, 0.0 during swap)
+    rig_xfade_gain: f32,
+    rig_xfade_start: f32,
+    rig_xfade_target: f32,
+    rig_xfade_pos: usize,
+    rig_xfade_len: usize,
     // Lock-free command channel & telemetry
     cmd_rx: Consumer<DspCommand>,
     telemetry: Arc<SharedTelemetry>,
@@ -356,6 +366,11 @@ impl DspGraph {
             tuner: ChromaticTuner::new(sample_rate),
             tuner_active: false,
             tuner_frames_accum: 0,
+            rig_xfade_gain: 1.0,
+            rig_xfade_start: 1.0,
+            rig_xfade_target: 1.0,
+            rig_xfade_pos: 0,
+            rig_xfade_len: 0,
             cmd_rx,
             telemetry,
         };
@@ -451,6 +466,25 @@ impl DspGraph {
                     if a < self.slots.len() && b < self.slots.len() {
                         self.slots.swap(a, b);
                     }
+                }
+                DspCommand::BeginRigFadeOut { duration_ms } => {
+                    let len = ((duration_ms.clamp(2, 100) as f32 * 0.001) * self.sample_rate)
+                        .round()
+                        .max(1.0) as usize;
+                    self.rig_xfade_start = self.rig_xfade_gain;
+                    self.rig_xfade_target = 0.0;
+                    self.rig_xfade_pos = 0;
+                    self.rig_xfade_len = len;
+                }
+                DspCommand::BeginRigFadeIn { duration_ms } => {
+                    let len = ((duration_ms.clamp(2, 100) as f32 * 0.001) * self.sample_rate)
+                        .round()
+                        .max(1.0) as usize;
+                    self.rig_xfade_gain = 0.0;
+                    self.rig_xfade_start = 0.0;
+                    self.rig_xfade_target = 1.0;
+                    self.rig_xfade_pos = 0;
+                    self.rig_xfade_len = len;
                 }
                 DspCommand::ResetAll => {
                     for s in &mut self.slots {
@@ -737,6 +771,23 @@ impl DspGraph {
             if !l.is_finite() { l = 0.0; }
             if !r.is_finite() { r = 0.0; }
 
+            // Click-free raised-cosine rig-switch fade envelope
+            if self.rig_xfade_len > 0 {
+                self.rig_xfade_pos += 1;
+                let t = (self.rig_xfade_pos as f32 / self.rig_xfade_len as f32).min(1.0);
+                let s = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                self.rig_xfade_gain =
+                    self.rig_xfade_start + (self.rig_xfade_target - self.rig_xfade_start) * s;
+                if self.rig_xfade_pos >= self.rig_xfade_len {
+                    self.rig_xfade_gain = self.rig_xfade_target;
+                    self.rig_xfade_len = 0;
+                }
+            }
+            if self.rig_xfade_gain < 0.9999 {
+                l *= self.rig_xfade_gain;
+                r *= self.rig_xfade_gain;
+            }
+
             out_l[i] = l;
             out_r[i] = r;
 
@@ -920,5 +971,51 @@ mod tests {
         graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
         graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
         assert!((out_l[200] - 0.1).abs() < 1e-5, "expected exact dry 0.1 when bypassed, got {}", out_l[200]);
+    }
+
+    #[test]
+    fn test_rig_crossfade_is_smooth_and_click_free() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let telem = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, telem);
+
+        tx.push(DspCommand::SetInput(InputConfig { gate_enabled: false, ..InputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig { limiter_enabled: false, ..OutputConfig::default() })).unwrap();
+
+        let in_l = vec![0.5_f32; 256];
+        let in_r = vec![0.5_f32; 256];
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+
+        // Steady state at 0.5
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert!((out_l[255] - 0.5).abs() < 1e-5);
+
+        // Trigger 10 ms fade-out (480 samples at 48 kHz)
+        tx.push(DspCommand::BeginRigFadeOut { duration_ms: 10 }).unwrap();
+        let mut prev = out_l[255];
+        let mut max_step = 0.0_f32;
+        for _ in 0..3 {
+            graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+            for &s in &out_l {
+                max_step = max_step.max((s - prev).abs());
+                prev = s;
+            }
+        }
+        assert!(prev.abs() < 1e-5, "fade-out should reach exact silence, got {}", prev);
+        assert!(max_step < 0.01, "fade-out had discontinuity jump {}", max_step);
+
+        // Trigger 15 ms fade-in (720 samples at 48 kHz)
+        tx.push(DspCommand::BeginRigFadeIn { duration_ms: 15 }).unwrap();
+        let mut max_in_step = 0.0_f32;
+        for _ in 0..4 {
+            graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+            for &s in &out_l {
+                max_in_step = max_in_step.max((s - prev).abs());
+                prev = s;
+            }
+        }
+        assert!((prev - 0.5).abs() < 1e-5, "fade-in should return to unity 0.5, got {}", prev);
+        assert!(max_in_step < 0.01, "fade-in had discontinuity jump {}", max_in_step);
     }
 }

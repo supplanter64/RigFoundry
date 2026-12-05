@@ -10,6 +10,7 @@ import {
   removeLibraryDir,
   rescanPlugins,
   showToast,
+  toggleCaptureFavorite,
   uploadTestWav,
   type CaptureFileEntry,
   type CaptureLibraryRoot,
@@ -2247,6 +2248,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
   let defaultDir = "";
   let activePath = currentPath || null;
   let selectedKey = "__all__";
+  let filterTab: "all" | "favorites" | "recent" = "all";
   let query = "";
   let auditionMode = true;
   let showPathAdd = false;
@@ -2379,11 +2381,19 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
       const loadFile = async (entry: CaptureFileEntry, closeAfter: boolean) => {
         await apiPost("/api/chain/slot/file", { slot, path: entry.path });
         activePath = entry.path;
+        // Optimistically update recent ranks so the Recent tab stays immediately accurate
+        for (const f of allFiles) {
+          if (f.path === entry.path) {
+            f.recent_rank = 0;
+          } else if (typeof f.recent_rank === "number") {
+            f.recent_rank += 1;
+          }
+        }
         showToast(`Loaded ${entry.name}`, true);
         if (closeAfter) {
           close();
         } else {
-          renderFilesOnly();
+          renderAll();
         }
       };
 
@@ -2417,8 +2427,12 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
 
       const computeFiltered = (): CaptureFileEntry[] => {
         const q = query.trim().toLowerCase();
-        return allFiles.filter((f) => {
-          if (selectedKey !== "__all__") {
+        const matches = allFiles.filter((f) => {
+          if (filterTab === "favorites") {
+            if (!f.favorite) return false;
+          } else if (filterTab === "recent") {
+            if (typeof f.recent_rank !== "number") return false;
+          } else if (selectedKey !== "__all__") {
             const sep = selectedKey.indexOf("::");
             const selRoot = sep >= 0 ? selectedKey.slice(0, sep) : selectedKey;
             const selRel = sep >= 0 ? selectedKey.slice(sep + 2) : "";
@@ -2431,9 +2445,18 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
           if (!q) return true;
           return `${f.name} ${f.rel_dir || f.folder} ${f.root_label || ""}`.toLowerCase().includes(q);
         });
+        if (filterTab === "recent") {
+          matches.sort((a, b) => (a.recent_rank ?? 9999) - (b.recent_rank ?? 9999));
+        } else {
+          // Put favorites gently ahead when viewing All without breaking alphabetical order within each group?
+          // Keep clean alphabetical order in folder browsing; favorites have their dedicated ★ tab.
+        }
+        return matches;
       };
 
       const breadcrumbText = (): string => {
+        if (filterTab === "favorites") return "★ Favorite Captures";
+        if (filterTab === "recent") return "Recent Captures (Newest First)";
         if (selectedKey === "__all__") return "All Library Folders";
         const sep = selectedKey.indexOf("::");
         const selRoot = sep >= 0 ? selectedKey.slice(0, sep) : selectedKey;
@@ -2454,14 +2477,20 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
         crumbEl.textContent = breadcrumbText();
 
         if (currentFiltered.length === 0) {
-          countEl.textContent = allFiles.length === 0
-            ? `No .${kind} files found yet. Click "+ Add Folder…" to point RigBuilder at your ${kind.toUpperCase()} folder (or drop files into ${defaultDir}).`
-            : `No matching .${kind} files in this folder.`;
+          countEl.textContent =
+            filterTab === "favorites"
+              ? `No favorite .${kind} files yet — click the ★ star on any capture to save it here.`
+              : filterTab === "recent"
+                ? `No recently loaded .${kind} files yet.`
+                : allFiles.length === 0
+                  ? `No .${kind} files found yet. Click "+ Add Folder…" to point RigBuilder at your ${kind.toUpperCase()} folder (or drop files into ${defaultDir}).`
+                  : `No matching .${kind} files in this folder.`;
           listEl.innerHTML = `<div class="empty-cta" style="padding:28px 12px">
             <div class="label-xs">${escapeHtml(countEl.textContent)}</div>
             ${selectedKey !== "__all__" && query ? `<button type="button" class="btn" id="capSearchAllBtn">Search Across All Folders</button>` : ""}
           </div>`;
           listEl.querySelector("#capSearchAllBtn")?.addEventListener("click", () => {
+            filterTab = "all";
             selectedKey = "__all__";
             renderAll();
           });
@@ -2478,41 +2507,54 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
           shown
             .map((f, idx) => {
               const isLoaded = activePath === f.path;
+              const isFav = !!f.favorite;
+              const isRecent = typeof f.recent_rank === "number";
               const sub = f.rel_dir
                 ? `${f.root_label || ""} / ${f.rel_dir}`
                 : f.root_label || f.folder;
-              return `<button type="button" class="cap-file-row ${isLoaded ? "loaded" : ""}" data-cap-idx="${idx}" style="--cat:${accent}">
+              return `<div class="cap-file-row ${isLoaded ? "loaded" : ""}" role="button" tabindex="0" data-cap-idx="${idx}" style="--cat:${accent}">
                 <span class="cap-file-meta">
                   <span class="cap-file-name">${escapeHtml(f.name)}</span>
                   <span class="cap-file-sub">${escapeHtml(sub)}</span>
                 </span>
-                ${isLoaded ? `<span class="pill builtin">Loaded</span>` : `<span class="pill">${kind.toUpperCase()}</span>`}
-              </button>`;
+                <span class="cap-file-acts">
+                  ${isLoaded ? `<span class="pill builtin">Loaded</span>` : isRecent && filterTab === "recent" ? `<span class="pill recent">Recent</span>` : `<span class="pill">${kind.toUpperCase()}</span>`}
+                  <button type="button" class="fav-star ${isFav ? "on" : ""}" data-cap-fav="${idx}" title="${isFav ? "Remove from Favorites" : "Add to Favorites"}">${isFav ? "★" : "☆"}</button>
+                </span>
+              </div>`;
             })
             .join("") +
           (currentFiltered.length > shown.length
             ? `<button type="button" class="btn" id="capShowMore" style="justify-content:center;margin-top:6px">Show More (${currentFiltered.length - shown.length} remaining)</button>`
             : "");
 
-        listEl.querySelectorAll<HTMLButtonElement>(".cap-file-row").forEach((row) => {
+        listEl.querySelectorAll<HTMLElement>(".cap-file-row").forEach((row) => {
           const idx = parseInt(row.dataset.capIdx!, 10);
           const entry = currentFiltered[idx];
           if (!entry) return;
           row.addEventListener("click", async () => {
-            row.disabled = true;
-            try {
-              await loadFile(entry, !auditionMode);
-            } finally {
-              row.disabled = false;
-            }
+            await loadFile(entry, !auditionMode);
           });
           row.addEventListener("dblclick", async () => {
-            row.disabled = true;
-            try {
-              await loadFile(entry, true);
-            } finally {
-              row.disabled = false;
+            await loadFile(entry, true);
+          });
+          row.addEventListener("keydown", async (ke) => {
+            if (ke.key === "Enter" || ke.key === " ") {
+              ke.preventDefault();
+              await loadFile(entry, !auditionMode);
             }
+          });
+        });
+
+        listEl.querySelectorAll<HTMLButtonElement>("[data-cap-fav]").forEach((star) => {
+          star.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const idx = parseInt(star.dataset.capFav!, 10);
+            const entry = currentFiltered[idx];
+            if (!entry) return;
+            const res = await toggleCaptureFavorite(entry.path);
+            entry.favorite = res.favorite;
+            renderAll();
           });
         });
 
@@ -2524,9 +2566,16 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
 
       const renderAll = () => {
         const treeNodes = buildTree();
+        const favCount = allFiles.filter((f) => !!f.favorite).length;
+        const recentCount = allFiles.filter((f) => typeof f.recent_rank === "number").length;
         body.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:10px;height:100%;min-height:0">
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <div class="seg" id="capTabs">
+                <button type="button" data-cap-tab="all" class="${filterTab === "all" ? "active" : ""}">All (${allFiles.length})</button>
+                <button type="button" data-cap-tab="favorites" class="${filterTab === "favorites" ? "active" : ""}">★ Favorites (${favCount})</button>
+                <button type="button" data-cap-tab="recent" class="${filterTab === "recent" ? "active" : ""}">Recent (${recentCount})</button>
+              </div>
               <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} .${kind} files by name or folder…" style="flex:1;min-width:min(180px,100%)" />
               <button type="button" class="btn primary" id="capPickDirBtn" title="Choose a folder on your Mac to add to your ${kind.toUpperCase()} library">📂 + Add Folder…</button>
               <button type="button" class="btn ${showPathAdd ? "active-pill" : ""}" id="capTogglePathBtn" title="Type or paste a folder path (supports ~)">+ Path</button>
@@ -2572,6 +2621,14 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
             </div>
           </div>
         `;
+
+        body.querySelectorAll<HTMLButtonElement>("#capTabs button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            filterTab = btn.dataset.capTab as "all" | "favorites" | "recent";
+            maxShown = 250;
+            renderAll();
+          });
+        });
 
         const qEl = body.querySelector<HTMLInputElement>("#capQ")!;
         qEl.addEventListener("input", () => {
@@ -2699,6 +2756,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
         body.querySelectorAll<HTMLElement>("[data-tree-key]").forEach((row) => {
           row.addEventListener("click", () => {
             const k = row.dataset.treeKey!;
+            filterTab = "all";
             selectedKey = k;
             if (k !== "__all__") expandedKeys.add(k);
             maxShown = 250;

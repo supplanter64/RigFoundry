@@ -293,6 +293,20 @@ fn test_engine_rig_lifecycle_and_scenes() {
         .expect("TwinClean.nam should be discovered");
     assert_eq!(found_nam["rel_dir"].as_str(), Some("Tone Junkie/Deluxe"));
     assert_eq!(found_nam["root_id"].as_str(), Some(added_nam.as_str()));
+    assert_eq!(found_nam["favorite"].as_bool(), Some(false));
+
+    // Toggle favorite on TwinClean.nam and verify it appears in library metadata
+    let twin_path = found_nam["path"].as_str().unwrap().to_string();
+    assert!(engine.toggle_capture_favorite(twin_path.clone()).unwrap());
+    let nam_lib_fav = engine.list_capture_library(Some("nam"));
+    let found_nam_fav = nam_lib_fav["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str() == Some(twin_path.as_str()))
+        .unwrap();
+    assert_eq!(found_nam_fav["favorite"].as_bool(), Some(true));
+    assert!(!engine.toggle_capture_favorite(twin_path).unwrap());
 
     let ir_lib = engine.list_capture_library(Some("wav"));
     let ir_files = ir_lib["files"].as_array().unwrap();

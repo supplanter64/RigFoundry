@@ -265,6 +265,8 @@ export interface AppConfig {
   plugin_param_overrides?: Record<string, Record<string, ParamOverride>>;
   nam_library_dirs?: string[];
   ir_library_dirs?: string[];
+  favorite_captures?: string[];
+  recent_captures?: string[];
 }
 
 export interface LanInfoDto {

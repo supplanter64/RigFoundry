@@ -570,6 +570,15 @@ impl RigEngine {
         let sr = sr_u32 as f64;
         let max_bs = handle.buffer_size() as usize;
 
+        // Smooth 10 ms raised-cosine fade-out when switching live rigs so ringing notes never click
+        // or leak dry audio while slots detach and reused plugins restore their state.
+        let fade_live_switch =
+            handle.is_running() && self.slot_processors.lock().iter().any(|p| p.is_some());
+        if fade_live_switch {
+            handle.send(DspCommand::BeginRigFadeOut { duration_ms: 10 });
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+
         // 1. Detach current slots cleanly & close any open native GUIs so we can safely reuse or park them
         //    without holding `slot_processors.lock()` during slow plugin loads / state restores.
         let mut current_available: Vec<(usize, SlotMeta, SharedProcessor)> = Vec::new();
@@ -790,6 +799,9 @@ impl RigEngine {
                     routing_params: item.routing_params,
                 });
             }
+        }
+        if fade_live_switch {
+            handle.send(DspCommand::BeginRigFadeIn { duration_ms: 15 });
         }
 
         info!(
@@ -1868,6 +1880,16 @@ impl RigEngine {
         }
         let snap = rig.clone();
         drop(rig);
+
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            let mut cfg = self.config.lock();
+            cfg.recent_captures.retain(|p| p != trimmed);
+            cfg.recent_captures.insert(0, trimmed.to_string());
+            cfg.recent_captures.truncate(30);
+            let _ = self.storage.save_config(&cfg);
+        }
+
         self.history.lock().push(format!("Load file (Slot {})", slot + 1), None, snap);
         self.emit_state_changed();
         Ok(())
@@ -2901,13 +2923,44 @@ impl RigEngine {
         Ok(())
     }
 
+    pub fn toggle_capture_favorite(&self, path: String) -> Result<bool> {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Capture path cannot be empty"));
+        }
+        let mut cfg = self.config.lock();
+        let is_fav = if let Some(pos) = cfg.favorite_captures.iter().position(|p| p == &trimmed) {
+            cfg.favorite_captures.remove(pos);
+            false
+        } else {
+            cfg.favorite_captures.push(trimmed);
+            true
+        };
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(is_fav)
+    }
+
     pub fn list_capture_library(&self, kind_filter: Option<&str>) -> serde_json::Value {
         let want_nam = kind_filter.map(|k| k == "nam").unwrap_or(true);
         let want_wav = kind_filter.map(|k| k == "wav" || k == "ir").unwrap_or(true);
 
-        let (custom_nam_dirs, custom_ir_dirs) = {
+        let (custom_nam_dirs, custom_ir_dirs, fav_set, recent_map) = {
             let cfg = self.config.lock();
-            (cfg.nam_library_dirs.clone(), cfg.ir_library_dirs.clone())
+            let favs: std::collections::HashSet<String> = cfg.favorite_captures.iter().cloned().collect();
+            let recents: HashMap<String, usize> = cfg
+                .recent_captures
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.clone(), i))
+                .collect();
+            (
+                cfg.nam_library_dirs.clone(),
+                cfg.ir_library_dirs.clone(),
+                favs,
+                recents,
+            )
         };
 
         // Deduplicated library roots: (path, label, removable, exists)
@@ -3090,6 +3143,17 @@ impl RigEngine {
                 "removable": removable,
                 "file_count": root_count,
             }));
+        }
+
+        for item in &mut files {
+            if let Some(p_str) = item["path"].as_str().map(|s| s.to_string()) {
+                let is_fav = fav_set.contains(&p_str);
+                let rank = recent_map.get(&p_str).copied();
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("favorite".into(), serde_json::json!(is_fav));
+                    obj.insert("recent_rank".into(), serde_json::json!(rank));
+                }
+            }
         }
 
         files.sort_by(|a, b| {

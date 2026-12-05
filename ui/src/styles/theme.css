@@ -1005,6 +1005,12 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.cap-file-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
 
 /* ---- Narrow Display Wrapping & Compactness ---- */
 @media (max-width: 760px) {
