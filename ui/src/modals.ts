@@ -1,14 +1,18 @@
 import {
+  addLibraryDir,
   apiPost,
   getAudioDevices,
   getDiFiles,
   getIrFiles,
   getPlugins,
   getState,
+  pickFolder,
+  removeLibraryDir,
   rescanPlugins,
   showToast,
   uploadTestWav,
   type CaptureFileEntry,
+  type CaptureLibraryRoot,
   type DiFileEntry,
 } from "./api/client";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
@@ -2224,83 +2228,493 @@ export function openAssignModal(initialState: FullStateDto) {
   );
 }
 
-// ---- 5. Searchable NAM / IR Capture Browser Modal ----
+// ---- 5. Folder-Tree & Configurable Library NAM / IR Capture Browser Modal ----
+interface CapTreeNode {
+  key: string;
+  rootId: string;
+  relDir: string;
+  name: string;
+  fullPath: string;
+  removable: boolean;
+  exists: boolean;
+  count: number;
+  children: Map<string, CapTreeNode>;
+}
+
 export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav", currentPath: string | null) {
   let allFiles: CaptureFileEntry[] = [];
+  let roots: CaptureLibraryRoot[] = [];
   let defaultDir = "";
-  try {
-    const res = await getIrFiles();
-    allFiles = res.files.filter((f) => f.kind === kind);
-    defaultDir = res.dir;
-  } catch {
-    allFiles = [];
-  }
-
+  let activePath = currentPath || null;
+  let selectedKey = "__all__";
   let query = "";
-  const title = kind === "nam" ? "Choose Neural Amp Modeler Capture (.nam)" : "Choose Cabinet Impulse Response (.wav)";
+  let auditionMode = true;
+  let showPathAdd = false;
+  let maxShown = 250;
+  const expandedKeys = new Set<string>();
 
-  openModalShell(title, (body, close) => {
-    body.innerHTML = `
-      <div style="display:flex;gap:8px;align-items:center">
-        <input type="search" class="input-field" id="capQ" placeholder="Search ${allFiles.length} ${kind.toUpperCase()} files by amp or folder…" style="flex:1" />
-        ${currentPath ? `<button type="button" class="btn danger" id="capClear">Clear Capture</button>` : ""}
-      </div>
-      <div class="label-xs" id="capCount"></div>
-      <div class="plugin-list" id="capList"></div>
-    `;
+  const buildTree = (): CapTreeNode[] => {
+    const rootNodes: CapTreeNode[] = [];
+    const rootMap = new Map<string, CapTreeNode>();
 
-    const qEl = body.querySelector("#capQ") as HTMLInputElement;
-    const countEl = body.querySelector("#capCount") as HTMLElement;
-    const listEl = body.querySelector("#capList") as HTMLElement;
+    for (const r of roots) {
+      const node: CapTreeNode = {
+        key: `${r.id}::`,
+        rootId: r.id,
+        relDir: "",
+        name: r.label,
+        fullPath: r.path,
+        removable: r.removable,
+        exists: r.exists,
+        count: 0,
+        children: new Map(),
+      };
+      rootNodes.push(node);
+      rootMap.set(r.id, node);
+    }
 
-    const renderList = () => {
-      const q = query.trim().toLowerCase();
-      const filtered = allFiles.filter((f) => !q || `${f.name} ${f.folder}`.toLowerCase().includes(q));
-      countEl.textContent = filtered.length > 0
-        ? `Showing ${filtered.length} of ${allFiles.length} .${kind} files`
-        : `No .${kind} files found. Drop files into ${defaultDir} (or paste a full path).`;
+    for (const f of allFiles) {
+      const rid = f.root_id || "";
+      let rNode = rootMap.get(rid);
+      if (!rNode) {
+        rNode = {
+          key: `${rid}::`,
+          rootId: rid,
+          relDir: "",
+          name: f.root_label || f.folder || "Library",
+          fullPath: rid,
+          removable: false,
+          exists: true,
+          count: 0,
+          children: new Map(),
+        };
+        rootNodes.push(rNode);
+        rootMap.set(rid, rNode);
+      }
+      rNode.count += 1;
 
-      listEl.innerHTML = filtered
-        .slice(0, 150)
-        .map(
-          (f) => `<button type="button" class="plugin-card" data-path="${escapeHtml(f.path)}" style="--cat:${kind === "nam" ? "#ef4444" : "#f97316"};${f.path === currentPath ? "border-color:var(--accent)" : ""}">
-            <span class="p-meta">
-              <div class="p-name">${escapeHtml(f.name)}</div>
-              <div class="p-sub">${escapeHtml(f.folder)}</div>
-            </span>
-            <span class="pill builtin">${kind.toUpperCase()}</span>
-          </button>`,
-        )
-        .join("");
+      const rel = (f.rel_dir || "").trim();
+      if (!rel) continue;
+      const parts = rel.split("/").filter(Boolean);
+      let cur = rNode;
+      let acc = "";
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        let child = cur.children.get(part);
+        if (!child) {
+          child = {
+            key: `${rid}::${acc}`,
+            rootId: rid,
+            relDir: acc,
+            name: part,
+            fullPath: `${rNode.fullPath}/${acc}`,
+            removable: false,
+            exists: true,
+            count: 0,
+            children: new Map(),
+          };
+          cur.children.set(part, child);
+        }
+        child.count += 1;
+        cur = child;
+      }
+    }
 
-      listEl.querySelectorAll<HTMLButtonElement>(".plugin-card").forEach((card) => {
-        card.addEventListener("click", async () => {
-          card.disabled = true;
-          try {
-            await apiPost("/api/chain/slot/file", { slot, path: card.dataset.path! });
-            showToast(`Loaded ${card.querySelector(".p-name")?.textContent}`, true);
-            close();
-          } finally {
-            card.disabled = false;
+    return rootNodes;
+  };
+
+  const loadLibrary = async (selectRootPath?: string) => {
+    try {
+      const res = await getIrFiles(kind);
+      allFiles = (res.files || []).filter((f) => f.kind === kind);
+      roots = res.roots || [];
+      defaultDir = res.dir || "";
+    } catch {
+      allFiles = [];
+      roots = [];
+    }
+
+    // Auto-expand roots that contain files (and any newly added root)
+    for (const r of roots) {
+      if (r.file_count > 0 || (selectRootPath && r.path === selectRootPath)) {
+        expandedKeys.add(`${r.id}::`);
+      }
+    }
+
+    if (selectRootPath) {
+      const matchedRoot = roots.find((r) => r.path === selectRootPath);
+      if (matchedRoot) {
+        selectedKey = `${matchedRoot.id}::`;
+        expandedKeys.add(selectedKey);
+      }
+    } else if (activePath) {
+      // Auto-expand the folder path containing the currently loaded file
+      const activeFile = allFiles.find((f) => f.path === activePath);
+      if (activeFile && activeFile.root_id) {
+        expandedKeys.add(`${activeFile.root_id}::`);
+        const parts = (activeFile.rel_dir || "").split("/").filter(Boolean);
+        let acc = "";
+        for (const part of parts) {
+          acc = acc ? `${acc}/${part}` : part;
+          expandedKeys.add(`${activeFile.root_id}::${acc}`);
+        }
+        selectedKey = `${activeFile.root_id}::${activeFile.rel_dir || ""}`;
+      }
+    }
+  };
+
+  await loadLibrary();
+
+  const title =
+    kind === "nam"
+      ? "Neural Amp Modeler Library (.nam)"
+      : "Cabinet Impulse Response Library (.wav)";
+  const accent = kind === "nam" ? "#ef4444" : "#f97316";
+
+  openModalShell(
+    title,
+    (body, close) => {
+      let currentFiltered: CaptureFileEntry[] = [];
+
+      const loadFile = async (entry: CaptureFileEntry, closeAfter: boolean) => {
+        await apiPost("/api/chain/slot/file", { slot, path: entry.path });
+        activePath = entry.path;
+        showToast(`Loaded ${entry.name}`, true);
+        if (closeAfter) {
+          close();
+        } else {
+          renderFilesOnly();
+        }
+      };
+
+      const renderTreeNodesHtml = (nodes: CapTreeNode[], depth: number): string => {
+        const sorted = [...nodes].sort((a, b) =>
+          depth === 0 ? 0 : a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
+        );
+        return sorted
+          .map((n) => {
+            const hasChildren = n.children.size > 0;
+            const isExp = expandedKeys.has(n.key);
+            const isSel = selectedKey === n.key;
+            const indent = depth * 14;
+            return `
+              <div class="cap-tree-row ${isSel ? "active" : ""} ${!n.exists ? "missing" : ""}" style="padding-left:${8 + indent}px" data-tree-key="${escapeHtml(n.key)}" title="${escapeHtml(n.fullPath)}">
+                <button type="button" class="cap-tree-exp ${hasChildren ? "" : "leaf"}" data-tree-exp="${escapeHtml(n.key)}" aria-label="Toggle folder">${hasChildren ? (isExp ? "▾" : "▸") : ""}</button>
+                <span class="cap-tree-ico">${depth === 0 ? "🗂" : "📁"}</span>
+                <span class="cap-tree-lbl">${escapeHtml(n.name)}</span>
+                <span class="cap-tree-cnt">${n.count}</span>
+                ${
+                  n.removable
+                    ? `<button type="button" class="cap-tree-del" data-rm-root="${escapeHtml(n.fullPath)}" title="Remove folder from library (files on disk are untouched)">×</button>`
+                    : ""
+                }
+              </div>
+              ${hasChildren && isExp ? renderTreeNodesHtml(Array.from(n.children.values()), depth + 1) : ""}
+            `;
+          })
+          .join("");
+      };
+
+      const computeFiltered = (): CaptureFileEntry[] => {
+        const q = query.trim().toLowerCase();
+        return allFiles.filter((f) => {
+          if (selectedKey !== "__all__") {
+            const sep = selectedKey.indexOf("::");
+            const selRoot = sep >= 0 ? selectedKey.slice(0, sep) : selectedKey;
+            const selRel = sep >= 0 ? selectedKey.slice(sep + 2) : "";
+            if ((f.root_id || "") !== selRoot) return false;
+            if (selRel) {
+              const fRel = f.rel_dir || "";
+              if (fRel !== selRel && !fRel.startsWith(`${selRel}/`)) return false;
+            }
+          }
+          if (!q) return true;
+          return `${f.name} ${f.rel_dir || f.folder} ${f.root_label || ""}`.toLowerCase().includes(q);
+        });
+      };
+
+      const breadcrumbText = (): string => {
+        if (selectedKey === "__all__") return "All Library Folders";
+        const sep = selectedKey.indexOf("::");
+        const selRoot = sep >= 0 ? selectedKey.slice(0, sep) : selectedKey;
+        const selRel = sep >= 0 ? selectedKey.slice(sep + 2) : "";
+        const r = roots.find((x) => x.id === selRoot);
+        const rName = r ? r.label : selRoot;
+        if (!selRel) return rName;
+        return `${rName} › ${selRel.split("/").join(" › ")}`;
+      };
+
+      const renderFilesOnly = () => {
+        const listEl = body.querySelector<HTMLElement>("#capList");
+        const countEl = body.querySelector<HTMLElement>("#capCount");
+        const crumbEl = body.querySelector<HTMLElement>("#capCrumb");
+        if (!listEl || !countEl || !crumbEl) return;
+
+        currentFiltered = computeFiltered();
+        crumbEl.textContent = breadcrumbText();
+
+        if (currentFiltered.length === 0) {
+          countEl.textContent = allFiles.length === 0
+            ? `No .${kind} files found yet. Click "+ Add Folder…" to point RigBuilder at your ${kind.toUpperCase()} folder (or drop files into ${defaultDir}).`
+            : `No matching .${kind} files in this folder.`;
+          listEl.innerHTML = `<div class="empty-cta" style="padding:28px 12px">
+            <div class="label-xs">${escapeHtml(countEl.textContent)}</div>
+            ${selectedKey !== "__all__" && query ? `<button type="button" class="btn" id="capSearchAllBtn">Search Across All Folders</button>` : ""}
+          </div>`;
+          listEl.querySelector("#capSearchAllBtn")?.addEventListener("click", () => {
+            selectedKey = "__all__";
+            renderAll();
+          });
+          return;
+        }
+
+        const shown = currentFiltered.slice(0, maxShown);
+        countEl.textContent =
+          currentFiltered.length > shown.length
+            ? `Showing ${shown.length} of ${currentFiltered.length} .${kind} files · ↑/↓ to audition`
+            : `${currentFiltered.length} .${kind} file${currentFiltered.length === 1 ? "" : "s"} · ↑/↓ to audition · double-click to load & close`;
+
+        listEl.innerHTML =
+          shown
+            .map((f, idx) => {
+              const isLoaded = activePath === f.path;
+              const sub = f.rel_dir
+                ? `${f.root_label || ""} / ${f.rel_dir}`
+                : f.root_label || f.folder;
+              return `<button type="button" class="cap-file-row ${isLoaded ? "loaded" : ""}" data-cap-idx="${idx}" style="--cat:${accent}">
+                <span class="cap-file-meta">
+                  <span class="cap-file-name">${escapeHtml(f.name)}</span>
+                  <span class="cap-file-sub">${escapeHtml(sub)}</span>
+                </span>
+                ${isLoaded ? `<span class="pill builtin">Loaded</span>` : `<span class="pill">${kind.toUpperCase()}</span>`}
+              </button>`;
+            })
+            .join("") +
+          (currentFiltered.length > shown.length
+            ? `<button type="button" class="btn" id="capShowMore" style="justify-content:center;margin-top:6px">Show More (${currentFiltered.length - shown.length} remaining)</button>`
+            : "");
+
+        listEl.querySelectorAll<HTMLButtonElement>(".cap-file-row").forEach((row) => {
+          const idx = parseInt(row.dataset.capIdx!, 10);
+          const entry = currentFiltered[idx];
+          if (!entry) return;
+          row.addEventListener("click", async () => {
+            row.disabled = true;
+            try {
+              await loadFile(entry, !auditionMode);
+            } finally {
+              row.disabled = false;
+            }
+          });
+          row.addEventListener("dblclick", async () => {
+            row.disabled = true;
+            try {
+              await loadFile(entry, true);
+            } finally {
+              row.disabled = false;
+            }
+          });
+        });
+
+        listEl.querySelector("#capShowMore")?.addEventListener("click", () => {
+          maxShown += 300;
+          renderFilesOnly();
+        });
+      };
+
+      const renderAll = () => {
+        const treeNodes = buildTree();
+        body.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px;height:100%;min-height:0">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} .${kind} files by name or folder…" style="flex:1;min-width:min(180px,100%)" />
+              <button type="button" class="btn primary" id="capPickDirBtn" title="Choose a folder on your Mac to add to your ${kind.toUpperCase()} library">📂 + Add Folder…</button>
+              <button type="button" class="btn ${showPathAdd ? "active-pill" : ""}" id="capTogglePathBtn" title="Type or paste a folder path (supports ~)">+ Path</button>
+              <button type="button" class="btn" id="capRefreshBtn" title="Rescan all library folders">↻</button>
+              <button type="button" class="btn ${auditionMode ? "active-pill" : ""}" id="capAuditionBtn" title="Keep browser open when clicking captures so you can compare them while playing">${auditionMode ? "Audition: On" : "Audition: Off"}</button>
+              ${activePath ? `<button type="button" class="btn danger" id="capClear">Clear</button>` : ""}
+              <button type="button" class="btn" id="capDoneBtn">Done</button>
+            </div>
+
+            ${
+              showPathAdd
+                ? `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px">
+                     <span class="label-xs">Add Library Path</span>
+                     <input type="text" class="input-field" id="capAddPathInput" placeholder="~/Music/${kind === "nam" ? "NAM Captures" : "Cabinet IRs"} or /Volumes/…" style="flex:1;min-width:min(220px,100%);padding:5px 8px;font-size:12px" />
+                     <button type="button" class="btn primary" id="capAddPathGo" style="padding:5px 10px;font-size:12px">Add</button>
+                   </div>`
+                : ""
+            }
+
+            <div class="cap-browser">
+              <aside class="cap-tree" id="capTree">
+                <div class="cap-tree-head">
+                  <span class="label-xs">Library Folders (${roots.length})</span>
+                </div>
+                <div class="cap-tree-scroll">
+                  <div class="cap-tree-row ${selectedKey === "__all__" ? "active" : ""}" data-tree-key="__all__">
+                    <span class="cap-tree-exp leaf"></span>
+                    <span class="cap-tree-ico">★</span>
+                    <span class="cap-tree-lbl">All Folders</span>
+                    <span class="cap-tree-cnt">${allFiles.length}</span>
+                  </div>
+                  ${renderTreeNodesHtml(treeNodes, 0)}
+                </div>
+              </aside>
+
+              <div class="cap-files-pane">
+                <div class="cap-files-head">
+                  <div class="cap-crumb" id="capCrumb"></div>
+                  <div class="label-xs" id="capCount"></div>
+                </div>
+                <div class="cap-file-list" id="capList"></div>
+              </div>
+            </div>
+          </div>
+        `;
+
+        const qEl = body.querySelector<HTMLInputElement>("#capQ")!;
+        qEl.addEventListener("input", () => {
+          query = qEl.value;
+          maxShown = 250;
+          renderFilesOnly();
+        });
+
+        // Keyboard ↑ / ↓ auditioning across visible list
+        qEl.addEventListener("keydown", async (ke) => {
+          if ((ke.key === "ArrowDown" || ke.key === "ArrowUp") && currentFiltered.length > 0) {
+            ke.preventDefault();
+            const curIdx = currentFiltered.findIndex((f) => f.path === activePath);
+            const nextIdx =
+              ke.key === "ArrowDown"
+                ? (curIdx + 1) % currentFiltered.length
+                : (curIdx <= 0 ? currentFiltered.length - 1 : curIdx - 1);
+            const nextFile = currentFiltered[nextIdx];
+            if (nextFile) {
+              await loadFile(nextFile, false);
+              body.querySelector<HTMLElement>(`[data-cap-idx="${nextIdx}"]`)?.scrollIntoView({ block: "nearest" });
+            }
           }
         });
-      });
-    };
 
-    qEl.addEventListener("input", () => {
-      query = qEl.value;
-      renderList();
-    });
+        body.querySelector("#capPickDirBtn")?.addEventListener("click", async () => {
+          const btn = body.querySelector<HTMLButtonElement>("#capPickDirBtn")!;
+          btn.disabled = true;
+          try {
+            const picked = await pickFolder(
+              kind === "nam"
+                ? "Choose a Folder Containing .nam Captures"
+                : "Choose a Folder Containing .wav Cabinet IRs",
+            );
+            if (picked.ok && picked.path) {
+              const added = await addLibraryDir(kind, picked.path);
+              showToast(`Added library folder: ${added.path}`, true);
+              await loadLibrary(added.path);
+              renderAll();
+            } else if (picked.unsupported) {
+              showPathAdd = true;
+              renderAll();
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        });
 
-    body.querySelector("#capClear")?.addEventListener("click", async () => {
-      await apiPost("/api/chain/slot/file", { slot, path: "" });
-      showToast("Cleared capture (using built-in model)", true);
-      close();
-    });
+        body.querySelector("#capTogglePathBtn")?.addEventListener("click", () => {
+          showPathAdd = !showPathAdd;
+          renderAll();
+          if (showPathAdd) {
+            body.querySelector<HTMLInputElement>("#capAddPathInput")?.focus();
+          }
+        });
 
-    renderList();
-    window.setTimeout(() => qEl.focus(), 30);
-  }, true, "rigbuilder.modal.captures");
+        const submitManualPath = async () => {
+          const inp = body.querySelector<HTMLInputElement>("#capAddPathInput");
+          const raw = inp?.value.trim() || "";
+          if (!raw) return;
+          try {
+            const added = await addLibraryDir(kind, raw);
+            showToast(`Added library folder: ${added.path}`, true);
+            showPathAdd = false;
+            await loadLibrary(added.path);
+            renderAll();
+          } catch {
+            // apiPost already shows error toast
+          }
+        };
+        body.querySelector("#capAddPathGo")?.addEventListener("click", submitManualPath);
+        body.querySelector<HTMLInputElement>("#capAddPathInput")?.addEventListener("keydown", (ke) => {
+          if (ke.key === "Enter") {
+            ke.preventDefault();
+            submitManualPath();
+          }
+        });
+
+        body.querySelector("#capRefreshBtn")?.addEventListener("click", async () => {
+          await loadLibrary();
+          showToast(`Rescanned ${allFiles.length} .${kind} files`, true);
+          renderAll();
+        });
+
+        body.querySelector("#capAuditionBtn")?.addEventListener("click", () => {
+          auditionMode = !auditionMode;
+          renderAll();
+        });
+
+        body.querySelector("#capClear")?.addEventListener("click", async () => {
+          await apiPost("/api/chain/slot/file", { slot, path: "" });
+          activePath = null;
+          showToast("Cleared capture (using built-in model)", true);
+          if (!auditionMode) close();
+          else renderAll();
+        });
+
+        body.querySelector("#capDoneBtn")?.addEventListener("click", close);
+
+        // Tree expand/collapse buttons
+        body.querySelectorAll<HTMLButtonElement>("[data-tree-exp]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const k = btn.dataset.treeExp!;
+            if (expandedKeys.has(k)) expandedKeys.delete(k);
+            else expandedKeys.add(k);
+            renderAll();
+          });
+        });
+
+        // Remove custom library root buttons
+        body.querySelectorAll<HTMLButtonElement>("[data-rm-root]").forEach((btn) => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const p = btn.dataset.rmRoot!;
+            await removeLibraryDir(kind, p);
+            if (selectedKey.startsWith(`${p}::`)) selectedKey = "__all__";
+            showToast("Removed folder from library", true);
+            await loadLibrary();
+            renderAll();
+          });
+        });
+
+        // Tree folder selection
+        body.querySelectorAll<HTMLElement>("[data-tree-key]").forEach((row) => {
+          row.addEventListener("click", () => {
+            const k = row.dataset.treeKey!;
+            selectedKey = k;
+            if (k !== "__all__") expandedKeys.add(k);
+            maxShown = 250;
+            renderAll();
+          });
+        });
+
+        renderFilesOnly();
+      };
+
+      renderAll();
+      window.setTimeout(() => body.querySelector<HTMLInputElement>("#capQ")?.focus(), 30);
+    },
+    true,
+    "rigbuilder.modal.captures",
+  );
 }
 
 // ---- 6. 3-Column Setlist Manager Modal (HeadRush Control style) ----

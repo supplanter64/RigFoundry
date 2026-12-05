@@ -2836,69 +2836,286 @@ impl RigEngine {
         }
     }
 
-    pub fn list_ir_files(&self) -> Vec<serde_json::Value> {
-        let mut files: Vec<serde_json::Value> = Vec::new();
-        let mut search_dirs: Vec<PathBuf> = vec![
-            self.storage.irs_dir(),
-            self.storage.nam_dir(),
-        ];
+    fn expand_user_path(raw: &str) -> PathBuf {
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+        if trimmed == "~" {
+            if let Some(home) = dirs::home_dir() {
+                return home;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                return home.join(rest);
+            }
+        }
+        PathBuf::from(trimmed)
+    }
+
+    pub fn add_capture_library_dir(&self, kind: &str, raw_path: String) -> Result<String> {
+        let p = Self::expand_user_path(&raw_path);
+        if !p.exists() || !p.is_dir() {
+            return Err(anyhow!("Folder not found: {}", p.display()));
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        let stored = canon.to_string_lossy().to_string();
+
+        let mut cfg = self.config.lock();
+        let list = match kind {
+            "nam" => &mut cfg.nam_library_dirs,
+            "wav" | "ir" => &mut cfg.ir_library_dirs,
+            other => return Err(anyhow!("Unknown library kind '{}'", other)),
+        };
+        if !list.iter().any(|existing| {
+            let ex = Self::expand_user_path(existing);
+            let ex_c = std::fs::canonicalize(&ex).unwrap_or(ex);
+            ex_c == canon
+        }) {
+            list.push(stored.clone());
+        }
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(stored)
+    }
+
+    pub fn remove_capture_library_dir(&self, kind: &str, path: &str) -> Result<()> {
+        let target = Self::expand_user_path(path);
+        let target_c = std::fs::canonicalize(&target).unwrap_or(target);
+
+        let mut cfg = self.config.lock();
+        let list = match kind {
+            "nam" => &mut cfg.nam_library_dirs,
+            "wav" | "ir" => &mut cfg.ir_library_dirs,
+            other => return Err(anyhow!("Unknown library kind '{}'", other)),
+        };
+        list.retain(|existing| {
+            if existing == path {
+                return false;
+            }
+            let ex = Self::expand_user_path(existing);
+            let ex_c = std::fs::canonicalize(&ex).unwrap_or(ex);
+            ex_c != target_c
+        });
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn list_capture_library(&self, kind_filter: Option<&str>) -> serde_json::Value {
+        let want_nam = kind_filter.map(|k| k == "nam").unwrap_or(true);
+        let want_wav = kind_filter.map(|k| k == "wav" || k == "ir").unwrap_or(true);
+
+        let (custom_nam_dirs, custom_ir_dirs) = {
+            let cfg = self.config.lock();
+            (cfg.nam_library_dirs.clone(), cfg.ir_library_dirs.clone())
+        };
+
+        // Deduplicated library roots: (path, label, removable, exists)
+        let mut seen_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut root_specs: Vec<(PathBuf, String, bool)> = Vec::new();
+
+        let mut push_root = |p: PathBuf, label: String, removable: bool, require_exists: bool| {
+            if require_exists && (!p.exists() || !p.is_dir()) {
+                return;
+            }
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen_roots.insert(key) {
+                root_specs.push((p, label, removable));
+            }
+        };
+
+        // 1. Built-in RigBuilder library folders
+        if want_nam {
+            push_root(self.storage.nam_dir(), "RigBuilder NAMs".into(), false, false);
+        }
+        if want_wav {
+            push_root(self.storage.irs_dir(), "RigBuilder IRs".into(), false, false);
+        }
+
+        // 2. User-configured custom library folders
+        if want_nam {
+            for raw in custom_nam_dirs {
+                let p = Self::expand_user_path(&raw);
+                let lbl = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&raw)
+                    .to_string();
+                push_root(p, lbl, true, false);
+            }
+        }
+        if want_wav {
+            for raw in custom_ir_dirs {
+                let p = Self::expand_user_path(&raw);
+                let lbl = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&raw)
+                    .to_string();
+                push_root(p, lbl, true, false);
+            }
+        }
+
+        // 3. Common auto-discovered macOS / HeadRush folders (only if present)
         if let Some(home) = dirs::home_dir() {
-            for rel in [
-                "Documents/NAM",
-                "Documents/IRs",
-                "Music/NAM",
-                "Music/IRs",
-                "Code/HeadRush/HeadRushFlexPrime/Neural Amp Modeler",
-                "Code/HeadRush/HeadRushFlexPrime/Impulse Responses",
-                "Code/HeadRush/HeadRushCore/Neural Amp Modeler",
-                "Code/HeadRush/HeadRushCore/Impulse Responses",
-            ] {
-                let p = home.join(rel);
-                if p.exists() {
-                    search_dirs.push(p);
+            if want_nam {
+                for (rel, lbl) in [
+                    ("Documents/NAM", "Documents / NAM"),
+                    ("Music/NAM", "Music / NAM"),
+                    ("Code/HeadRush/HeadRushFlexPrime/Neural Amp Modeler", "HeadRush Flex Prime NAM"),
+                    ("Code/HeadRush/HeadRushCore/Neural Amp Modeler", "HeadRush Core NAM"),
+                ] {
+                    push_root(home.join(rel), lbl.into(), false, true);
+                }
+            }
+            if want_wav {
+                for (rel, lbl) in [
+                    ("Documents/IRs", "Documents / IRs"),
+                    ("Music/IRs", "Music / IRs"),
+                    ("Code/HeadRush/HeadRushFlexPrime/Impulse Responses", "HeadRush Flex Prime IRs"),
+                    ("Code/HeadRush/HeadRushCore/Impulse Responses", "HeadRush Core IRs"),
+                ] {
+                    push_root(home.join(rel), lbl.into(), false, true);
                 }
             }
         }
 
-        fn walk(dir: &PathBuf, depth: usize, out: &mut Vec<serde_json::Value>) {
-            if depth > 4 || out.len() > 2000 {
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            root: &PathBuf,
+            dir: &PathBuf,
+            root_id: &str,
+            root_label: &str,
+            want_nam: bool,
+            want_wav: bool,
+            depth: usize,
+            seen_files: &mut std::collections::HashSet<PathBuf>,
+            out: &mut Vec<serde_json::Value>,
+            root_count: &mut usize,
+        ) {
+            if depth > 8 || out.len() >= 10_000 {
                 return;
             }
             let Ok(entries) = std::fs::read_dir(dir) else { return; };
             for entry in entries.flatten() {
                 let p = entry.path();
+                let fname = entry.file_name();
+                let fname_str = fname.to_string_lossy();
+                if fname_str.starts_with('.') || fname_str == "node_modules" {
+                    continue;
+                }
                 if p.is_dir() {
-                    walk(&p, depth + 1, out);
+                    walk(
+                        root,
+                        &p,
+                        root_id,
+                        root_label,
+                        want_nam,
+                        want_wav,
+                        depth + 1,
+                        seen_files,
+                        out,
+                        root_count,
+                    );
                 } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                     let low = ext.to_lowercase();
-                    if low == "wav" || low == "nam" {
-                        let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                        let folder = p
-                            .parent()
-                            .and_then(|d| d.file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        out.push(serde_json::json!({
-                            "name": name,
-                            "folder": folder,
-                            "kind": low,
-                            "path": p.to_string_lossy().to_string(),
-                        }));
+                    let matches = (low == "nam" && want_nam) || (low == "wav" && want_wav);
+                    if !matches {
+                        continue;
                     }
+                    let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                    if !seen_files.insert(canon) {
+                        continue;
+                    }
+                    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                    let parent = p.parent().unwrap_or(root.as_path());
+                    let folder = parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let rel_dir = parent
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|r| {
+                            r.components()
+                                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        })
+                        .unwrap_or_default();
+                    *root_count += 1;
+                    out.push(serde_json::json!({
+                        "name": name,
+                        "folder": folder,
+                        "rel_dir": rel_dir,
+                        "root_id": root_id,
+                        "root_label": root_label,
+                        "kind": low,
+                        "path": p.to_string_lossy().to_string(),
+                    }));
                 }
             }
         }
 
-        for dir in search_dirs {
-            walk(&dir, 0, &mut files);
+        let mut files: Vec<serde_json::Value> = Vec::new();
+        let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut roots_json: Vec<serde_json::Value> = Vec::new();
+
+        for (dir, label, removable) in root_specs {
+            let root_id = dir.to_string_lossy().to_string();
+            let exists = dir.exists() && dir.is_dir();
+            let mut root_count = 0usize;
+            if exists {
+                walk(
+                    &dir,
+                    &dir,
+                    &root_id,
+                    &label,
+                    want_nam,
+                    want_wav,
+                    0,
+                    &mut seen_files,
+                    &mut files,
+                    &mut root_count,
+                );
+            }
+            roots_json.push(serde_json::json!({
+                "id": root_id,
+                "label": label,
+                "path": dir.to_string_lossy().to_string(),
+                "exists": exists,
+                "removable": removable,
+                "file_count": root_count,
+            }));
         }
+
         files.sort_by(|a, b| {
             let an = a["name"].as_str().unwrap_or("").to_lowercase();
             let bn = b["name"].as_str().unwrap_or("").to_lowercase();
             an.cmp(&bn)
         });
-        files
+
+        let default_dir = if kind_filter == Some("nam") {
+            self.storage.nam_dir()
+        } else {
+            self.storage.irs_dir()
+        };
+
+        serde_json::json!({
+            "files": files,
+            "roots": roots_json,
+            "dir": default_dir,
+        })
+    }
+
+    pub fn list_ir_files(&self) -> Vec<serde_json::Value> {
+        self.list_capture_library(None)["files"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

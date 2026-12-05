@@ -54,11 +54,38 @@ export const rescanPlugins = () => apiPost<PluginDescriptor[]>("/api/plugins/res
 export interface CaptureFileEntry {
   name: string;
   folder: string;
+  rel_dir?: string;
+  root_id?: string;
+  root_label?: string;
   kind: "nam" | "wav";
   path: string;
 }
 
-export const getIrFiles = () => apiGet<{ files: CaptureFileEntry[]; dir: string }>("/api/ir-files");
+export interface CaptureLibraryRoot {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  removable: boolean;
+  file_count: number;
+}
+
+export const getIrFiles = (kind?: "nam" | "wav") =>
+  apiGet<{ files: CaptureFileEntry[]; roots?: CaptureLibraryRoot[]; dir: string }>(
+    kind ? `/api/ir-files?kind=${kind}` : "/api/ir-files",
+  );
+
+export const addLibraryDir = (kind: "nam" | "wav", path: string) =>
+  apiPost<{ ok: boolean; path: string }>("/api/files/library/add", { kind, path });
+
+export const removeLibraryDir = (kind: "nam" | "wav", path: string) =>
+  apiPost<{ ok: boolean }>("/api/files/library/remove", { kind, path });
+
+export const pickFolder = (prompt?: string) =>
+  apiPost<{ ok: boolean; path?: string; cancelled?: boolean; unsupported?: boolean }>(
+    "/api/files/pick-folder",
+    { prompt },
+  );
 
 export interface DiFileEntry {
   name: string;

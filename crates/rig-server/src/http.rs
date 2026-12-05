@@ -49,6 +49,9 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/plugins/rescan", post(rescan_plugins))
         .route("/api/plugins/favorite", post(toggle_plugin_favorite))
         .route("/api/ir-files", get(get_ir_files))
+        .route("/api/files/library/add", post(add_library_dir))
+        .route("/api/files/library/remove", post(remove_library_dir))
+        .route("/api/files/pick-folder", post(pick_folder))
         .route("/api/rigs/load", post(load_rig))
         .route("/api/rigs/save", post(save_rig))
         .route("/api/rigs/save-as", post(save_rig_as))
@@ -191,8 +194,94 @@ async fn toggle_plugin_favorite(State(eng): State<Arc<RigEngine>>, Json(req): Js
     Ok(Json(json!({ "ok": true, "favorite": favorite })))
 }
 
-async fn get_ir_files(State(eng): State<Arc<RigEngine>>) -> ApiResult {
-    Ok(Json(json!({ "files": eng.list_ir_files(), "dir": eng.storage.irs_dir() })))
+#[derive(Deserialize, Default)]
+struct IrFilesQuery {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn get_ir_files(
+    State(eng): State<Arc<RigEngine>>,
+    Query(q): Query<IrFilesQuery>,
+) -> ApiResult {
+    let eng_clone = eng.clone();
+    let kind = q.kind;
+    let payload = tokio::task::spawn_blocking(move || {
+        eng_clone.list_capture_library(kind.as_deref())
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+struct LibraryDirReq {
+    kind: String,
+    path: String,
+}
+
+async fn add_library_dir(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<LibraryDirReq>,
+) -> ApiResult {
+    let stored = eng.add_capture_library_dir(&req.kind, req.path)?;
+    Ok(Json(json!({ "ok": true, "path": stored })))
+}
+
+async fn remove_library_dir(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<LibraryDirReq>,
+) -> ApiResult {
+    eng.remove_capture_library_dir(&req.kind, &req.path)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct PickFolderReq {
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+async fn pick_folder(Json(req): Json<PickFolderReq>) -> ApiResult {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = req
+            .prompt
+            .unwrap_or_else(|| "Select Capture / IR Library Folder".into())
+            .replace('"', "")
+            .replace('\\', "");
+        let res = tokio::task::spawn_blocking(move || {
+            let script = format!(
+                "POSIX path of (choose folder with prompt \"{}\")",
+                prompt
+            );
+            std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(&script)
+                .output()
+        })
+        .await?;
+        match res {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let cleaned = if raw.len() > 1 {
+                    raw.trim_end_matches('/').to_string()
+                } else {
+                    raw
+                };
+                if cleaned.is_empty() {
+                    Ok(Json(json!({ "ok": false, "cancelled": true })))
+                } else {
+                    Ok(Json(json!({ "ok": true, "path": cleaned })))
+                }
+            }
+            _ => Ok(Json(json!({ "ok": false, "cancelled": true }))),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = req;
+        Ok(Json(json!({ "ok": false, "unsupported": true })))
+    }
 }
 
 #[derive(Deserialize)]

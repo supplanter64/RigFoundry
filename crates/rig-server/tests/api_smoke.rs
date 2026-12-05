@@ -265,6 +265,50 @@ fn test_engine_rig_lifecycle_and_scenes() {
     });
     assert_eq!(engine.full_state().active_setlist_id, None);
 
+    // Configurable NAM & IR library folders with nested rel_dir folder-tree metadata
+    let custom_nam_root = tmp.join("my_nam_lib");
+    let custom_nam_nested = custom_nam_root.join("Tone Junkie").join("Deluxe");
+    std::fs::create_dir_all(&custom_nam_nested).unwrap();
+    std::fs::write(custom_nam_nested.join("TwinClean.nam"), b"{}").unwrap();
+
+    let custom_ir_root = tmp.join("my_ir_lib");
+    let custom_ir_nested = custom_ir_root.join("York Audio").join("MES 412");
+    std::fs::create_dir_all(&custom_ir_nested).unwrap();
+    std::fs::write(custom_ir_nested.join("Mix01.wav"), b"RIFF").unwrap();
+
+    let added_nam = engine
+        .add_capture_library_dir("nam", custom_nam_root.to_string_lossy().to_string())
+        .unwrap();
+    let added_ir = engine
+        .add_capture_library_dir("wav", custom_ir_root.to_string_lossy().to_string())
+        .unwrap();
+    assert!(engine.full_state().config.nam_library_dirs.contains(&added_nam));
+    assert!(engine.full_state().config.ir_library_dirs.contains(&added_ir));
+
+    let nam_lib = engine.list_capture_library(Some("nam"));
+    let nam_files = nam_lib["files"].as_array().unwrap();
+    let found_nam = nam_files
+        .iter()
+        .find(|f| f["name"].as_str() == Some("TwinClean"))
+        .expect("TwinClean.nam should be discovered");
+    assert_eq!(found_nam["rel_dir"].as_str(), Some("Tone Junkie/Deluxe"));
+    assert_eq!(found_nam["root_id"].as_str(), Some(added_nam.as_str()));
+
+    let ir_lib = engine.list_capture_library(Some("wav"));
+    let ir_files = ir_lib["files"].as_array().unwrap();
+    let found_ir = ir_files
+        .iter()
+        .find(|f| f["name"].as_str() == Some("Mix01"))
+        .expect("Mix01.wav should be discovered");
+    assert_eq!(found_ir["rel_dir"].as_str(), Some("York Audio/MES 412"));
+    let ir_roots = ir_lib["roots"].as_array().unwrap();
+    assert!(ir_roots.iter().any(|r| r["id"].as_str() == Some(added_ir.as_str()) && r["removable"].as_bool() == Some(true)));
+
+    engine.remove_capture_library_dir("nam", &added_nam).unwrap();
+    engine.remove_capture_library_dir("wav", &added_ir).unwrap();
+    assert!(!engine.full_state().config.nam_library_dirs.contains(&added_nam));
+    assert!(!engine.full_state().config.ir_library_dirs.contains(&added_ir));
+
     let _ = std::fs::remove_dir_all(tmp);
 }
 

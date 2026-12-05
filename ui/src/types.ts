@@ -263,6 +263,8 @@ export interface AppConfig {
   favorite_plugins?: string[];
   recent_plugins?: string[];
   plugin_param_overrides?: Record<string, Record<string, ParamOverride>>;
+  nam_library_dirs?: string[];
+  ir_library_dirs?: string[];
 }
 
 export interface LanInfoDto {
