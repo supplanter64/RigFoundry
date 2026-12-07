@@ -99,7 +99,10 @@ function updateTelemetryDom(t: TelemetryFrame) {
   if (inFill) inFill.style.width = `${dbToMeterPct(t.input_rms_db).toFixed(1)}%`;
   if (outFill) outFill.style.width = `${dbToMeterPct(t.output_rms_db).toFixed(1)}%`;
   if (gateLed) gateLed.classList.toggle("open", t.gate_open);
-  if (cpuEl) cpuEl.textContent = `${t.cpu_percent.toFixed(1)}% CPU · ${t.latency_ms.toFixed(1)} ms`;
+  if (cpuEl) {
+    const xr = t.xruns > 0 ? ` · ⚠ ${t.xruns}` : "";
+    cpuEl.textContent = `${t.cpu_percent.toFixed(1)}% CPU · ${t.latency_ms.toFixed(1)} ms${xr}`;
+  }
   if (openPop === "cpu") {
     updateCpuProfilerDom(t);
   }
@@ -141,6 +144,21 @@ function updateCpuProfilerDom(t: TelemetryFrame) {
   rows.push({ label: "IO / Gate / Global EQ / Overhead", pct: overhead, color: "#64748b" });
 
   const toUs = (pct: number) => Math.round((pct / 100) * budgetMs * 1000);
+  const xruns = t.xruns || 0;
+  const dspOv = t.dsp_overruns || 0;
+  const lockSk = t.lock_skips || 0;
+  const ringUn = t.ring_underruns || 0;
+  const healthHtml =
+    xruns === 0
+      ? `<div class="cpu-prof-total" style="margin-top:2px;font-size:11px">
+           <span style="color:var(--muted)">Audio Health</span>
+           <span style="color:#3ddc97;font-weight:600">0 glitches</span>
+         </div>`
+      : `<div class="cpu-prof-total" style="margin-top:2px;font-size:11px;align-items:center;gap:6px">
+           <span style="color:#f59e0b;font-weight:600">⚠ ${xruns} glitch${xruns === 1 ? "" : "es"} <span style="color:var(--muted);font-weight:400">(DSP ${dspOv} · Lock ${lockSk} · Ring ${ringUn})</span></span>
+           <button type="button" class="btn" id="resetXrunsBtn" style="padding:2px 7px;font-size:10px">Reset</button>
+         </div>`;
+
   body.innerHTML =
     rows
       .map((r) => {
@@ -157,7 +175,13 @@ function updateCpuProfilerDom(t: TelemetryFrame) {
     `<div class="cpu-prof-total">
        <span>Total DSP Load</span>
        <strong>${t.cpu_percent.toFixed(1)}% · ${toUs(t.cpu_percent)} µs / ${Math.round(budgetMs * 1000)} µs</strong>
-     </div>`;
+     </div>` +
+    healthHtml;
+
+  body.querySelector("#resetXrunsBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    apiPost("/api/audio/xruns/reset", {}).catch(() => {});
+  });
 }
 
 async function refresh() {

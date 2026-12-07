@@ -665,6 +665,40 @@ async fn di_loops_recent_seven_and_rename() {
 }
 
 #[test]
+fn test_full_state_never_locks_live_slot_processors() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-lockfree-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    engine.load_plugin_into_slot(0, "builtin:ir_cab", Some(0)).unwrap();
+    engine.set_slot_param(0, 0, 0.75).unwrap();
+
+    let proc_arc = engine.slot_processor(0).expect("slot 0 processor should exist");
+    // Hold the processor's mutex on THIS thread! If `full_state()` or
+    // `poll_external_plugin_params_for_open_guis()` ever touched `proc_arc.lock()`,
+    // this would deadlock immediately.
+    let _guard = proc_arc.lock();
+    let st = engine.full_state();
+    engine.poll_external_plugin_params_for_open_guis();
+    drop(_guard);
+
+    let rt = st.slot_runtimes[0].as_ref().expect("slot 0 cached runtime should be present");
+    assert!(!rt.params.is_empty());
+    let p0 = rt.params.iter().find(|p| p.index == 0).unwrap();
+    assert!((p0.value - 0.75).abs() < 1e-4, "expected updated param value 0.75, got {}", p0.value);
+
+    // Verify reset_xruns clears telemetry cleanly
+    engine.reset_xruns();
+    let t = engine.telemetry();
+    assert_eq!(t.xruns, 0);
+    assert_eq!(t.dsp_overruns, 0);
+    assert_eq!(t.lock_skips, 0);
+    assert_eq!(t.ring_underruns, 0);
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

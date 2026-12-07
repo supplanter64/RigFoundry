@@ -839,6 +839,12 @@ pub struct TelemetryFrame {
     pub gate_open: bool,
     pub cpu_percent: f32,
     pub xruns: u64,
+    #[serde(default)]
+    pub dsp_overruns: u64,
+    #[serde(default)]
+    pub lock_skips: u64,
+    #[serde(default)]
+    pub ring_underruns: u64,
     pub sample_rate: u32,
     pub buffer_size: u32,
     pub latency_ms: f32,

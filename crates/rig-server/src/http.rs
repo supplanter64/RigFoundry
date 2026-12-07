@@ -103,6 +103,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/tuner", post(set_tuner))
         .route("/api/audio/spectrum", post(set_spectrum))
         .route("/api/audio/cpu-profiler", post(set_cpu_profiler))
+        .route("/api/audio/xruns/reset", post(reset_xruns))
         .route("/api/audio/test-tone", post(set_test_tone))
         .route("/api/audio/di-files", get(get_di_files))
         .route("/api/audio/di-files/rename", post(rename_di_file))
@@ -718,6 +719,11 @@ async fn set_spectrum(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveR
 
 async fn set_cpu_profiler(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
     eng.set_cpu_profiler_active(req.active);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn reset_xruns(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    eng.reset_xruns();
     Ok(Json(json!({ "ok": true })))
 }
 

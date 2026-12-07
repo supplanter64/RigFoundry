@@ -400,6 +400,7 @@ fn start_streams_on_current_thread(
         0u64,
         0.0_f32,
         0.0_f32,
+        false, // seen_input: true once input stream has produced at least one sample
         buf_in_l,
         buf_in_r,
         buf_out_l,
@@ -411,7 +412,7 @@ fn start_streams_on_current_thread(
     ));
 
     for out_stream_cfg in out_candidates {
-        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut last_in_l, mut last_in_r, mut il, mut ir, mut ol, mut or_, mut cl, mut cr, mut rec_pl, mut rec_pr)) = shared_state.take() else {
+        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut last_in_l, mut last_in_r, mut seen_input, mut il, mut ir, mut ol, mut or_, mut cl, mut cr, mut rec_pl, mut rec_pr)) = shared_state.take() else {
             break;
         };
         let h_cb = handle_cb.clone();
@@ -421,7 +422,7 @@ fn start_streams_on_current_thread(
         let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
             || device_supports_output_config(&out_dev, &out_stream_cfg);
         if !supports_fixed {
-            shared_state = Some((g, tg, cached_wav, cached_wav_gen, last_in_l, last_in_r, il, ir, ol, or_, cl, cr, rec_pl, rec_pr));
+            shared_state = Some((g, tg, cached_wav, cached_wav_gen, last_in_l, last_in_r, seen_input, il, ir, ol, or_, cl, cr, rec_pl, rec_pr));
             continue;
         }
         match out_dev.build_output_stream(
@@ -450,8 +451,11 @@ fn start_streams_on_current_thread(
                     } else {
                         tg.render(style, &mut il[..frames], &mut ir[..frames]);
                     }
-                    while cl.slots() > frames { let _ = cl.pop(); }
-                    while cr.slots() > frames { let _ = cr.pop(); }
+                    // Keep a full 2-block cushion queued in the live input ring so stopping
+                    // a DI loop transitions back to live guitar without an immediate underrun.
+                    let keep_queued = frames * 2;
+                    while cl.slots() > keep_queued { let _ = cl.pop(); }
+                    while cr.slots() > keep_queued { let _ = cr.pop(); }
                 } else {
                     tg.mark_stopped();
                     // Adapt ring-buffer high-water mark to actual input callback chunk size so
@@ -466,14 +470,27 @@ fn start_streams_on_current_thread(
                         while cr.slots() > target_queued { let _ = cr.pop(); }
                     }
 
-                    for i in 0..frames {
-                        match cl.pop() {
-                            Ok(s) => { last_in_l = s; il[i] = s; }
-                            Err(_) => { last_in_l *= 0.985; il[i] = last_in_l; }
+                    // Jitter-buffer recovery: if live input is active and a whole block isn't ready yet,
+                    // hold smooth exponential decay for this one callback instead of popping partial data,
+                    // allowing the ring buffer to immediately rebuild a 1-block cushion on the next tick.
+                    if seen_input && (cl.slots() < frames || cr.slots() < frames) {
+                        h_cb.telemetry.record_ring_underrun();
+                        for i in 0..frames {
+                            last_in_l *= 0.985;
+                            last_in_r *= 0.985;
+                            il[i] = last_in_l;
+                            ir[i] = last_in_r;
                         }
-                        match cr.pop() {
-                            Ok(s) => { last_in_r = s; ir[i] = s; }
-                            Err(_) => { last_in_r *= 0.985; ir[i] = last_in_r; }
+                    } else {
+                        for i in 0..frames {
+                            match cl.pop() {
+                                Ok(s) => { seen_input = true; last_in_l = s; il[i] = s; }
+                                Err(_) => { last_in_l *= 0.985; il[i] = last_in_l; }
+                            }
+                            match cr.pop() {
+                                Ok(s) => { last_in_r = s; ir[i] = s; }
+                                Err(_) => { last_in_r *= 0.985; ir[i] = last_in_r; }
+                            }
                         }
                     }
 

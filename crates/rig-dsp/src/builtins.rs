@@ -388,6 +388,7 @@ struct IrConvolver {
     out_buf: Vec<f32>,
     scratch: Vec<Complex<f32>>,
     accum: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
 }
 
 impl IrConvolver {
@@ -414,6 +415,9 @@ impl IrConvolver {
         }
 
         let fdl = vec![vec![Complex::new(0.0, 0.0); IR_FFT]; num_parts];
+        let fft_scratch_len = fft
+            .get_inplace_scratch_len()
+            .max(ifft.get_inplace_scratch_len());
         Self {
             fft,
             ifft,
@@ -426,6 +430,7 @@ impl IrConvolver {
             out_buf: vec![0.0; IR_BLOCK],
             scratch: vec![Complex::new(0.0, 0.0); IR_FFT],
             accum: vec![Complex::new(0.0, 0.0); IR_FFT],
+            fft_scratch: vec![Complex::new(0.0, 0.0); fft_scratch_len],
         }
     }
 
@@ -442,7 +447,7 @@ impl IrConvolver {
                 slot[i] = Complex::new(self.in_buf[i], 0.0);
                 slot[i + IR_BLOCK] = Complex::new(0.0, 0.0);
             }
-            self.fft.process(slot);
+            self.fft.process_with_scratch(slot, &mut self.fft_scratch);
 
             // Multiply-accumulate across partitions
             for c in &mut self.accum {
@@ -458,7 +463,7 @@ impl IrConvolver {
                 }
             }
             self.scratch.copy_from_slice(&self.accum);
-            self.ifft.process(&mut self.scratch);
+            self.ifft.process_with_scratch(&mut self.scratch, &mut self.fft_scratch);
 
             for i in 0..IR_BLOCK {
                 self.out_buf[i] = self.scratch[i].re + self.overlap[i];

@@ -298,6 +298,9 @@ export interface TelemetryFrame {
   gate_open: boolean;
   cpu_percent: number;
   xruns: number;
+  dsp_overruns?: number;
+  lock_skips?: number;
+  ring_underruns?: number;
   sample_rate: number;
   buffer_size: number;
   latency_ms: number;

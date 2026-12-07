@@ -42,6 +42,10 @@ pub trait AudioProcessor: Send {
     fn has_open_native_gui(&self) -> bool {
         false
     }
+    /// Lock-free flag indicating whether a native floating GUI window is currently open.
+    fn gui_open_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
     /// Must be called on the OS main thread (macOS AppKit).
     fn open_native_gui(&mut self, _title: &str) -> Result<()> {
         anyhow::bail!("This block does not have a native plugin GUI")
@@ -124,6 +128,9 @@ pub struct SharedTelemetry {
     gate_open: AtomicBool,
     cpu_pct: AtomicU32,
     xruns: AtomicU64,
+    dsp_overruns: AtomicU64,
+    lock_skips: AtomicU64,
+    ring_underruns: AtomicU64,
     tuner: Mutex<TunerReading>,
     spectrum_enabled: AtomicBool,
     spectrum_write_pos: AtomicUsize,
@@ -141,6 +148,9 @@ pub struct TelemetrySnapshot {
     pub gate_open: bool,
     pub cpu_percent: f32,
     pub xruns: u64,
+    pub dsp_overruns: u64,
+    pub lock_skips: u64,
+    pub ring_underruns: u64,
     pub tuner: TunerReading,
 }
 
@@ -162,6 +172,9 @@ impl Default for SharedTelemetry {
             gate_open: AtomicBool::new(false),
             cpu_pct: AtomicU32::new(0.0_f32.to_bits()),
             xruns: AtomicU64::new(0),
+            dsp_overruns: AtomicU64::new(0),
+            lock_skips: AtomicU64::new(0),
+            ring_underruns: AtomicU64::new(0),
             tuner: Mutex::new(TunerReading::default()),
             spectrum_enabled: AtomicBool::new(false),
             spectrum_write_pos: AtomicUsize::new(0),
@@ -242,6 +255,9 @@ impl SharedTelemetry {
             gate_open: self.gate_open.load(Ordering::Relaxed),
             cpu_percent: f32::from_bits(self.cpu_pct.load(Ordering::Relaxed)),
             xruns: self.xruns.load(Ordering::Relaxed),
+            dsp_overruns: self.dsp_overruns.load(Ordering::Relaxed),
+            lock_skips: self.lock_skips.load(Ordering::Relaxed),
+            ring_underruns: self.ring_underruns.load(Ordering::Relaxed),
             tuner: self.tuner.lock().clone(),
         }
     }
@@ -259,6 +275,28 @@ impl SharedTelemetry {
 
     pub fn record_xrun(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dsp_overrun(&self) {
+        self.dsp_overruns.fetch_add(1, Ordering::Relaxed);
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_lock_skip(&self) {
+        self.lock_skips.fetch_add(1, Ordering::Relaxed);
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_ring_underrun(&self) {
+        self.ring_underruns.fetch_add(1, Ordering::Relaxed);
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn reset_xruns(&self) {
+        self.xruns.store(0, Ordering::Relaxed);
+        self.dsp_overruns.store(0, Ordering::Relaxed);
+        self.lock_skips.store(0, Ordering::Relaxed);
+        self.ring_underruns.store(0, Ordering::Relaxed);
     }
 }
 
@@ -560,6 +598,7 @@ impl DspGraph {
         let ramp_step = 1.0 / (0.005 * self.sample_rate).max(1.0);
 
         if !processed {
+            self.telemetry.record_lock_skip();
             // Even if plugin lock was momentarily contended, keep advancing bypass ramp toward target.
             if target == 0.0 {
                 s.bypass_mix = (s.bypass_mix - ramp_step * n as f32).max(0.0);
@@ -854,7 +893,11 @@ impl DspGraph {
         let out_rms_db = lin_to_db((out_sq / (2.0 * n as f32)).sqrt());
         let out_pk_db = lin_to_db(out_pk);
         let budget_sec = n as f32 / self.sample_rate;
-        let cpu_pct = (t0.elapsed().as_secs_f32() / budget_sec * 100.0).clamp(0.0, 200.0);
+        let raw_cpu_pct = t0.elapsed().as_secs_f32() / budget_sec * 100.0;
+        if raw_cpu_pct > 100.0 {
+            self.telemetry.record_dsp_overrun();
+        }
+        let cpu_pct = raw_cpu_pct.clamp(0.0, 200.0);
         self.telemetry.store_meters(in_rms_db, in_pk_db, out_rms_db, out_pk_db, self.gate_gain > 0.5, cpu_pct);
     }
 
@@ -1066,5 +1109,50 @@ mod tests {
         }
         assert!((prev - 0.5).abs() < 1e-5, "fade-in should return to unity 0.5, got {}", prev);
         assert!(max_in_step < 0.01, "fade-in had discontinuity jump {}", max_in_step);
+    }
+
+    #[test]
+    fn test_lock_skip_and_xrun_reset_telemetry() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let telem = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, telem.clone());
+
+        let boost = Arc::new(Mutex::new(create_builtin("builtin:boost", 48000.0).unwrap()));
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 0,
+            processor: Some(boost.clone()),
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        })
+        .unwrap();
+
+        let in_l = vec![0.1_f32; 64];
+        let in_r = vec![0.1_f32; 64];
+        let mut out_l = vec![0.0_f32; 64];
+        let mut out_r = vec![0.0_f32; 64];
+
+        // Hold processor lock while DSP runs -> try_lock misses and increments lock_skips + xruns
+        let _held = boost.lock();
+        graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        drop(_held);
+
+        let snap = telem.snapshot();
+        assert_eq!(snap.lock_skips, 1);
+        assert!(snap.xruns >= 1);
+
+        telem.record_ring_underrun();
+        let snap2 = telem.snapshot();
+        assert_eq!(snap2.ring_underruns, 1);
+        assert!(snap2.xruns >= 2);
+
+        telem.reset_xruns();
+        let snap3 = telem.snapshot();
+        assert_eq!(snap3.xruns, 0);
+        assert_eq!(snap3.lock_skips, 0);
+        assert_eq!(snap3.dsp_overruns, 0);
+        assert_eq!(snap3.ring_underruns, 0);
     }
 }

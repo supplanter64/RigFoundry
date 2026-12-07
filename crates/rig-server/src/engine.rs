@@ -28,6 +28,25 @@ use uuid::Uuid;
 const WARM_POOL_CAPACITY: usize = 24;
 
 #[derive(Clone)]
+struct CachedSlotRuntime {
+    params: Vec<ParameterDescriptor>,
+    presets: Vec<PluginPresetInfo>,
+    has_gui: bool,
+    gui_open_flag: Option<Arc<AtomicBool>>,
+}
+
+impl CachedSlotRuntime {
+    fn from_processor(proc: &dyn rig_dsp::AudioProcessor) -> Self {
+        Self {
+            params: proc.parameters(),
+            presets: proc.presets(),
+            has_gui: proc.supports_native_gui(),
+            gui_open_flag: proc.gui_open_flag(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct SlotMeta {
     uid: String,
     sample_rate: u32,
@@ -36,6 +55,9 @@ struct SlotMeta {
     /// Deterministic hash of the block's loaded state (state_b64 + params + file_path),
     /// allowing instant zero-warp reuse when an already-settled instance matches.
     state_hash: Option<u64>,
+    /// Cached runtime metadata (params, presets, gui_open flag) so `full_state()` and
+    /// background GUI polling never lock live audio-thread processors unnecessarily.
+    runtime: Option<Arc<CachedSlotRuntime>>,
 }
 
 struct WarmPluginEntry {
@@ -431,6 +453,31 @@ impl RigEngine {
             return;
         }
 
+        // Fast lock-free pre-filter: when polling only open native plugin windows, check each
+        // slot's atomic `gui_open_flag` from cached metadata BEFORE ever touching `proc_arc`!
+        // This guarantees ZERO audio-thread mutex contention when no native plugin GUI is open.
+        let active_slots: Vec<(usize, Vec<usize>, HashMap<usize, f32>)> = if only_open_gui {
+            let metas = self.slot_meta.lock();
+            external_slots
+                .into_iter()
+                .filter(|(slot, _, _)| {
+                    metas
+                        .get(*slot)
+                        .and_then(|m| m.as_ref())
+                        .and_then(|m| m.runtime.as_ref())
+                        .and_then(|rt| rt.gui_open_flag.as_ref())
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                })
+                .collect()
+        } else {
+            external_slots
+        };
+
+        if active_slots.is_empty() {
+            return;
+        }
+
         let now = std::time::Instant::now();
         let grace = std::time::Duration::from_millis(350);
         let recent_snapshot: HashMap<(usize, usize), std::time::Instant> = {
@@ -442,15 +489,15 @@ impl RigEngine {
         let mut all_deltas: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
         {
             let procs = self.slot_processors.lock();
-            for (slot, indices, cached) in external_slots {
+            for (slot, indices, cached) in active_slots {
                 let Some(Some(proc_arc)) = procs.get(slot) else {
                     continue;
                 };
                 let mut changed = Vec::new();
-                // Poll in tiny chunks (16 params per brief try_lock) so the audio thread is never starved
-                // even at 32-sample (0.67 ms) buffer sizes!
+                // Poll in tiny 4-param chunks and yield between chunks so the RT audio thread
+                // never misses a deadline even at 32-sample (0.67 ms) buffer sizes!
                 let mut skip_slot = false;
-                for chunk in indices.chunks(16) {
+                for chunk in indices.chunks(4) {
                     let Some(guard) = proc_arc.try_lock() else {
                         break;
                     };
@@ -471,6 +518,7 @@ impl RigEngine {
                         }
                     }
                     drop(guard);
+                    std::thread::yield_now();
                 }
                 if !skip_slot && !changed.is_empty() {
                     all_deltas.push((slot, changed));
@@ -523,6 +571,9 @@ impl RigEngine {
             gate_open: snap.gate_open,
             cpu_percent: snap.cpu_percent,
             xruns: snap.xruns,
+            dsp_overruns: snap.dsp_overruns,
+            lock_skips: snap.lock_skips,
+            ring_underruns: snap.ring_underruns,
             sample_rate: sr,
             buffer_size: handle.buffer_size(),
             latency_ms: handle.latency_ms(),
@@ -536,24 +587,55 @@ impl RigEngine {
     pub fn full_state(&self) -> FullStateDto {
         let rig = self.active_rig.lock().clone();
         let plugin_overrides = self.config.lock().plugin_param_overrides.clone();
-        let procs = self.slot_processors.lock();
-        let slot_runtimes: Vec<Option<SlotRuntimeDto>> = procs
+        // Serve slot runtimes entirely from cached metadata — ZERO audio-thread processor locks!
+        let metas_snapshot: Vec<Option<Arc<CachedSlotRuntime>>> = self
+            .slot_meta
+            .lock()
             .iter()
+            .map(|m| m.as_ref().and_then(|meta| meta.runtime.clone()))
+            .collect();
+        let slot_runtimes: Vec<Option<SlotRuntimeDto>> = metas_snapshot
+            .into_iter()
             .enumerate()
             .map(|(i, opt)| {
-                opt.as_ref().map(|arc| {
-                    let g = arc.lock();
-                    let mut params = g.parameters();
+                opt.map(|rt| {
+                    let mut params = rt.params.clone();
                     if let Some(Some(block)) = rig.slots.get(i) {
                         let global_map = plugin_overrides.get(&block.plugin_uid);
                         let slot_map = &block.param_overrides;
-                        if global_map.is_some() || !slot_map.is_empty() {
-                            for p in &mut params {
-                                if let Some(ov) = global_map.and_then(|m| m.get(&p.index)) {
-                                    ov.apply_to(p);
+                        for p in &mut params {
+                            if let Some(&live_val) = block.params.get(&p.index) {
+                                if (live_val - p.value).abs() > 1e-6 {
+                                    p.value = live_val;
+                                    // Clear stale cached continuous display string if value moved;
+                                    // choice strings are re-derived immediately below.
+                                    if p.value_strings.is_empty() {
+                                        p.display_value = None;
+                                    }
                                 }
-                                if let Some(ov) = slot_map.get(&p.index) {
-                                    ov.apply_to(p);
+                            }
+                            if let Some(ov) = global_map.and_then(|m| m.get(&p.index)) {
+                                ov.apply_to(p);
+                            }
+                            if let Some(ov) = slot_map.get(&p.index) {
+                                ov.apply_to(p);
+                            }
+                            if !p.value_strings.is_empty() {
+                                let idx = if p.value_norms.len() == p.value_strings.len() {
+                                    p.value_norms
+                                        .iter()
+                                        .enumerate()
+                                        .min_by(|(_, a), (_, b)| {
+                                            ((*a - p.value).abs()).total_cmp(&((*b - p.value).abs()))
+                                        })
+                                        .map(|(k, _)| k)
+                                        .unwrap_or(0)
+                                } else {
+                                    let max_i = p.value_strings.len().saturating_sub(1);
+                                    (p.value.clamp(0.0, 1.0) * max_i as f32).round() as usize
+                                };
+                                if let Some(lbl) = p.value_strings.get(idx) {
+                                    p.display_value = Some(lbl.clone());
                                 }
                             }
                         }
@@ -561,13 +643,12 @@ impl RigEngine {
                     SlotRuntimeDto {
                         slot: i,
                         params,
-                        presets: g.presets(),
-                        has_gui: g.supports_native_gui(),
+                        presets: rt.presets.clone(),
+                        has_gui: rt.has_gui,
                     }
                 })
             })
             .collect();
-        drop(procs);
 
         let rigs: Vec<RigSummaryDto> = self
             .rigs
@@ -905,6 +986,7 @@ impl RigEngine {
                                 max_block_size: max_bs,
                                 file_path: None,
                                 state_hash: None,
+                                runtime: None,
                             },
                             Arc::new(Mutex::new(proc)),
                             false,
@@ -958,11 +1040,16 @@ impl RigEngine {
                         } else if rig.clear_spillover {
                             proc.reset();
                         }
+                        if meta.runtime.is_none() || need_state_apply {
+                            meta.runtime = Some(Arc::new(CachedSlotRuntime::from_processor(&**proc)));
+                        }
                         let mut rp = [0.0_f32; 5];
                         if matches!(role, SlotRole::Split | SlotRole::Mix) {
-                            for p in proc.parameters() {
-                                if p.index < 5 {
-                                    rp[p.index] = p.value;
+                            if let Some(ref rt) = meta.runtime {
+                                for p in &rt.params {
+                                    if p.index < 5 {
+                                        rp[p.index] = p.value;
+                                    }
                                 }
                             }
                         }
@@ -1182,6 +1269,7 @@ impl RigEngine {
                     if self.prewarm_gen.load(Ordering::SeqCst) != gen {
                         return;
                     }
+                    let cached_rt = Arc::new(CachedSlotRuntime::from_processor(proc.as_ref()));
                     self.park_warm_plugin(
                         SlotMeta {
                             uid: blk.plugin_uid.clone(),
@@ -1189,9 +1277,12 @@ impl RigEngine {
                             max_block_size: max_bs,
                             file_path: loaded_fp,
                             state_hash: Some(want_hash),
+                            runtime: Some(cached_rt),
                         },
                         Arc::new(Mutex::new(proc)),
                     );
+                    // Brief breather between background plugin pre-warms so real-time audio stays undisturbed
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                     info!(
                         "Pre-warmed & settled {} (hash={:016x}) in {:.1} ms (pool={}/{})",
                         blk.plugin_uid,
@@ -1212,6 +1303,16 @@ impl RigEngine {
         let _ = std::thread::Builder::new()
             .name("rigbuilder-prewarm".into())
             .spawn(move || {
+                // Lower thread scheduling priority so background AU instantiation & settling
+                // never competes with the real-time CoreAudio thread.
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    extern "C" {
+                        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                    }
+                    const QOS_CLASS_UTILITY: u32 = 0x11;
+                    let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                }
                 // Brief pause so the current rig settles before pre-warming background plugins
                 std::thread::sleep(std::time::Duration::from_millis(350));
                 if eng.prewarm_gen.load(Ordering::SeqCst) != gen {
@@ -1450,7 +1551,7 @@ impl RigEngine {
         let sr = sr_u32 as f64;
         let max_bs = handle.buffer_size() as usize;
 
-        let (desc, shared, meta) = if let Some((mut pooled_meta, pooled_proc)) =
+        let (desc, shared, mut meta) = if let Some((mut pooled_meta, pooled_proc)) =
             self.take_warm_plugin(uid, sr_u32, max_bs, None, None)
         {
             if let Some(d) = self.plugin_host.catalog().into_iter().find(|p| p.uid == uid) {
@@ -1469,6 +1570,7 @@ impl RigEngine {
                         max_block_size: max_bs,
                         file_path: None,
                         state_hash: None,
+                        runtime: None,
                     },
                 )
             }
@@ -1483,6 +1585,7 @@ impl RigEngine {
                     max_block_size: max_bs,
                     file_path: None,
                     state_hash: None,
+                    runtime: None,
                 },
             )
         };
@@ -1496,7 +1599,10 @@ impl RigEngine {
         }
         let (params_vec, state_b64) = {
             let g = shared.lock();
-            (g.parameters(), g.get_state_b64().ok().flatten())
+            let rt = Arc::new(CachedSlotRuntime::from_processor(&**g));
+            let pv = rt.params.clone();
+            meta.runtime = Some(rt);
+            (pv, g.get_state_b64().ok().flatten())
         };
         let initial_params: HashMap<usize, f32> = params_vec
             .iter()
@@ -2021,9 +2127,24 @@ impl RigEngine {
 
     /// Best-effort non-blocking plugin-formatted display string for a parameter value.
     pub fn format_slot_param_value(&self, slot: usize, param_index: usize, value: f32) -> Option<String> {
+        let clamped = value.clamp(0.0, 1.0);
         let proc_arc = self.slot_processors.lock().get(slot).cloned().flatten()?;
-        let guard = proc_arc.try_lock()?;
-        guard.format_param_value(param_index, value.clamp(0.0, 1.0))
+        let disp = {
+            let guard = proc_arc.try_lock()?;
+            guard.format_param_value(param_index, clamped)
+        };
+        if let Some(ref d) = disp {
+            if let Some(Some(meta)) = self.slot_meta.lock().get_mut(slot) {
+                if let Some(ref mut rt_arc) = meta.runtime {
+                    let rt = Arc::make_mut(rt_arc);
+                    if let Some(p) = rt.params.iter_mut().find(|p| p.index == param_index) {
+                        p.value = clamped;
+                        p.display_value = Some(d.clone());
+                    }
+                }
+            }
+        }
+        disp
     }
 
     pub fn set_slot_strip(&self, slot: usize, strip: SlotStrip) -> Result<()> {
@@ -2213,15 +2334,17 @@ impl RigEngine {
         let proc_arc = self.slot_processors.lock()[slot]
             .clone()
             .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
-        let (params_map, state_b64) = {
+        let (params_map, state_b64, next_rt) = {
             let mut g = proc_arc.lock();
             g.load_preset(preset_number)?;
-            let map = g.parameters().into_iter().map(|p| (p.index, p.value)).collect::<HashMap<_, _>>();
+            let rt = Arc::new(CachedSlotRuntime::from_processor(&**g));
+            let map = rt.params.iter().map(|p| (p.index, p.value)).collect::<HashMap<_, _>>();
             let st = g.get_state_b64().ok().flatten();
-            (map, st)
+            (map, st, rt)
         };
         if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
             m.state_hash = None;
+            m.runtime = Some(next_rt);
         }
         let mut rig = self.active_rig.lock();
         if let Some(b) = rig.slots[slot].as_mut() {
@@ -2416,6 +2539,10 @@ impl RigEngine {
     pub fn set_cpu_profiler_active(&self, active: bool) {
         self.cpu_profiler_active.store(active, Ordering::Relaxed);
         self.audio.lock().handle.telemetry.set_slot_cpu_enabled(active);
+    }
+
+    pub fn reset_xruns(&self) {
+        self.audio.lock().handle.telemetry.reset_xruns();
     }
 
     pub fn set_tempo(&self, bpm: f32) {

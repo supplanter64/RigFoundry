@@ -477,15 +477,21 @@ impl AudioProcessor for HostedPlugin {
                 };
             }
             let used_out = out_ch.min(16);
-            let mut outs: Vec<&mut [f32]> = Vec::with_capacity(used_out);
-            outs.push(&mut out_l[..cap]);
+            // Stack-allocated slice array — zero heap allocations on the real-time audio thread.
+            let mut outs: [&mut [f32]; 16] = Default::default();
+            outs[0] = &mut out_l[..cap];
             if used_out >= 2 {
-                outs.push(&mut out_r[..cap]);
+                outs[1] = &mut out_r[..cap];
             }
-            for sink in self.extra_out_sinks.iter_mut().take(used_out.saturating_sub(2)) {
-                outs.push(&mut sink[..cap]);
+            for (idx, sink) in self
+                .extra_out_sinks
+                .iter_mut()
+                .take(used_out.saturating_sub(2))
+                .enumerate()
+            {
+                outs[2 + idx] = &mut sink[..cap];
             }
-            let r = self.inner.as_dyn_mut().process(&ins[..used_in], &mut outs[..], cap);
+            let r = self.inner.as_dyn_mut().process(&ins[..used_in], &mut outs[..used_out], cap);
             if r.is_ok() && used_out == 1 {
                 out_r[..cap].copy_from_slice(&out_l[..cap]);
             }
@@ -598,6 +604,10 @@ impl AudioProcessor for HostedPlugin {
 
     fn has_open_native_gui(&self) -> bool {
         self.gui_open.load(Ordering::Relaxed)
+    }
+
+    fn gui_open_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.gui_open.clone())
     }
 
     fn open_native_gui(&mut self, title: &str) -> Result<()> {
