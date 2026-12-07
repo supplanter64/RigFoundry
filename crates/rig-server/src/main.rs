@@ -21,9 +21,24 @@ async fn main() -> anyhow::Result<()> {
     let ui_dir = std::env::var("RIGBUILDER_UI_DIR")
         .ok()
         .map(PathBuf::from)
+        .filter(|p| p.exists())
         .or_else(|| {
             let p = PathBuf::from("ui/dist");
             if p.exists() { Some(p) } else { None }
+        })
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .and_then(|dir| {
+                    let dist = dir.join("ui/dist");
+                    if dist.exists() {
+                        Some(dist)
+                    } else {
+                        let flat = dir.join("ui");
+                        if flat.exists() { Some(flat) } else { None }
+                    }
+                })
         });
 
     serve(engine, bind, ui_dir).await

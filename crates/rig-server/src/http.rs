@@ -297,7 +297,56 @@ async fn pick_folder(Json(req): Json<PickFolderReq>) -> ApiResult {
             _ => Ok(Json(json!({ "ok": false, "cancelled": true }))),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let prompt = req
+            .prompt
+            .unwrap_or_else(|| "Select Capture / IR Library Folder".into());
+        let start_dir = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .to_string_lossy()
+            .to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            // Prefer KDE Plasma's native kdialog, falling back to zenity (GTK/GNOME).
+            let kd = std::process::Command::new("kdialog")
+                .arg("--title")
+                .arg(&prompt)
+                .arg("--getexistingdirectory")
+                .arg(&start_dir)
+                .output();
+            match kd {
+                Ok(out) => Ok(out),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::process::Command::new("zenity")
+                        .arg("--file-selection")
+                        .arg("--directory")
+                        .arg(format!("--title={}", prompt))
+                        .arg(format!("--filename={}/", start_dir.trim_end_matches('/')))
+                        .output()
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await?;
+        match res {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let cleaned = if raw.len() > 1 {
+                    raw.trim_end_matches('/').to_string()
+                } else {
+                    raw
+                };
+                if cleaned.is_empty() {
+                    Ok(Json(json!({ "ok": false, "cancelled": true })))
+                } else {
+                    Ok(Json(json!({ "ok": true, "path": cleaned })))
+                }
+            }
+            Ok(_) => Ok(Json(json!({ "ok": false, "cancelled": true }))),
+            Err(_) => Ok(Json(json!({ "ok": false, "unsupported": true }))),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = req;
         Ok(Json(json!({ "ok": false, "unsupported": true })))

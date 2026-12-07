@@ -102,20 +102,36 @@ fn main() {
                 .ok()
                 .and_then(|p| p.to_str().map(|s| s.contains(".app/Contents/MacOS/")))
                 .unwrap_or(false);
+            let env_ui = std::env::var("RIGBUILDER_UI_DIR")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
             let bundled_ui = app
                 .path()
                 .resource_dir()
                 .ok()
                 .map(|d| d.join("ui"))
                 .filter(|p| p.exists());
+            let exe_sibling_ui = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .and_then(|dir| {
+                    let dist = dir.join("ui/dist");
+                    if dist.exists() {
+                        Some(dist)
+                    } else {
+                        let flat = dir.join("ui");
+                        if flat.exists() { Some(flat) } else { None }
+                    }
+                });
             let workspace_ui = {
                 let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/dist");
                 if dev.exists() { Some(dev) } else { None }
             };
             let ui_dist = if in_app_bundle {
-                bundled_ui.or(workspace_ui)
+                env_ui.or(bundled_ui).or(exe_sibling_ui).or(workspace_ui)
             } else {
-                workspace_ui.or(bundled_ui)
+                env_ui.or(workspace_ui).or(exe_sibling_ui).or(bundled_ui)
             };
             info!("Serving RigBuilder UI from: {:?}", ui_dist);
 

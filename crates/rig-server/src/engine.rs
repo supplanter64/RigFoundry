@@ -1313,6 +1313,13 @@ impl RigEngine {
                     const QOS_CLASS_UTILITY: u32 = 0x11;
                     let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
                 }
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    extern "C" {
+                        fn nice(inc: i32) -> i32;
+                    }
+                    let _ = nice(10);
+                }
                 // Brief pause so the current rig settles before pre-warming background plugins
                 std::thread::sleep(std::time::Duration::from_millis(350));
                 if eng.prewarm_gen.load(Ordering::SeqCst) != gen {

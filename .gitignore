@@ -4,5 +4,6 @@
 /src-tauri/target
 /src-tauri/gen
 /src-tauri/binaries
+/dist-linux
 .DS_Store
 *.log
