@@ -1382,6 +1382,30 @@ impl RigEngine {
         self.rigs.lock().iter().map(|r| r.id.clone()).collect()
     }
 
+    /// If a setlist is currently active, append `rig_id` to it (if not already present) and persist.
+    /// Returns the active setlist name if the rig was added.
+    fn append_rig_to_active_setlist(&self, rig_id: &str) -> Option<String> {
+        let sl_id = self.active_setlist_id.lock().clone()?;
+        let mut updated: Option<Setlist> = None;
+        {
+            let mut setlists = self.setlists.lock();
+            if let Some(sl) = setlists.iter_mut().find(|s| s.id == sl_id) {
+                if !sl.rig_ids.iter().any(|id| id == rig_id) {
+                    sl.rig_ids.push(rig_id.to_string());
+                    updated = Some(sl.clone());
+                }
+            }
+        }
+        if let Some(sl) = updated {
+            if let Err(e) = self.storage.save_setlist(&sl) {
+                warn!("Failed to persist updated setlist '{}': {}", sl.name, e);
+                return None;
+            }
+            return Some(sl.name);
+        }
+        None
+    }
+
     pub fn save_current_rig(&self) -> Result<()> {
         let mut rig = self.active_rig.lock().clone();
         self.capture_live_states_into_rig(&mut rig);
@@ -1407,8 +1431,18 @@ impl RigEngine {
         *self.active_rig.lock() = rig.clone();
         *self.history.lock() = RigHistory::new(rig.clone());
         *self.rigs.lock() = self.storage.list_rigs()?;
+        {
+            let mut cfg = self.config.lock();
+            cfg.last_rig_id = Some(rig.id.clone());
+            let _ = self.storage.save_config(&cfg);
+        }
+        let added_to = self.append_rig_to_active_setlist(&rig.id);
         self.emit_state_changed();
-        self.emit_toast(format!("Saved as \"{}\"", rig.name), true);
+        let msg = match added_to {
+            Some(sl_name) => format!("Saved \"{}\" (added to {})", rig.name, sl_name),
+            None => format!("Saved as \"{}\"", rig.name),
+        };
+        self.emit_toast(msg, true);
         Ok(rig)
     }
 
@@ -1421,8 +1455,13 @@ impl RigEngine {
         let mut rig = Rig::new_empty(clean);
         self.storage.save_rig(&mut rig)?;
         *self.rigs.lock() = self.storage.list_rigs()?;
+        let added_to = self.append_rig_to_active_setlist(&rig.id);
         self.load_rig_by_id(&rig.id)?;
-        self.emit_toast(format!("Created \"{}\"", rig.name), true);
+        let msg = match added_to {
+            Some(sl_name) => format!("Created \"{}\" (added to {})", rig.name, sl_name),
+            None => format!("Created \"{}\"", rig.name),
+        };
+        self.emit_toast(msg, true);
         Ok(rig)
     }
 
@@ -1484,6 +1523,17 @@ impl RigEngine {
 
     pub fn delete_rig(&self, id: &str) -> Result<()> {
         self.storage.delete_rig(id)?;
+        // Remove deleted rig from any setlists that referenced it
+        {
+            let mut setlists = self.setlists.lock();
+            for sl in setlists.iter_mut() {
+                let before = sl.rig_ids.len();
+                sl.rig_ids.retain(|rid| rid != id);
+                if sl.rig_ids.len() != before {
+                    let _ = self.storage.save_setlist(sl);
+                }
+            }
+        }
         let remaining = self.storage.list_rigs()?;
         let was_active = self.active_rig.lock().id == id;
         *self.rigs.lock() = remaining.clone();
@@ -1504,8 +1554,13 @@ impl RigEngine {
         rig.normalize();
         self.storage.save_rig(&mut rig)?;
         *self.rigs.lock() = self.storage.list_rigs()?;
+        let added_to = self.append_rig_to_active_setlist(&rig.id);
         self.load_rig_by_id(&rig.id)?;
-        self.emit_toast(format!("Imported \"{}\"", rig.name), true);
+        let msg = match added_to {
+            Some(sl_name) => format!("Imported \"{}\" (added to {})", rig.name, sl_name),
+            None => format!("Imported \"{}\"", rig.name),
+        };
+        self.emit_toast(msg, true);
         Ok(rig)
     }
 
@@ -1873,6 +1928,12 @@ impl RigEngine {
         }
 
         let count = snap.slots.len();
+        info!(
+            "Deleted slot {} ({}) -> {} slot(s) active",
+            slot + 1,
+            removed_block.as_ref().map(|b| b.name.as_str()).unwrap_or("empty"),
+            count
+        );
         let label = match removed_block {
             Some(b) => format!("Delete Slot {} ({}) ({} total)", slot + 1, b.name, count),
             None => format!("Delete Slot {} ({} total)", slot + 1, count),
@@ -2018,9 +2079,11 @@ impl RigEngine {
 
     fn sync_slot_layout_to_dsp(&self, rig: &Rig) {
         let handle = self.audio.lock().handle.clone();
+        // SetSlotCount also atomically clears and detaches every slot >= rig.slots.len() in DspGraph.
         handle.send(DspCommand::SetSlotCount(rig.slots.len()));
         let procs = self.slot_processors.lock();
-        for slot_idx in 0..MAX_SLOTS {
+        let active_len = rig.slots.len().min(MAX_SLOTS);
+        for slot_idx in 0..active_len {
             if let (Some(Some(block)), Some(shared)) = (rig.slots.get(slot_idx), procs[slot_idx].as_ref()) {
                 let mut routing_params = [0.0_f32; 5];
                 for (&k, &v) in &block.params {

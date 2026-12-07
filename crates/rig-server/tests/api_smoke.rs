@@ -699,6 +699,40 @@ fn test_full_state_never_locks_live_slot_processors() {
 }
 
 #[test]
+fn test_new_and_saved_rigs_join_active_setlist_and_prune_on_delete() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-setlist-add-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    let sl = rig_core::Setlist {
+        id: "sl-active".into(),
+        name: "Active Gig Set".into(),
+        rig_ids: vec![engine.full_state().rig.id.clone()],
+    };
+    engine.save_setlist(sl.clone()).unwrap();
+    engine.select_setlist(Some(sl.id.clone()));
+
+    let saved_as = engine.save_rig_as("Saved Into Setlist".into()).unwrap();
+    let created = engine.create_new_rig("Created Into Setlist".into()).unwrap();
+    let imported = engine.import_rig(rig_core::Rig::new_empty("Imported Into Setlist")).unwrap();
+
+    let st = engine.full_state();
+    let active_sl = st.setlists.iter().find(|s| s.id == "sl-active").unwrap();
+    assert!(active_sl.rig_ids.contains(&saved_as.id), "save_rig_as should add rig to active setlist");
+    assert!(active_sl.rig_ids.contains(&created.id), "create_new_rig should add rig to active setlist");
+    assert!(active_sl.rig_ids.contains(&imported.id), "import_rig should add rig to active setlist");
+
+    // Deleting a rig also prunes it from setlists cleanly
+    engine.delete_rig(&created.id).unwrap();
+    let st2 = engine.full_state();
+    let active_sl2 = st2.setlists.iter().find(|s| s.id == "sl-active").unwrap();
+    assert!(!active_sl2.rig_ids.contains(&created.id));
+    assert!(active_sl2.rig_ids.contains(&saved_as.id));
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

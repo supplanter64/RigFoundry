@@ -506,6 +506,15 @@ impl DspGraph {
                 }
                 DspCommand::SetSlotCount(count) => {
                     self.active_slots = count.clamp(MIN_SLOTS, MAX_SLOTS);
+                    // Atomically detach any slots beyond the new active slot count so deleted plugins
+                    // can never linger in the DSP graph or hold audio references.
+                    for s in self.slots.iter_mut().skip(self.active_slots) {
+                        s.processor = None;
+                        s.role = SlotRole::Normal;
+                        s.lane = 0;
+                        s.enabled = false;
+                        s.bypass_mix = 0.0;
+                    }
                 }
                 DspCommand::SetSlotParam { slot, param_index, value } => {
                     if let Some(s) = self.slots.get_mut(slot) {
@@ -1154,5 +1163,77 @@ mod tests {
         assert_eq!(snap3.lock_skips, 0);
         assert_eq!(snap3.dsp_overruns, 0);
         assert_eq!(snap3.ring_underruns, 0);
+    }
+
+    #[test]
+    fn test_shrinking_slot_count_silences_deleted_reverb_and_delay_completely() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let telem = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, telem);
+
+        tx.push(DspCommand::SetInput(InputConfig { gate_enabled: false, ..InputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig { limiter_enabled: false, ..OutputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetSlotCount(4)).unwrap();
+
+        let delay0 = Arc::new(Mutex::new(create_builtin("builtin:delay", 48000.0).unwrap()));
+        let boost1 = Arc::new(Mutex::new(create_builtin("builtin:boost", 48000.0).unwrap()));
+        let reverb2 = Arc::new(Mutex::new(create_builtin("builtin:reverb", 48000.0).unwrap()));
+        let delay3 = Arc::new(Mutex::new(create_builtin("builtin:delay", 48000.0).unwrap()));
+
+        for (slot, proc) in [(0, delay0), (1, boost1.clone()), (2, reverb2), (3, delay3)] {
+            tx.push(DspCommand::SetSlotProcessor {
+                slot,
+                processor: Some(proc),
+                role: SlotRole::Normal,
+                lane: 0,
+                enabled: true,
+                strip: SlotStrip { mix: 0.5, ..SlotStrip::default() },
+                routing_params: [0.0; 5],
+            })
+            .unwrap();
+        }
+
+        // Feed a loud impulse burst and advance ~45 ms so reverb/delay tails are ringing loudly
+        let mut burst = vec![0.0_f32; 256];
+        for i in 0..64 {
+            burst[i] = ((i as f32 * 0.25).sin()) * 0.5;
+        }
+        let silence = vec![0.0_f32; 256];
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+        graph.process(&burst, &burst, &mut out_l, &mut out_r);
+        let mut wet_tail_peak = 0.0_f32;
+        for _ in 0..10 {
+            graph.process(&silence, &silence, &mut out_l, &mut out_r);
+            wet_tail_peak = wet_tail_peak.max(out_l.iter().map(|x| x.abs()).fold(0.0_f32, f32::max));
+        }
+        assert!(wet_tail_peak > 0.01, "expected audible reverb/delay tail before delete, got {}", wet_tail_peak);
+
+        // Delete slots 0, 2, 3 leaving ONLY boost at slot 0 (1 active slot)
+        tx.push(DspCommand::SetSlotCount(1)).unwrap();
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 0,
+            processor: Some(boost1),
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip::default(),
+            routing_params: [0.0; 5],
+        })
+        .unwrap();
+
+        // Feed silence across multiple blocks -> output must be EXACT silence (zero ghost delay/reverb!)
+        let mut after_peak = 0.0_f32;
+        for _ in 0..10 {
+            graph.process(&silence, &silence, &mut out_l, &mut out_r);
+            after_peak = after_peak.max(
+                out_l
+                    .iter()
+                    .chain(out_r.iter())
+                    .map(|x| x.abs())
+                    .fold(0.0_f32, f32::max),
+            );
+        }
+        assert!(after_peak < 1e-6, "deleted delay/reverb still audible after shrink: peak={}", after_peak);
     }
 }

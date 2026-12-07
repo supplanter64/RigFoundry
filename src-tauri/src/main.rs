@@ -15,6 +15,30 @@ fn get_server_port(port: tauri::State<'_, u16>) -> u16 {
     *port
 }
 
+fn is_existing_rigbuilder_running(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let req = format!(
+        "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") && head.contains("\"rig\"")
+        }
+        _ => false,
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -23,10 +47,9 @@ fn main() {
         .init();
 
     let storage = Storage::new(Storage::default_root()).expect("Failed to initialize RigBuilder storage");
-    let engine = RigEngine::new(storage).expect("Failed to initialize RigBuilder engine");
-    let port = engine.config.lock().lan_port;
-
-    let bind_host = if engine.config.lock().lan_enabled {
+    let boot_cfg = storage.load_config();
+    let port = boot_cfg.lan_port;
+    let bind_host = if boot_cfg.lan_enabled {
         "0.0.0.0"
     } else {
         "127.0.0.1"
@@ -35,15 +58,27 @@ fn main() {
         .parse()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 8787)));
 
-    // Bind TCP socket synchronously BEFORE opening the WebView so http://127.0.0.1:<port>
-    // is guaranteed ready for the very first page load.
-    let std_listener = TcpListener::bind(bind_addr).unwrap_or_else(|_| {
-        TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .expect("Failed to bind local RigBuilder HTTP server")
-    });
+    // Bind TCP socket BEFORE initializing RigEngine / CoreAudio so we never accidentally
+    // open a second overlapping CoreAudio stream on top of an already-running RigBuilder!
+    let std_listener = match TcpListener::bind(bind_addr) {
+        Ok(l) => l,
+        Err(_) => {
+            if is_existing_rigbuilder_running(port) {
+                error!(
+                    "RigBuilder is already running on port {} — exiting duplicate instance to prevent overlapping audio streams",
+                    port
+                );
+                return;
+            }
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("Failed to bind local RigBuilder HTTP server")
+        }
+    };
     std_listener.set_nonblocking(true).ok();
     let actual_port = std_listener.local_addr().map(|a| a.port()).unwrap_or(port);
     let listener_holder = std::sync::Mutex::new(Some(std_listener));
+
+    let engine = RigEngine::new(storage).expect("Failed to initialize RigBuilder engine");
 
     let engine_for_setup = engine.clone();
 
