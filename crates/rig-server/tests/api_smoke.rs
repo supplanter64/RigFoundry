@@ -660,6 +660,22 @@ async fn di_loops_recent_seven_and_rename() {
     assert!(engine.rename_di_wav(&renamed_path, "Loop 09".into()).is_err());
     assert!(engine.rename_di_wav(&renamed_path, "   ".into()).is_err());
 
+    // Delete the active loop via HTTP -> file removed, playback stopped, falls back to Loop 09
+    let del_payload = serde_json::json!({ "path": renamed_path }).to_string();
+    let del_resp = http_post(addr, "/api/audio/di-files/delete", &del_payload).await;
+    assert!(del_resp.starts_with("HTTP/1.1 200"), "delete failed: {}", del_resp);
+    assert!(!std::path::Path::new(&renamed_path).exists());
+    let state_after_del = engine.full_state();
+    assert!(!state_after_del.test_tone);
+    assert_eq!(state_after_del.test_wav_name.as_deref(), Some("Loop 09"));
+    assert!(state_after_del.recent_di_wavs.iter().all(|d| d.path != renamed_path));
+
+    // Safety guard: deleting a .wav outside RigBuilder's DI folder is refused
+    let outside_wav = tmp.join("outside.wav");
+    write_tiny_wav(&outside_wav);
+    assert!(engine.delete_di_wav(&outside_wav.to_string_lossy()).is_err());
+    assert!(outside_wav.is_file());
+
     server.abort();
     let _ = std::fs::remove_dir_all(tmp);
 }

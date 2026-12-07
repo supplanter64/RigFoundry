@@ -3201,6 +3201,84 @@ impl RigEngine {
         Ok((clean, dest_str))
     }
 
+    /// Permanently delete a recorded/imported `.wav` DI loop inside RigBuilder's own DI library folder.
+    pub fn delete_di_wav(&self, path: &str) -> Result<String> {
+        let src = std::path::Path::new(path);
+        if !src.is_file() {
+            return Err(anyhow!("DI loop file not found: {}", path));
+        }
+        let is_wav = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false);
+        if !is_wav {
+            return Err(anyhow!("Only .wav DI loop files can be deleted"));
+        }
+        let di_dir_canon = std::fs::canonicalize(self.storage.di_dir())
+            .map_err(|e| anyhow!("Failed to resolve RigBuilder DI folder: {}", e))?;
+        let src_canon = std::fs::canonicalize(src)
+            .map_err(|e| anyhow!("Failed to resolve DI loop path: {}", e))?;
+        if !src_canon.starts_with(&di_dir_canon) {
+            return Err(anyhow!(
+                "Only DI loops stored in RigBuilder's DI folder can be deleted here"
+            ));
+        }
+
+        let deleted_name = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("DI Loop")
+            .to_string();
+        let src_canon_str = src_canon.to_string_lossy().to_string();
+
+        std::fs::remove_file(&src_canon)
+            .map_err(|e| anyhow!("Failed to delete DI loop '{}': {}", deleted_name, e))?;
+
+        let fallback_path = {
+            let mut cfg = self.config.lock();
+            cfg.recent_di_wavs
+                .retain(|p| p != path && p != &src_canon_str);
+            let was_active_cfg = cfg.test_wav_path.as_deref() == Some(path)
+                || cfg.test_wav_path.as_deref() == Some(src_canon_str.as_str());
+            let next_fallback = cfg
+                .recent_di_wavs
+                .iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .cloned();
+            if was_active_cfg {
+                cfg.test_wav_path = next_fallback.clone();
+            }
+            let _ = self.storage.save_config(&cfg);
+            next_fallback
+        };
+
+        // If the deleted clip was currently loaded in the audio engine, stop playback & switch to fallback (or None)
+        {
+            let handle = self.audio.lock().handle.clone();
+            let was_loaded = handle
+                .custom_wav()
+                .map(|c| c.path == path || c.path == src_canon_str)
+                .unwrap_or(false);
+            if was_loaded {
+                handle.set_test_tone(false);
+                if let Some(ref fb) = fallback_path {
+                    if let Ok(clip) = CustomWavClip::load_from_wav(std::path::Path::new(fb)) {
+                        handle.set_custom_wav(Some(Arc::new(clip)));
+                    } else {
+                        handle.set_custom_wav(None);
+                    }
+                } else {
+                    handle.set_custom_wav(None);
+                }
+            }
+        }
+
+        self.emit_state_changed();
+        self.emit_toast(format!("Deleted DI loop '{}'", deleted_name), true);
+        Ok(deleted_name)
+    }
+
     pub fn upload_test_wav(&self, filename: &str, bytes: &[u8], auto_play: bool) -> Result<String> {
         if bytes.is_empty() {
             return Err(anyhow!("Uploaded WAV file is empty"));
@@ -3330,6 +3408,7 @@ impl RigEngine {
                                 "name": name,
                                 "folder": folder,
                                 "path": p.to_string_lossy().to_string(),
+                                "deletable": i == 0,
                             }));
                         }
                     }

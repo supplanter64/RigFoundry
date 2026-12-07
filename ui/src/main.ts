@@ -1509,9 +1509,32 @@ function wireHeaderEvents(s: FullStateDto) {
       },
     );
   };
-  const toggleRecDi = () => {
+  const toggleRecDi = async () => {
     if (s.di_recording) {
-      apiPost("/api/audio/di-record/stop", {});
+      try {
+        const res = await apiPost<{ ok: boolean; path?: string; name?: string }>("/api/audio/di-record/stop", {});
+        if (res.path) {
+          const savedPath = res.path;
+          const defaultName = res.name || "";
+          openPromptModal(
+            "Name Recorded DI Loop",
+            {
+              label: "Name what you played (Cancel to keep default timestamp)",
+              defaultValue: defaultName,
+              placeholder: "e.g. Clean Strat Chords 110bpm",
+              confirmText: "Save Name",
+            },
+            async (nextName) => {
+              const trimmed = nextName.trim();
+              if (trimmed && trimmed !== defaultName) {
+                await renameDiFile(savedPath, trimmed);
+              }
+            },
+          );
+        }
+      } catch {
+        // toast shown by apiPost
+      }
     } else {
       apiPost("/api/audio/di-record/start", {});
     }

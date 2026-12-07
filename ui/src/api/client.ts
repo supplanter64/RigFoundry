@@ -96,12 +96,16 @@ export interface DiFileEntry {
   name: string;
   folder: string;
   path: string;
+  deletable?: boolean;
 }
 
 export const getDiFiles = () => apiGet<{ files: DiFileEntry[]; dir: string }>("/api/audio/di-files");
 
 export const renameDiFile = (path: string, name: string) =>
   apiPost<{ ok: boolean; name: string; path: string }>("/api/audio/di-files/rename", { path, name });
+
+export const deleteDiFile = (path: string) =>
+  apiPost<{ ok: boolean; name: string }>("/api/audio/di-files/delete", { path });
 
 export async function uploadTestWav(file: File, play = true): Promise<{ ok: boolean; path: string }> {
   const qs = new URLSearchParams({ name: file.name, play: play ? "true" : "false" });

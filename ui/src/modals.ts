@@ -1,6 +1,7 @@
 import {
   addLibraryDir,
   apiPost,
+  deleteDiFile,
   getAudioDevices,
   getDiFiles,
   getIrFiles,
@@ -3077,6 +3078,11 @@ export function openDiWavModal(state: FullStateDto) {
                                 <span class="pill">${escapeHtml(f.folder)}</span>
                               </button>
                               <button type="button" class="btn" data-di-rename="${escapeHtml(f.path)}" data-di-name="${escapeHtml(f.name)}" title="Rename DI loop" style="padding:4px 8px;font-size:12px;flex:none">✎</button>
+                              ${
+                                f.deletable
+                                  ? `<button type="button" class="btn danger" data-di-delete="${escapeHtml(f.path)}" data-di-name="${escapeHtml(f.name)}" title="Delete recorded DI loop" style="padding:4px 8px;font-size:12px;flex:none">🗑</button>`
+                                  : ""
+                              }
                             </div>
                           `,
                         )
@@ -3155,6 +3161,33 @@ export function openDiWavModal(state: FullStateDto) {
                 if (activePath === oldPath) {
                   activePath = res.path;
                   activeName = res.name;
+                }
+                reloadFiles();
+              },
+            );
+          });
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-di-delete]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const delPath = btn.dataset.diDelete!;
+            const delName = btn.dataset.diName || "DI Loop";
+            openConfirmModal(
+              "Delete DI Loop",
+              `Permanently delete "${delName}.wav" from your RigBuilder DI folder?`,
+              { confirmText: "Delete", danger: true },
+              async () => {
+                await deleteDiFile(delPath);
+                if (activePath === delPath) {
+                  try {
+                    const fresh = await getState();
+                    activePath = fresh.test_wav_path;
+                    activeName = fresh.test_wav_name;
+                  } catch {
+                    activePath = null;
+                    activeName = null;
+                  }
                 }
                 reloadFiles();
               },

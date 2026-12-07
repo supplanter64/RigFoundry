@@ -107,6 +107,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/test-tone", post(set_test_tone))
         .route("/api/audio/di-files", get(get_di_files))
         .route("/api/audio/di-files/rename", post(rename_di_file))
+        .route("/api/audio/di-files/delete", post(delete_di_file))
         .route("/api/audio/di-record/start", post(start_di_record))
         .route("/api/audio/di-record/stop", post(stop_di_record))
         .route(
@@ -763,6 +764,16 @@ async fn rename_di_file(State(eng): State<Arc<RigEngine>>, Json(req): Json<Renam
     Ok(Json(json!({ "ok": true, "name": name, "path": path })))
 }
 
+#[derive(Deserialize)]
+struct DeleteDiReq {
+    path: String,
+}
+
+async fn delete_di_file(State(eng): State<Arc<RigEngine>>, Json(req): Json<DeleteDiReq>) -> ApiResult {
+    let name = eng.delete_di_wav(&req.path)?;
+    Ok(Json(json!({ "ok": true, "name": name })))
+}
+
 async fn start_di_record(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     eng.start_di_recording()?;
     Ok(Json(json!({ "ok": true })))
@@ -780,7 +791,12 @@ async fn stop_di_record(
 ) -> ApiResult {
     let name = req.and_then(|Json(r)| r.name);
     let path = eng.stop_di_recording(name)?;
-    Ok(Json(json!({ "ok": true, "path": path })))
+    let stem = std::path::Path::new(&path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("DI Loop")
+        .to_string();
+    Ok(Json(json!({ "ok": true, "path": path, "name": stem })))
 }
 
 #[derive(Deserialize)]
