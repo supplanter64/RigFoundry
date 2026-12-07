@@ -622,6 +622,7 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .input-field, .select-field {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
   border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  max-width: 100%; min-width: 0; box-sizing: border-box;
 }
 .input-field:focus, .select-field:focus { outline: none; border-color: var(--accent); }
 

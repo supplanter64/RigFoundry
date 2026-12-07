@@ -506,6 +506,11 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
   const cfg = initialState.config;
 
   openModalShell("Audio Interface & Engine Settings", (body, close) => {
+    const modalBox = body.closest<HTMLElement>(".modal-box");
+    if (modalBox) {
+      modalBox.style.width = "min(680px, 95vw)";
+    }
+
     const loadDevices = async (notify = false) => {
       try {
         devices = await getAudioDevices();
@@ -520,54 +525,56 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
       const inOpts = [
         `<option value="">None (Disabled — Won't Touch Mic/Bluetooth)</option>`,
         ...devices.inputs.map(
-          (d) => `<option value="${escapeHtml(d.name)}" ${cfg.input_device === d.name ? "selected" : ""}>${escapeHtml(d.name)} (${d.channels} ch)${d.is_default ? " [macOS default]" : ""}</option>`,
+          (d) => `<option value="${escapeHtml(d.name)}" ${cfg.input_device === d.name ? "selected" : ""}>${escapeHtml(d.name)} (${d.channels} ch)${d.is_default ? " [default]" : ""}</option>`,
         ),
       ].join("");
       const outOpts = [
         `<option value="">None (Standby — Audio Stopped)</option>`,
         ...devices.outputs.map(
-          (d) => `<option value="${escapeHtml(d.name)}" ${cfg.output_device === d.name ? "selected" : ""}>${escapeHtml(d.name)} (${d.channels} ch)${d.is_default ? " [macOS default]" : ""}</option>`,
+          (d) => `<option value="${escapeHtml(d.name)}" ${cfg.output_device === d.name ? "selected" : ""}>${escapeHtml(d.name)} (${d.channels} ch)${d.is_default ? " [default]" : ""}</option>`,
         ),
       ].join("");
 
       body.innerHTML = `
-        <div style="font-size:12px;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:9px 11px">
-          RigBuilder only opens the specific interfaces you choose here — it will never silently grab your macOS default microphone or Bluetooth headset.
+        <div style="font-size:12px;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:9px 11px;line-height:1.45">
+          RigBuilder only opens the specific interfaces you choose here — it will never silently grab your system default microphone or Bluetooth headset.
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          <label style="display:flex;flex-direction:column;gap:5px">
+        <div style="display:flex;flex-direction:column;gap:12px;min-width:0">
+          <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
             <span class="label-xs">Audio Input (Guitar Interface)</span>
-            <select class="select-field" id="audIn">${inOpts}</select>
+            <select class="select-field" id="audIn" style="width:100%">${inOpts}</select>
           </label>
-          <label style="display:flex;flex-direction:column;gap:5px">
+          <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
             <span class="label-xs">Audio Output (Monitors / Headphones)</span>
-            <select class="select-field" id="audOut">${outOpts}</select>
+            <select class="select-field" id="audOut" style="width:100%">${outOpts}</select>
           </label>
-          <label style="display:flex;flex-direction:column;gap:5px">
-            <span class="label-xs">Input Channel (Hi-Z Guitar)</span>
-            <select class="select-field" id="audCh">
-              ${[0, 1, 2, 3, 4, 5, 6, 7].map((c) => `<option value="${c}" ${cfg.input_channel === c ? "selected" : ""}>Input Ch ${c + 1}</option>`).join("")}
-            </select>
-          </label>
-          <label style="display:flex;flex-direction:column;gap:5px">
-            <span class="label-xs">Sample Rate</span>
-            <select class="select-field" id="audSr">
-              ${[44100, 48000, 88200, 96000].map((r) => `<option value="${r}" ${cfg.sample_rate === r ? "selected" : ""}>${(r / 1000).toFixed(1)} kHz</option>`).join("")}
-            </select>
-          </label>
-          <label style="display:flex;flex-direction:column;gap:5px">
-            <span class="label-xs">Buffer Size (Lower = Less Latency)</span>
-            <select class="select-field" id="audBs">
-              ${[32, 64, 128, 256, 512].map((b) => `<option value="${b}" ${cfg.buffer_size === b ? "selected" : ""}>${b} samples (~${((b * 2 / cfg.sample_rate) * 1000).toFixed(1)} ms)</option>`).join("")}
-            </select>
-          </label>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(160px, 1fr));gap:12px;min-width:0">
+            <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
+              <span class="label-xs">Input Channel (Hi-Z Guitar)</span>
+              <select class="select-field" id="audCh" style="width:100%">
+                ${[0, 1, 2, 3, 4, 5, 6, 7].map((c) => `<option value="${c}" ${cfg.input_channel === c ? "selected" : ""}>Input Ch ${c + 1}</option>`).join("")}
+              </select>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
+              <span class="label-xs">Sample Rate</span>
+              <select class="select-field" id="audSr" style="width:100%">
+                ${[44100, 48000, 88200, 96000].map((r) => `<option value="${r}" ${cfg.sample_rate === r ? "selected" : ""}>${(r / 1000).toFixed(1)} kHz</option>`).join("")}
+              </select>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
+              <span class="label-xs">Buffer Size (Lower = Less Latency)</span>
+              <select class="select-field" id="audBs" style="width:100%">
+                ${[32, 64, 128, 256, 512].map((b) => `<option value="${b}" ${cfg.buffer_size === b ? "selected" : ""}>${b} samples (~${((b * 2 / cfg.sample_rate) * 1000).toFixed(1)} ms)</option>`).join("")}
+              </select>
+            </label>
+          </div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">
-          <div style="display:flex;gap:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" id="audRefresh">↻ Refresh Devices</button>
             <button type="button" class="btn danger" id="audStop">Stop Audio</button>
           </div>
-          <div style="display:flex;gap:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" data-cancel>Cancel</button>
             <button type="button" class="btn primary" id="audApply">Apply &amp; Start Audio</button>
           </div>
