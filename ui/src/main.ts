@@ -15,6 +15,10 @@ let drawerOpen = false;
 let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" = null;
 let wsConnected = false;
 let tapTimes: number[] = [];
+const CPU_UI_REFRESH_MS = 500;
+let lastCpuUiUpdateMs = 0;
+let lastCpuStatText = "0.0% CPU";
+let lastTelemetry: TelemetryFrame | null = null;
 const tuner = new TunerOverlay();
 const captureListCache: Partial<Record<"nam" | "wav", { ts: number; files: CaptureFileEntry[] }>> = {};
 
@@ -22,6 +26,9 @@ function setOpenPop(next: typeof openPop) {
   const wasCpu = openPop === "cpu";
   const isCpu = next === "cpu";
   openPop = next;
+  if (isCpu) {
+    lastCpuUiUpdateMs = 0;
+  }
   if (wasCpu !== isCpu) {
     apiPost("/api/audio/cpu-profiler", { active: isCpu }).catch(() => {});
   }
@@ -91,6 +98,7 @@ function dbToMeterPct(db: number): number {
 }
 
 function updateTelemetryDom(t: TelemetryFrame) {
+  lastTelemetry = t;
   const inFill = document.getElementById("meterIn");
   const outFill = document.getElementById("meterOut");
   const gateLed = document.getElementById("gateLed");
@@ -99,12 +107,17 @@ function updateTelemetryDom(t: TelemetryFrame) {
   if (inFill) inFill.style.width = `${dbToMeterPct(t.input_rms_db).toFixed(1)}%`;
   if (outFill) outFill.style.width = `${dbToMeterPct(t.output_rms_db).toFixed(1)}%`;
   if (gateLed) gateLed.classList.toggle("open", t.gate_open);
-  if (cpuEl) {
+  const now = performance.now();
+  if (now - lastCpuUiUpdateMs >= CPU_UI_REFRESH_MS) {
+    lastCpuUiUpdateMs = now;
     const xr = t.xruns > 0 ? ` · ⚠ ${t.xruns}` : "";
-    cpuEl.textContent = `${t.cpu_percent.toFixed(1)}% CPU · ${t.latency_ms.toFixed(1)} ms${xr}`;
-  }
-  if (openPop === "cpu") {
-    updateCpuProfilerDom(t);
+    lastCpuStatText = `${t.cpu_percent.toFixed(1)}% CPU · ${t.latency_ms.toFixed(1)} ms${xr}`;
+    if (cpuEl) {
+      cpuEl.textContent = lastCpuStatText;
+    }
+    if (openPop === "cpu") {
+      updateCpuProfilerDom(t);
+    }
   }
   if (connText) {
     connText.textContent = t.audio_running
@@ -180,6 +193,7 @@ function updateCpuProfilerDom(t: TelemetryFrame) {
 
   body.querySelector("#resetXrunsBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
+    lastCpuUiUpdateMs = 0;
     apiPost("/api/audio/xruns/reset", {}).catch(() => {});
   });
 }
@@ -466,7 +480,7 @@ function render() {
             <span class="meter-bar-wrap">OUT <span class="meter-track"><span class="meter-fill" id="meterOut"></span></span></span>
             <div class="pop-wrap">
               <button type="button" class="cpu-stat-btn ${openPop === "cpu" ? "active" : ""}" id="cpuStatBtn" title="Click for live per-slot DSP CPU breakdown">
-                <span id="cpuStat">0.0% CPU</span> ▾
+                <span id="cpuStat">${escapeHtml(lastCpuStatText)}</span> ▾
               </button>
               <div class="popover left" id="cpuPop" ${openPop === "cpu" ? "" : "hidden"} style="width:320px">
                 <div style="display:flex;flex-direction:column;gap:8px">
@@ -1259,6 +1273,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 }
 
 function wireHeaderEvents(s: FullStateDto) {
+  if (openPop === "cpu" && lastTelemetry) {
+    updateCpuProfilerDom(lastTelemetry);
+  }
   const togglePop = (name: typeof openPop) => {
     setOpenPop(openPop === name ? null : name);
     render();

@@ -261,6 +261,8 @@ struct TubeAmpBlock {
     treb_r: Biquad,
     file_path: Option<String>,
     nam_model: Option<NamModel>,
+    nam_in_buf: Vec<f32>,
+    nam_out_buf: Vec<f32>,
 }
 
 impl TubeAmpBlock {
@@ -276,6 +278,8 @@ impl TubeAmpBlock {
             treb_r: Biquad::default(),
             file_path: None,
             nam_model: None,
+            nam_in_buf: vec![0.0_f32; 2048],
+            nam_out_buf: vec![0.0_f32; 2048],
         };
         s.update_tonestack();
         s
@@ -300,12 +304,20 @@ impl AudioProcessor for TubeAmpBlock {
         if let Some(ref mut nam) = self.nam_model {
             // Gain knob acts as -12..+18 dB input drive into the neural amp capture (0.4 = ~0 dB unity)
             let in_drive = db_to_lin(-12.0 + self.params[0] * 30.0);
-            for i in 0..in_l.len() {
-                let mono = 0.5 * (in_l[i] + in_r[i]) * in_drive;
-                let amp_out = nam.process_sample(mono);
-                let shaped = self.treb_l.process(self.mid_l.process(self.bass_l.process(amp_out))) * master;
-                out_l[i] = shaped;
-                out_r[i] = shaped;
+            let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
+            let mut off = 0usize;
+            while off < n {
+                let chunk = (n - off).min(self.nam_in_buf.len());
+                for i in 0..chunk {
+                    self.nam_in_buf[i] = 0.5 * (in_l[off + i] + in_r[off + i]) * in_drive;
+                }
+                nam.process_block(&self.nam_in_buf[..chunk], &mut self.nam_out_buf[..chunk]);
+                for i in 0..chunk {
+                    let shaped = self.treb_l.process(self.mid_l.process(self.bass_l.process(self.nam_out_buf[i]))) * master;
+                    out_l[off + i] = shaped;
+                    out_r[off + i] = shaped;
+                }
+                off += chunk;
             }
         } else {
             let pre = 1.0 + self.params[0] * self.params[0] * 45.0;

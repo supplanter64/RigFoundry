@@ -110,6 +110,29 @@ fn scan_vst3_into(out: &mut Vec<PluginDescriptor>) {
     }
 }
 
+/// Scans a single VST3 bundle path (used by `rig-scan --vst3-path` for per-plugin timeout isolation).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn scan_vst3_path(path: &std::path::Path) -> Vec<PluginDescriptor> {
+    let mut out = Vec::new();
+    match rack::vst3::Vst3Scanner::new() {
+        Ok(scanner) => match scanner.scan_path(path) {
+            Ok(list) => {
+                for p in &list {
+                    out.push(to_descriptor(p, PluginFormat::Vst3));
+                }
+            }
+            Err(e) => warn!("VST3 scan_path '{}' failed: {}", path.display(), e),
+        },
+        Err(e) => warn!("Vst3Scanner::new failed: {}", e),
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn scan_vst3_path(_path: &std::path::Path) -> Vec<PluginDescriptor> {
+    Vec::new()
+}
+
 /// Wrapper around an active AU or VST3 plugin instance implementing `rig_dsp::AudioProcessor`.
 /// IMPORTANT: GUI fields MUST be declared BEFORE `inner` (and cleared in `Drop`) so plugin
 /// views/windows are always destroyed strictly BEFORE the underlying AU/VST3 instance is freed!

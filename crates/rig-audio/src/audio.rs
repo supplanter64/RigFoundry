@@ -172,7 +172,8 @@ impl AudioEngine {
         let default_in = host.default_input_device().and_then(|d| d.name().ok());
         let default_out = host.default_output_device().and_then(|d| d.name().ok());
 
-        let inputs = host
+        #[allow(unused_mut)]
+        let mut inputs: Vec<AudioDeviceInfo> = host
             .input_devices()
             .map(|iter| {
                 iter.filter_map(|dev| {
@@ -189,7 +190,8 @@ impl AudioEngine {
             })
             .unwrap_or_default();
 
-        let outputs = host
+        #[allow(unused_mut)]
+        let mut outputs: Vec<AudioDeviceInfo> = host
             .output_devices()
             .map(|iter| {
                 iter.filter_map(|dev| {
@@ -205,6 +207,12 @@ impl AudioEngine {
                 .collect()
             })
             .unwrap_or_default();
+
+        #[cfg(target_os = "linux")]
+        {
+            filter_and_sort_linux_devices(&mut inputs);
+            filter_and_sort_linux_devices(&mut outputs);
+        }
 
         AudioDevices { inputs, outputs }
     }
@@ -367,6 +375,7 @@ fn start_streams_on_current_thread(
         None
     };
 
+    let out_sample_format = out_default.sample_format();
     let max_block = (buffer_size as usize).max(2048);
     let graph = DspGraph::new(sample_rate as f32, max_block, cmd_rx, telemetry.clone());
     let buf_in_l = vec![0.0_f32; max_block];
@@ -393,133 +402,51 @@ fn start_streams_on_current_thread(
 
     let mut out_stream_opt = None;
     let mut last_out_err = None;
-    let mut shared_state = Some((
+    let mut shared_state = Some(OutputCallbackState {
         graph,
         test_guitar,
-        None::<Arc<CustomWavClip>>,
-        0u64,
-        0.0_f32,
-        0.0_f32,
-        false, // seen_input: true once input stream has produced at least one sample
-        buf_in_l,
-        buf_in_r,
-        buf_out_l,
-        buf_out_r,
-        in_cons_l,
-        in_cons_r,
-        di_rec_prod_l,
-        di_rec_prod_r,
-    ));
+        cached_wav: None,
+        cached_wav_gen: 0,
+        last_in_l: 0.0,
+        last_in_r: 0.0,
+        seen_input: false,
+        rt_promoted: false,
+        max_block,
+        il: buf_in_l,
+        ir: buf_in_r,
+        ol: buf_out_l,
+        or_: buf_out_r,
+        cl: in_cons_l,
+        cr: in_cons_r,
+        rec_pl: di_rec_prod_l,
+        rec_pr: di_rec_prod_r,
+        h_cb: handle_cb,
+        in_chunk_cb: in_chunk_frames,
+    });
 
     for out_stream_cfg in out_candidates {
-        let Some((mut g, mut tg, mut cached_wav, mut cached_wav_gen, mut last_in_l, mut last_in_r, mut seen_input, mut il, mut ir, mut ol, mut or_, mut cl, mut cr, mut rec_pl, mut rec_pr)) = shared_state.take() else {
+        let Some(state) = shared_state.take() else {
             break;
         };
-        let h_cb = handle_cb.clone();
-        let in_chunk_cb = in_chunk_frames.clone();
-        // Wrap state in Option inside a Mutex? No, build_output_stream only consumes closure if Ok —
-        // on Err we only retry if Fixed failed, so check supported buffer size first or recreate fallback cleanly.
         let supports_fixed = out_stream_cfg.buffer_size == BufferSize::Default
-            || device_supports_output_config(&out_dev, &out_stream_cfg);
+            || device_supports_output_config(&out_dev, &out_stream_cfg, out_sample_format);
         if !supports_fixed {
-            shared_state = Some((g, tg, cached_wav, cached_wav_gen, last_in_l, last_in_r, seen_input, il, ir, ol, or_, cl, cr, rec_pl, rec_pr));
+            shared_state = Some(state);
             continue;
         }
-        match out_dev.build_output_stream(
-            &out_stream_cfg,
-            move |data: &mut [f32], _| {
-                let frames = (data.len() / out_ch).min(max_block);
-                let test_on = h_cb.test_tone_enabled();
-
-                if test_on {
-                    let style = h_cb.test_style();
-                    if style == TestGuitarStyle::CustomWav {
-                        let gen_now = h_cb.custom_wav_gen();
-                        if gen_now != cached_wav_gen {
-                            if let Some(next_clip) = h_cb.try_get_custom_wav() {
-                                cached_wav = next_clip;
-                                cached_wav_gen = gen_now;
-                                tg.reset_wav_pos();
-                            }
-                        }
-                        if let Some(ref clip) = cached_wav {
-                            tg.render_wav(clip, &mut il[..frames], &mut ir[..frames]);
-                        } else {
-                            il[..frames].fill(0.0);
-                            ir[..frames].fill(0.0);
-                        }
-                    } else {
-                        tg.render(style, &mut il[..frames], &mut ir[..frames]);
-                    }
-                    // Keep a full 2-block cushion queued in the live input ring so stopping
-                    // a DI loop transitions back to live guitar without an immediate underrun.
-                    let keep_queued = frames * 2;
-                    while cl.slots() > keep_queued { let _ = cl.pop(); }
-                    while cr.slots() > keep_queued { let _ = cr.pop(); }
-                } else {
-                    tg.mark_stopped();
-                    // Adapt ring-buffer high-water mark to actual input callback chunk size so
-                    // input/output buffer size mismatches never discard valid audio frames.
-                    let in_chunk = in_chunk_cb.load(Ordering::Relaxed).max(frames);
-                    let target_queued = (frames * 2).max(in_chunk);
-                    let high_water = target_queued + (frames * 4).max(in_chunk);
-                    if cl.slots() > high_water {
-                        while cl.slots() > target_queued { let _ = cl.pop(); }
-                    }
-                    if cr.slots() > high_water {
-                        while cr.slots() > target_queued { let _ = cr.pop(); }
-                    }
-
-                    // Jitter-buffer recovery: if live input is active and a whole block isn't ready yet,
-                    // hold smooth exponential decay for this one callback instead of popping partial data,
-                    // allowing the ring buffer to immediately rebuild a 1-block cushion on the next tick.
-                    if seen_input && (cl.slots() < frames || cr.slots() < frames) {
-                        h_cb.telemetry.record_ring_underrun();
-                        for i in 0..frames {
-                            last_in_l *= 0.985;
-                            last_in_r *= 0.985;
-                            il[i] = last_in_l;
-                            ir[i] = last_in_r;
-                        }
-                    } else {
-                        for i in 0..frames {
-                            match cl.pop() {
-                                Ok(s) => { seen_input = true; last_in_l = s; il[i] = s; }
-                                Err(_) => { last_in_l *= 0.985; il[i] = last_in_l; }
-                            }
-                            match cr.pop() {
-                                Ok(s) => { last_in_r = s; ir[i] = s; }
-                                Err(_) => { last_in_r *= 0.985; ir[i] = last_in_r; }
-                            }
-                        }
-                    }
-
-                    // Lock-free dry DI tap before DSP graph (while you monitor live through your rig!)
-                    if h_cb.is_di_recording() {
-                        for i in 0..frames {
-                            let _ = rec_pl.push(il[i]);
-                            let _ = rec_pr.push(ir[i]);
-                        }
-                    }
-                }
-
-                g.process(&il[..frames], &ir[..frames], &mut ol[..frames], &mut or_[..frames]);
-
-                for (i, frame) in data.chunks_exact_mut(out_ch).take(frames).enumerate() {
-                    frame[0] = ol[i];
-                    if out_ch > 1 {
-                        frame[1] = or_[i];
-                        for extra in &mut frame[2..] {
-                            *extra = 0.0;
-                        }
-                    }
-                }
-            },
-            move |err| {
-                error!("Audio output stream error: {}", err);
-            },
-            None,
-        ) {
+        let build_res = match out_sample_format {
+            SampleFormat::F32 => build_typed_output_stream::<f32>(&out_dev, &out_stream_cfg, out_ch, state),
+            SampleFormat::I32 => build_typed_output_stream::<i32>(&out_dev, &out_stream_cfg, out_ch, state),
+            SampleFormat::I16 => build_typed_output_stream::<i16>(&out_dev, &out_stream_cfg, out_ch, state),
+            other => {
+                warn!(
+                    "Uncommon output sample format {:?} on '{}'; falling back to f32",
+                    other, out_name
+                );
+                build_typed_output_stream::<f32>(&out_dev, &out_stream_cfg, out_ch, state)
+            }
+        };
+        match build_res {
             Ok(s) => {
                 out_stream_opt = Some(s);
                 break;
@@ -537,15 +464,191 @@ fn start_streams_on_current_thread(
     out_stream.play()?;
     handle.running.store(true, Ordering::Relaxed);
     info!(
-        "Audio output started: {} ({} ch @ {} Hz, {} frames, ~{:.1} ms RT)",
+        "Audio output started: {} ({} ch @ {} Hz, {:?}, {} frames, ~{:.1} ms RT)",
         out_dev.name().unwrap_or_default(),
         out_channels,
         sample_rate,
+        out_sample_format,
         buffer_size,
         handle.latency_ms()
     );
 
     Ok((handle, in_stream, out_stream))
+}
+
+struct OutputCallbackState {
+    graph: DspGraph,
+    test_guitar: TestGuitarSynth,
+    cached_wav: Option<Arc<CustomWavClip>>,
+    cached_wav_gen: u64,
+    last_in_l: f32,
+    last_in_r: f32,
+    seen_input: bool,
+    rt_promoted: bool,
+    max_block: usize,
+    il: Vec<f32>,
+    ir: Vec<f32>,
+    ol: Vec<f32>,
+    or_: Vec<f32>,
+    cl: Consumer<f32>,
+    cr: Consumer<f32>,
+    rec_pl: Producer<f32>,
+    rec_pr: Producer<f32>,
+    h_cb: Arc<AudioEngineHandle>,
+    in_chunk_cb: Arc<AtomicUsize>,
+}
+
+impl OutputCallbackState {
+    #[inline]
+    fn ensure_rt_promoted(&mut self) {
+        if !self.rt_promoted {
+            self.rt_promoted = true;
+            promote_audio_thread_rt("output", 75);
+        }
+    }
+
+    fn render_frames(&mut self, frames: usize) -> (&[f32], &[f32]) {
+        let test_on = self.h_cb.test_tone_enabled();
+
+        if test_on {
+            let style = self.h_cb.test_style();
+            if style == TestGuitarStyle::CustomWav {
+                let gen_now = self.h_cb.custom_wav_gen();
+                if gen_now != self.cached_wav_gen {
+                    if let Some(next_clip) = self.h_cb.try_get_custom_wav() {
+                        self.cached_wav = next_clip;
+                        self.cached_wav_gen = gen_now;
+                        self.test_guitar.reset_wav_pos();
+                    }
+                }
+                if let Some(ref clip) = self.cached_wav {
+                    self.test_guitar
+                        .render_wav(clip, &mut self.il[..frames], &mut self.ir[..frames]);
+                } else {
+                    self.il[..frames].fill(0.0);
+                    self.ir[..frames].fill(0.0);
+                }
+            } else {
+                self.test_guitar
+                    .render(style, &mut self.il[..frames], &mut self.ir[..frames]);
+            }
+            // Keep a full 2-block cushion queued in the live input ring so stopping
+            // a DI loop transitions back to live guitar without an immediate underrun.
+            let keep_queued = frames * 2;
+            while self.cl.slots() > keep_queued {
+                let _ = self.cl.pop();
+            }
+            while self.cr.slots() > keep_queued {
+                let _ = self.cr.pop();
+            }
+        } else {
+            self.test_guitar.mark_stopped();
+            // Adapt ring-buffer high-water mark to actual input callback chunk size so
+            // input/output buffer size mismatches never discard valid audio frames.
+            let in_chunk = self.in_chunk_cb.load(Ordering::Relaxed).max(frames);
+            let target_queued = (frames * 2).max(in_chunk);
+            let high_water = target_queued + (frames * 4).max(in_chunk);
+            if self.cl.slots() > high_water {
+                while self.cl.slots() > target_queued {
+                    let _ = self.cl.pop();
+                }
+            }
+            if self.cr.slots() > high_water {
+                while self.cr.slots() > target_queued {
+                    let _ = self.cr.pop();
+                }
+            }
+
+            // Jitter-buffer recovery: if live input is active and a whole block isn't ready yet,
+            // hold smooth exponential decay for this one callback instead of popping partial data,
+            // allowing the ring buffer to immediately rebuild a 1-block cushion on the next tick.
+            if self.seen_input && (self.cl.slots() < frames || self.cr.slots() < frames) {
+                self.h_cb.telemetry.record_ring_underrun();
+                for i in 0..frames {
+                    self.last_in_l *= 0.985;
+                    self.last_in_r *= 0.985;
+                    self.il[i] = self.last_in_l;
+                    self.ir[i] = self.last_in_r;
+                }
+            } else {
+                for i in 0..frames {
+                    match self.cl.pop() {
+                        Ok(s) => {
+                            self.seen_input = true;
+                            self.last_in_l = s;
+                            self.il[i] = s;
+                        }
+                        Err(_) => {
+                            self.last_in_l *= 0.985;
+                            self.il[i] = self.last_in_l;
+                        }
+                    }
+                    match self.cr.pop() {
+                        Ok(s) => {
+                            self.last_in_r = s;
+                            self.ir[i] = s;
+                        }
+                        Err(_) => {
+                            self.last_in_r *= 0.985;
+                            self.ir[i] = self.last_in_r;
+                        }
+                    }
+                }
+            }
+
+            // Lock-free dry DI tap before DSP graph (while you monitor live through your rig!)
+            if self.h_cb.is_di_recording() {
+                for i in 0..frames {
+                    let _ = self.rec_pl.push(self.il[i]);
+                    let _ = self.rec_pr.push(self.ir[i]);
+                }
+            }
+        }
+
+        self.graph.process(
+            &self.il[..frames],
+            &self.ir[..frames],
+            &mut self.ol[..frames],
+            &mut self.or_[..frames],
+        );
+
+        (&self.ol[..frames], &self.or_[..frames])
+    }
+}
+
+fn build_typed_output_stream<T>(
+    dev: &cpal::Device,
+    cfg: &StreamConfig,
+    out_ch: usize,
+    mut state: OutputCallbackState,
+) -> std::result::Result<Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    dev.build_output_stream(
+        cfg,
+        move |data: &mut [T], _| {
+            state.ensure_rt_promoted();
+            let frames = (data.len() / out_ch).min(state.max_block);
+            let (ol, or_) = state.render_frames(frames);
+            let zero = T::EQUILIBRIUM;
+            for (i, frame) in data.chunks_exact_mut(out_ch).take(frames).enumerate() {
+                let l = if ol[i].is_finite() { ol[i].clamp(-1.0, 1.0) } else { 0.0 };
+                frame[0] = T::from_sample(l);
+                if out_ch > 1 {
+                    let r = if or_[i].is_finite() { or_[i].clamp(-1.0, 1.0) } else { 0.0 };
+                    frame[1] = T::from_sample(r);
+                    for extra in &mut frame[2..] {
+                        *extra = zero;
+                    }
+                }
+            }
+        },
+        move |err| {
+            error!("Audio output stream error: {}", err);
+        },
+        None,
+    )
 }
 
 fn open_best_input_stream(
@@ -623,9 +726,14 @@ fn open_best_input_stream(
             let mut pl = prod_l;
             let mut pr = prod_r;
             let chunk_ref = in_chunk_frames.clone();
+            let mut rt_promoted = false;
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[f32], _| {
+                    if !rt_promoted {
+                        rt_promoted = true;
+                        promote_audio_thread_rt("input", 75);
+                    }
                     let n = data.len() / in_ch;
                     if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
@@ -641,9 +749,14 @@ fn open_best_input_stream(
             let mut pl = prod_l;
             let mut pr = prod_r;
             let chunk_ref = in_chunk_frames.clone();
+            let mut rt_promoted = false;
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[i16], _| {
+                    if !rt_promoted {
+                        rt_promoted = true;
+                        promote_audio_thread_rt("input", 75);
+                    }
                     let n = data.len() / in_ch;
                     if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
@@ -659,9 +772,14 @@ fn open_best_input_stream(
             let mut pl = prod_l;
             let mut pr = prod_r;
             let chunk_ref = in_chunk_frames.clone();
+            let mut rt_promoted = false;
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[u16], _| {
+                    if !rt_promoted {
+                        rt_promoted = true;
+                        promote_audio_thread_rt("input", 75);
+                    }
                     let n = data.len() / in_ch;
                     if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
@@ -677,9 +795,14 @@ fn open_best_input_stream(
             let mut pl = prod_l;
             let mut pr = prod_r;
             let chunk_ref = in_chunk_frames.clone();
+            let mut rt_promoted = false;
             dev.build_input_stream(
                 &chosen_cfg,
                 move |data: &[i32], _| {
+                    if !rt_promoted {
+                        rt_promoted = true;
+                        promote_audio_thread_rt("input", 75);
+                    }
                     let n = data.len() / in_ch;
                     if n > 0 { chunk_ref.store(n, Ordering::Relaxed); }
                     for frame in data.chunks_exact(in_ch) {
@@ -718,12 +841,84 @@ fn open_best_input_stream(
     }
 }
 
-fn device_supports_output_config(dev: &cpal::Device, cfg: &StreamConfig) -> bool {
+#[cfg(target_os = "linux")]
+fn promote_audio_thread_rt(role: &str, priority: i32) {
+    #[repr(C)]
+    struct SchedParam {
+        sched_priority: std::ffi::c_int,
+    }
+    const SCHED_FIFO: std::ffi::c_int = 1;
+    extern "C" {
+        fn pthread_self() -> std::ffi::c_ulong;
+        fn pthread_setschedparam(
+            thread: std::ffi::c_ulong,
+            policy: std::ffi::c_int,
+            param: *const SchedParam,
+        ) -> std::ffi::c_int;
+    }
+    let param = SchedParam {
+        sched_priority: priority as std::ffi::c_int,
+    };
+    let rc = unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) };
+    if rc == 0 {
+        info!(
+            "Promoted Linux audio {} thread to SCHED_FIFO (rtprio={})",
+            role, priority
+        );
+    } else {
+        warn!(
+            "Could not promote Linux audio {} thread to SCHED_FIFO (rtprio={}, err={}); running normal priority",
+            role, priority, rc
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn promote_audio_thread_rt(_role: &str, _priority: i32) {}
+
+#[cfg(target_os = "linux")]
+fn linux_device_priority(name: &str) -> Option<u8> {
+    if name.starts_with("hw:") {
+        Some(0)
+    } else if name.starts_with("plughw:") {
+        Some(1)
+    } else if name == "pipewire" {
+        Some(2)
+    } else if name == "default" || name == "pulse" {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn filter_and_sort_linux_devices(devs: &mut Vec<AudioDeviceInfo>) {
+    let filtered: Vec<AudioDeviceInfo> = devs
+        .iter()
+        .filter(|d| linux_device_priority(&d.name).is_some())
+        .cloned()
+        .collect();
+    if !filtered.is_empty() {
+        *devs = filtered;
+    }
+    devs.sort_by(|a, b| {
+        let pa = linux_device_priority(&a.name).unwrap_or(99);
+        let pb = linux_device_priority(&b.name).unwrap_or(99);
+        pa.cmp(&pb).then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn device_supports_output_config(
+    dev: &cpal::Device,
+    cfg: &StreamConfig,
+    sample_format: SampleFormat,
+) -> bool {
     let Ok(ranges) = dev.supported_output_configs() else {
         return true;
     };
     for r in ranges {
         if r.channels() == cfg.channels
+            && r.sample_format() == sample_format
             && r.min_sample_rate().0 <= cfg.sample_rate.0
             && cfg.sample_rate.0 <= r.max_sample_rate().0
         {

@@ -7,6 +7,9 @@ import type { ExpressionPedalAssignment, FullStateDto, TelemetryFrame } from "./
 let state: FullStateDto | null = null;
 let wsConnected = false;
 let draggingPedal = false;
+const CPU_UI_REFRESH_MS = 500;
+let lastCpuUiUpdateMs = 0;
+let lastPerfLiveText = "Live";
 const tuner = new TunerOverlay();
 const root = document.getElementById("performApp") as HTMLElement;
 
@@ -29,11 +32,16 @@ async function refresh() {
 }
 
 function updateTelemetry(t: TelemetryFrame) {
-  const pill = document.getElementById("perfLiveText");
-  if (pill) {
-    pill.textContent = t.audio_running
+  const now = performance.now();
+  if (now - lastCpuUiUpdateMs >= CPU_UI_REFRESH_MS) {
+    lastCpuUiUpdateMs = now;
+    lastPerfLiveText = t.audio_running
       ? `Live · ${t.cpu_percent.toFixed(0)}% CPU`
       : "Idle";
+    const pill = document.getElementById("perfLiveText");
+    if (pill) {
+      pill.textContent = lastPerfLiveText;
+    }
   }
   tuner.update(t.tuner);
 }
@@ -98,7 +106,7 @@ function render() {
           <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="perfTuner">Tuner</button>
           <span class="conn-pill ${wsConnected ? "" : "off"}" id="perfConn">
             <span class="dot"></span>
-            <span id="perfLiveText">Live</span>
+            <span id="perfLiveText">${escapeHtml(lastPerfLiveText)}</span>
           </span>
         </div>
       </div>
