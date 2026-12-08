@@ -89,11 +89,17 @@ EOF
 chmod +x "$OUT_DIR/start-server.sh"
 
 if [ "$SERVER_ONLY" -eq 0 ]; then
+  cp "$ROOT_DIR/src-tauri/icons/icon.png" "$OUT_DIR/rigbuilder.png"
   cat > "$OUT_DIR/start-desktop.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 export RIGBUILDER_UI_DIR="$DIR/ui/dist"
+# If the headless rig-server is holding port 8787, stop it cleanly before opening the desktop app
+if pgrep -x rig-server >/dev/null 2>&1; then
+  pkill -x rig-server 2>/dev/null || true
+  sleep 0.3
+fi
 # WebKit2GTK on Wayland/KDE works most reliably with dmabuf renderer disabled on Intel iGPUs if blank
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 exec "$DIR/rigbuilder-app" "$@"
@@ -113,9 +119,36 @@ ssh "$TARGET_HOST" "mkdir -p ~/$REMOTE_DIR/ui/dist"
 rsync -avz --progress "$OUT_DIR/" "$TARGET_HOST:~/$REMOTE_DIR/"
 rsync -avz --delete "$ROOT_DIR/ui/dist/" "$TARGET_HOST:~/$REMOTE_DIR/ui/dist/"
 
+if [ "$SERVER_ONLY" -eq 0 ]; then
+  echo "==> Installing KDE/XDG desktop launcher (~/.local/share/applications/rigbuilder.desktop)..."
+  ssh "$TARGET_HOST" "bash -s" -- "$REMOTE_DIR" <<'REMOTE_EOF'
+set -euo pipefail
+REMOTE_DIR="$1"
+APP_DIR="$HOME/$REMOTE_DIR"
+mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
+cp "$APP_DIR/rigbuilder.png" "$HOME/.local/share/icons/hicolor/256x256/apps/rigbuilder.png"
+cat > "$HOME/.local/share/applications/rigbuilder.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=RigBuilder
+GenericName=Guitar Rig & NAM Host
+Comment=Standalone multi-effects guitar rig, NAM capture, IR & VST3 host
+Exec=$APP_DIR/start-desktop.sh
+Icon=$APP_DIR/rigbuilder.png
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=guitar;amp;nam;vst3;effects;rig;
+StartupWMClass=rigbuilder-app
+EOF
+chmod 644 "$HOME/.local/share/applications/rigbuilder.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+REMOTE_EOF
+fi
+
 echo ""
 echo "Deployed to $TARGET_HOST:~/$REMOTE_DIR"
 echo "  Headless server (browser UI): ssh $TARGET_HOST '~/$REMOTE_DIR/start-server.sh'"
 if [ "$SERVER_ONLY" -eq 0 ]; then
-  echo "  KDE desktop app:              ~/$REMOTE_DIR/start-desktop.sh (run in KDE session)"
+  echo "  KDE desktop app:              ~/$REMOTE_DIR/start-desktop.sh (or launch 'RigBuilder' from KDE menu)"
 fi

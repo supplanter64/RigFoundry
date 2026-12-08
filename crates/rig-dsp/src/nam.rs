@@ -25,6 +25,50 @@ pub struct NamModel {
 enum NamArch {
     WaveNet(WaveNetModel),
     Lstm(LstmModel),
+    /// NAM v0.7 `SlimmableContainer`: ordered `(max_value, submodel)` tiers from lightest to full.
+    Slimmable {
+        submodels: Vec<(f32, NamArch)>,
+        active_idx: usize,
+    },
+}
+
+impl NamArch {
+    #[inline]
+    fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
+        let n = input.len().min(output.len());
+        match self {
+            NamArch::WaveNet(w) => {
+                let mut off = 0usize;
+                while off < n {
+                    let len = (n - off).min(NAM_CHUNK);
+                    w.process_chunk(&input[off..off + len], &mut output[off..off + len]);
+                    off += len;
+                }
+            }
+            NamArch::Lstm(l) => {
+                for i in 0..n {
+                    output[i] = l.process_sample(input[i]);
+                }
+            }
+            NamArch::Slimmable { submodels, active_idx } => {
+                if let Some((_, active)) = submodels.get_mut(*active_idx) {
+                    active.process_block(input, output);
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            NamArch::WaveNet(w) => w.reset(),
+            NamArch::Lstm(l) => l.reset(),
+            NamArch::Slimmable { submodels, .. } => {
+                for (_, m) in submodels.iter_mut() {
+                    m.reset();
+                }
+            }
+        }
+    }
 }
 
 impl NamModel {
@@ -54,19 +98,46 @@ impl NamModel {
                     .to_string()
             });
 
-        // Unwrap NAM v0.7 SlimmableContainer -> choose full-quality submodel (last entry)
+        // Parse NAM v0.7 SlimmableContainer -> retain all submodels (Lite..Full), defaulting to Full
         if arch == "SlimmableContainer" {
-            let submodels = root
+            let submodels_val = root
                 .pointer("/config/submodels")
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| anyhow!("SlimmableContainer missing config.submodels"))?;
-            let chosen = submodels
-                .last()
-                .and_then(|s| s.get("model"))
-                .ok_or_else(|| anyhow!("SlimmableContainer has no submodels"))?;
-            let mut m = Self::from_json(chosen, &name)?;
-            m.name = name;
-            return Ok(m);
+            if submodels_val.is_empty() {
+                return Err(anyhow!("SlimmableContainer has no submodels"));
+            }
+            let total = submodels_val.len();
+            let mut submodels: Vec<(f32, NamArch)> = Vec::with_capacity(total);
+            let mut sr = 48000.0_f64;
+            for (i, entry) in submodels_val.iter().enumerate() {
+                let Some(model_val) = entry.get("model") else {
+                    continue;
+                };
+                let max_val = entry
+                    .get("max_value")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or((i + 1) as f32 / total as f32);
+                let sub = Self::from_json(model_val, &name)?;
+                sr = sub.sample_rate;
+                submodels.push((max_val, sub.inner));
+            }
+            if submodels.is_empty() {
+                return Err(anyhow!("SlimmableContainer had no valid submodels"));
+            }
+            submodels.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let active_idx = submodels.len() - 1;
+            let inner = if submodels.len() == 1 {
+                submodels.pop().unwrap().1
+            } else {
+                NamArch::Slimmable { submodels, active_idx }
+            };
+            return Ok(Self {
+                name,
+                sample_rate: sr,
+                inner,
+            });
         }
 
         let sample_rate = root
@@ -107,21 +178,7 @@ impl NamModel {
         if n == 0 {
             return;
         }
-        match &mut self.inner {
-            NamArch::WaveNet(w) => {
-                let mut off = 0usize;
-                while off < n {
-                    let len = (n - off).min(NAM_CHUNK);
-                    w.process_chunk(&input[off..off + len], &mut output[off..off + len]);
-                    off += len;
-                }
-            }
-            NamArch::Lstm(l) => {
-                for i in 0..n {
-                    output[i] = l.process_sample(input[i]);
-                }
-            }
-        }
+        self.inner.process_block(&input[..n], &mut output[..n]);
         for y in &mut output[..n] {
             if !y.is_finite() {
                 *y = 0.0;
@@ -136,11 +193,83 @@ impl NamModel {
         out[0]
     }
 
-    pub fn reset(&mut self) {
-        match &mut self.inner {
-            NamArch::WaveNet(w) => w.reset(),
-            NamArch::Lstm(l) => l.reset(),
+    /// Select the active submodel quality tier (`0.0` = Lite .. `1.0` = Full) for slimmable
+    /// NAM captures. Zero allocations; safe to call on the real-time audio thread.
+    pub fn set_slimmable(&mut self, ratio: f32) {
+        if let NamArch::Slimmable { submodels, active_idx } = &mut self.inner {
+            let r = ratio.clamp(0.0, 1.0);
+            let next_idx = submodels
+                .iter()
+                .position(|(max_v, _)| r <= *max_v + 1e-4)
+                .unwrap_or(submodels.len() - 1);
+            if next_idx != *active_idx {
+                *active_idx = next_idx;
+                submodels[next_idx].1.reset();
+            }
         }
+    }
+
+    /// Returns `true` if this capture contains multiple slimmable quality tiers (e.g., Lite & Full).
+    pub fn is_slimmable(&self) -> bool {
+        matches!(self.inner, NamArch::Slimmable { .. })
+    }
+
+    /// Returns the number of embedded quality tiers (`1` for standard fixed captures).
+    pub fn submodel_count(&self) -> usize {
+        match &self.inner {
+            NamArch::Slimmable { submodels, .. } => submodels.len(),
+            _ => 1,
+        }
+    }
+
+    /// Returns the currently selected tier index (`0` = lightest, `count - 1` = full).
+    pub fn active_tier_index(&self) -> usize {
+        match &self.inner {
+            NamArch::Slimmable { active_idx, .. } => *active_idx,
+            _ => 0,
+        }
+    }
+
+    /// Returns `(label, norm_value)` pairs for UI choice controls when this capture is slimmable.
+    pub fn slimmable_tiers(&self) -> Option<Vec<(String, f32)>> {
+        let NamArch::Slimmable { submodels, .. } = &self.inner else {
+            return None;
+        };
+        let n = submodels.len();
+        let tiers = match n {
+            2 => vec![("Lite".into(), 0.0), ("Full".into(), 1.0)],
+            3 => vec![
+                ("Nano".into(), 0.0),
+                ("Lite".into(), submodels[1].0.clamp(0.01, 0.99)),
+                ("Full".into(), 1.0),
+            ],
+            _ => submodels
+                .iter()
+                .enumerate()
+                .map(|(i, (max_v, _))| {
+                    let label = if i == 0 {
+                        "Lite".into()
+                    } else if i + 1 == n {
+                        "Full".into()
+                    } else {
+                        format!("Tier {}", i + 1)
+                    };
+                    let norm = if i == 0 {
+                        0.0
+                    } else if i + 1 == n {
+                        1.0
+                    } else {
+                        max_v.clamp(0.01, 0.99)
+                    };
+                    (label, norm)
+                })
+                .collect(),
+        };
+        Some(tiers)
+    }
+
+    pub fn reset(&mut self) {
+        self.inner.reset();
     }
 }
 
@@ -1025,5 +1154,23 @@ mod tests {
             "block vs sample-by-sample divergence too large: {}",
             max_diff
         );
+
+        // If this capture is a SlimmableContainer, verify Lite (0.0) vs Full (1.0) switching
+        if model_block.is_slimmable() {
+            assert!(model_block.submodel_count() >= 2);
+            assert_eq!(model_block.active_tier_index(), model_block.submodel_count() - 1);
+
+            model_block.set_slimmable(0.0);
+            assert_eq!(model_block.active_tier_index(), 0);
+            let mut out_lite = vec![0.0_f32; input.len()];
+            model_block.process_block(&input, &mut out_lite);
+            let lite_peak = out_lite.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+            assert!(lite_peak > 0.001 && lite_peak < 10.0, "unexpected Lite peak: {}", lite_peak);
+            assert!(out_lite.iter().all(|v| v.is_finite()));
+
+            // Switch back to Full and confirm active tier restored
+            model_block.set_slimmable(1.0);
+            assert_eq!(model_block.active_tier_index(), model_block.submodel_count() - 1);
+        }
     }
 }

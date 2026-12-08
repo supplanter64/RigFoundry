@@ -252,7 +252,7 @@ impl AudioProcessor for CleanBoost {
 // ---------- 4. Built-in Tube Amp / NAM Capture Host ----------
 struct TubeAmpBlock {
     sr: f32,
-    params: [f32; 5], // 0: gain/input drive, 1: bass, 2: mid, 3: treble, 4: master
+    params: [f32; 6], // 0: gain/input drive, 1: bass, 2: mid, 3: treble, 4: master, 5: quality (Lite..Full)
     bass_l: Biquad,
     bass_r: Biquad,
     mid_l: Biquad,
@@ -269,7 +269,7 @@ impl TubeAmpBlock {
     fn new(sr: f32) -> Self {
         let mut s = Self {
             sr,
-            params: [0.45, 0.5, 0.52, 0.55, 0.55],
+            params: [0.45, 0.5, 0.52, 0.55, 0.55, 1.0],
             bass_l: Biquad::default(),
             bass_r: Biquad::default(),
             mid_l: Biquad::default(),
@@ -335,9 +335,14 @@ impl AudioProcessor for TubeAmpBlock {
 
     fn set_param(&mut self, index: usize, value: f32) {
         if index < self.params.len() {
-            self.params[index] = value.clamp(0.0, 1.0);
+            let v = value.clamp(0.0, 1.0);
+            self.params[index] = v;
             if matches!(index, 1..=3) {
                 self.update_tonestack();
+            } else if index == 5 {
+                if let Some(ref mut nam) = self.nam_model {
+                    nam.set_slimmable(v);
+                }
             }
         }
     }
@@ -347,12 +352,38 @@ impl AudioProcessor for TubeAmpBlock {
     }
 
     fn parameters(&self) -> Vec<ParameterDescriptor> {
+        let tiers = self
+            .nam_model
+            .as_ref()
+            .and_then(|m| m.slimmable_tiers())
+            .unwrap_or_else(|| vec![("Lite".into(), 0.0), ("Full".into(), 1.0)]);
+        let value_strings: Vec<String> = tiers.iter().map(|(l, _)| l.clone()).collect();
+        let value_norms: Vec<f32> = tiers.iter().map(|(_, n)| *n).collect();
+        let display_value = match &self.nam_model {
+            Some(m) if !m.is_slimmable() => Some("Full (fixed)".into()),
+            Some(m) => value_strings.get(m.active_tier_index()).cloned(),
+            None => Some(if self.params[5] <= 0.5 { "Lite".into() } else { "Full".into() }),
+        };
         vec![
             ParameterDescriptor { index: 0, name: "Input / Gain".into(), min: 0.0, max: 100.0, default_value: 0.4, value: self.params[0], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
             ParameterDescriptor { index: 1, name: "Bass".into(), min: -10.0, max: 10.0, default_value: 0.5, value: self.params[1], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
             ParameterDescriptor { index: 2, name: "Mid".into(), min: -10.0, max: 10.0, default_value: 0.52, value: self.params[2], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
             ParameterDescriptor { index: 3, name: "Treble".into(), min: -10.0, max: 10.0, default_value: 0.55, value: self.params[3], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
             ParameterDescriptor { index: 4, name: "Master".into(), min: -18.0, max: 6.0, default_value: 0.55, value: self.params[4], unit: "dB".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor {
+                index: 5,
+                name: "Quality".into(),
+                min: 0.0,
+                max: 1.0,
+                default_value: 1.0,
+                value: self.params[5],
+                unit: "".into(),
+                is_toggle: false,
+                kind: "choice".into(),
+                value_strings,
+                value_norms,
+                display_value,
+            },
         ]
     }
 
@@ -364,11 +395,13 @@ impl AudioProcessor for TubeAmpBlock {
         }
         if self.file_path.as_deref() == Some(path) && self.nam_model.is_some() {
             if let Some(ref mut nam) = self.nam_model {
+                nam.set_slimmable(self.params[5]);
                 nam.reset();
             }
             return Ok(());
         }
-        let model = NamModel::from_file(path)?;
+        let mut model = NamModel::from_file(path)?;
+        model.set_slimmable(self.params[5]);
         self.nam_model = Some(model);
         self.file_path = Some(path.to_string());
         Ok(())
