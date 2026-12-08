@@ -179,52 +179,87 @@ impl Drop for AudioEngine {
 impl AudioEngine {
     pub fn list_devices() -> AudioDevices {
         let host = cpal::default_host();
-        let default_in = host.default_input_device().and_then(|d| d.name().ok());
-        let default_out = host.default_output_device().and_then(|d| d.name().ok());
-
-        #[allow(unused_mut)]
-        let mut inputs: Vec<AudioDeviceInfo> = host
-            .input_devices()
-            .map(|iter| {
-                iter.filter_map(|dev| {
-                    let name = dev.name().ok()?;
-                    let channels = dev.default_input_config().map(|c| c.channels()).unwrap_or(1);
-                    Some(AudioDeviceInfo {
-                        is_default: default_in.as_deref() == Some(name.as_str()),
-                        name,
-                        channels,
-                        supported_sample_rates: vec![44100, 48000, 88200, 96000],
-                    })
-                })
-                .collect()
-            })
-            .unwrap_or_default();
-
-        #[allow(unused_mut)]
-        let mut outputs: Vec<AudioDeviceInfo> = host
-            .output_devices()
-            .map(|iter| {
-                iter.filter_map(|dev| {
-                    let name = dev.name().ok()?;
-                    let channels = dev.default_output_config().map(|c| c.channels()).unwrap_or(2);
-                    Some(AudioDeviceInfo {
-                        is_default: default_out.as_deref() == Some(name.as_str()),
-                        name,
-                        channels,
-                        supported_sample_rates: vec![44100, 48000, 88200, 96000],
-                    })
-                })
-                .collect()
-            })
-            .unwrap_or_default();
 
         #[cfg(target_os = "linux")]
         {
+            // Enumerate ALSA PCM hints first and filter by name BEFORE opening/probing any
+            // device via `default_input_config()` / `default_output_config()`. Calling
+            // `host.input_devices()` / `output_devices()` probes every virtual ALSA alias
+            // (`jack`, `oss`, `dmix`, `dsnoop`, `surround*`, `hdmi`, etc.) and can contend
+            // with active PipeWire USB audio streams on Linux xHCI controllers.
+            let mut inputs: Vec<AudioDeviceInfo> = Vec::new();
+            let mut outputs: Vec<AudioDeviceInfo> = Vec::new();
+            if let Ok(devs) = host.devices() {
+                for dev in devs {
+                    let Ok(name) = dev.name() else { continue };
+                    if linux_device_priority(&name).is_none() {
+                        continue;
+                    }
+                    let is_def = name == "pipewire" || name == "default";
+                    if let Ok(cfg) = dev.default_input_config() {
+                        inputs.push(AudioDeviceInfo {
+                            is_default: is_def,
+                            name: name.clone(),
+                            channels: cfg.channels(),
+                            supported_sample_rates: vec![44100, 48000, 88200, 96000],
+                        });
+                    }
+                    if let Ok(cfg) = dev.default_output_config() {
+                        outputs.push(AudioDeviceInfo {
+                            is_default: is_def,
+                            name,
+                            channels: cfg.channels(),
+                            supported_sample_rates: vec![44100, 48000, 88200, 96000],
+                        });
+                    }
+                }
+            }
             filter_and_sort_linux_devices(&mut inputs);
             filter_and_sort_linux_devices(&mut outputs);
+            return AudioDevices { inputs, outputs };
         }
 
-        AudioDevices { inputs, outputs }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let default_in = host.default_input_device().and_then(|d| d.name().ok());
+            let default_out = host.default_output_device().and_then(|d| d.name().ok());
+
+            let inputs: Vec<AudioDeviceInfo> = host
+                .input_devices()
+                .map(|iter| {
+                    iter.filter_map(|dev| {
+                        let name = dev.name().ok()?;
+                        let channels = dev.default_input_config().map(|c| c.channels()).unwrap_or(1);
+                        Some(AudioDeviceInfo {
+                            is_default: default_in.as_deref() == Some(name.as_str()),
+                            name,
+                            channels,
+                            supported_sample_rates: vec![44100, 48000, 88200, 96000],
+                        })
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+
+            let outputs: Vec<AudioDeviceInfo> = host
+                .output_devices()
+                .map(|iter| {
+                    iter.filter_map(|dev| {
+                        let name = dev.name().ok()?;
+                        let channels = dev.default_output_config().map(|c| c.channels()).unwrap_or(2);
+                        Some(AudioDeviceInfo {
+                            is_default: default_out.as_deref() == Some(name.as_str()),
+                            name,
+                            channels,
+                            supported_sample_rates: vec![44100, 48000, 88200, 96000],
+                        })
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+
+            AudioDevices { inputs, outputs }
+        }
     }
 
     pub fn start(cfg: AudioStreamConfig) -> Result<Self> {
@@ -982,11 +1017,11 @@ fn promote_audio_thread_rt(_role: &str, _priority: i32) {}
 
 #[cfg(target_os = "linux")]
 fn linux_device_priority(name: &str) -> Option<u8> {
-    if name.starts_with("hw:") {
+    if name == "pipewire" {
         Some(0)
-    } else if name.starts_with("plughw:") {
+    } else if name.starts_with("hw:") {
         Some(1)
-    } else if name == "pipewire" {
+    } else if name.starts_with("plughw:") {
         Some(2)
     } else if name == "default" || name == "pulse" {
         Some(3)
