@@ -184,24 +184,28 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
     size_t count = 0;
 
     // Determine which paths to scan
-    std::vector<std::string> paths_to_scan = scanner->search_paths;
-    if (paths_to_scan.empty()) {
-        // No custom paths - use system defaults
-        paths_to_scan = get_default_vst3_paths();
-    }
+    bool use_defaults = scanner->search_paths.empty();
+    std::vector<std::string> paths_to_scan = use_defaults
+        ? get_default_vst3_paths()
+        : scanner->search_paths;
 
-    // Collect all module paths by scanning directories for .vst3 bundles
+    // Collect all module paths by scanning directories for .vst3 bundles (or accepting a direct .vst3 bundle path)
     std::vector<std::string> module_paths;
 
     for (const auto& search_path : paths_to_scan) {
-        auto found_bundles = scan_directory_for_vst3(search_path);
-        module_paths.insert(module_paths.end(), found_bundles.begin(), found_bundles.end());
+        if (search_path.length() > 5 && search_path.substr(search_path.length() - 5) == ".vst3") {
+            module_paths.push_back(search_path);
+        } else {
+            auto found_bundles = scan_directory_for_vst3(search_path);
+            module_paths.insert(module_paths.end(), found_bundles.begin(), found_bundles.end());
+        }
     }
 
-    // Also include system-discovered modules (from getModulePaths)
-    // This ensures we find all plugins even if custom paths are specified
-    auto system_modules = Hosting::Module::getModulePaths();
-    module_paths.insert(module_paths.end(), system_modules.begin(), system_modules.end());
+    // Only include system-discovered modules when doing a default full scan (not path-specific scans)
+    if (use_defaults) {
+        auto system_modules = Hosting::Module::getModulePaths();
+        module_paths.insert(module_paths.end(), system_modules.begin(), system_modules.end());
+    }
 
     // Remove duplicates (in case same plugin is in both custom and system paths)
     std::sort(module_paths.begin(), module_paths.end());
