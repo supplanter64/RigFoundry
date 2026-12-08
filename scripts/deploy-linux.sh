@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build RigBuilder for Ubuntu 26.04 LTS (x86_64, Intel N97 AVX2+FMA) inside Docker
+# Build RigBuilder for Ubuntu 26.04 LTS (x86_64, Intel N97 AVX2+FMA) inside a native-speed
+# Ubuntu 26.04 Docker container (cross-compiling to x86_64-unknown-linux-gnu with zero QEMU!)
 # and deploy standalone binaries + UI to a remote Linux machine over SSH/rsync.
 #
 # Usage:
 #   ./scripts/deploy-linux.sh [user@host] [--server-only] [--no-deploy]
 #
 # Examples:
-#   ./scripts/deploy-linux.sh james@192.168.4.65
 #   ./scripts/deploy-linux.sh james@192.168.4.65 --server-only
+#   ./scripts/deploy-linux.sh james@192.168.4.65
 #   ./scripts/deploy-linux.sh --no-deploy
 
 set -euo pipefail
@@ -17,7 +18,7 @@ TARGET_HOST="james@192.168.4.65"
 REMOTE_DIR="RigBuilder"
 SERVER_ONLY=0
 NO_DEPLOY=0
-IMAGE_NAME="rigbuilder-ubuntu26-builder"
+TARGET_TRIPLE="x86_64-unknown-linux-gnu"
 CPU_FLAGS="${RIGBUILDER_LINUX_RUSTFLAGS:--C target-cpu=x86-64-v3}"
 
 for arg in "$@"; do
@@ -25,7 +26,7 @@ for arg in "$@"; do
     --server-only) SERVER_ONLY=1 ;;
     --no-deploy) NO_DEPLOY=1 ;;
     --help|-h)
-      sed -n '2,12p' "$0"
+      sed -n '2,13p' "$0"
       exit 0
       ;;
     *) TARGET_HOST="$arg" ;;
@@ -37,11 +38,19 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
+DOCKER_TARGET="desktop"
+IMAGE_NAME="rigbuilder-ubuntu26-desktop"
+if [ "$SERVER_ONLY" -eq 1 ]; then
+  DOCKER_TARGET="server"
+  IMAGE_NAME="rigbuilder-ubuntu26-server"
+fi
+
 echo "==> 1/4 Building Web UI locally (ui/dist)..."
 npm --prefix "$ROOT_DIR/ui" run build
 
-echo "==> 2/4 Ensuring Ubuntu 26.04 x86_64 builder image ($IMAGE_NAME)..."
-docker build --platform linux/amd64 \
+echo "==> 2/4 Ensuring Ubuntu 26.04 builder image ($IMAGE_NAME, target=$DOCKER_TARGET)..."
+docker build \
+  --target "$DOCKER_TARGET" \
   -t "$IMAGE_NAME" \
   -f "$ROOT_DIR/docker/Dockerfile.ubuntu26" \
   "$ROOT_DIR/docker"
@@ -49,20 +58,21 @@ docker build --platform linux/amd64 \
 OUT_DIR="$ROOT_DIR/dist-linux"
 mkdir -p "$OUT_DIR"
 
-BINS_CMD="cargo build --release --bin rig-server --bin rig-scan"
-COPY_CMD="cp /target/release/rig-server /target/release/rig-scan /src/dist-linux/"
+BINS_CMD="cargo build --release --target $TARGET_TRIPLE --bin rig-server --bin rig-scan"
+COPY_CMD="cp /target/$TARGET_TRIPLE/release/rig-server /target/$TARGET_TRIPLE/release/rig-scan /src/dist-linux/"
 if [ "$SERVER_ONLY" -eq 0 ]; then
   BINS_CMD="$BINS_CMD --bin rigbuilder-app"
-  COPY_CMD="cp /target/release/rig-server /target/release/rig-scan /target/release/rigbuilder-app /src/dist-linux/"
+  COPY_CMD="cp /target/$TARGET_TRIPLE/release/rig-server /target/$TARGET_TRIPLE/release/rig-scan /target/$TARGET_TRIPLE/release/rigbuilder-app /src/dist-linux/"
 fi
 
-echo "==> 3/4 Compiling Linux release binaries ($CPU_FLAGS)..."
-docker run --rm --platform linux/amd64 \
+echo "==> 3/4 Cross-compiling Linux x86_64 release binaries ($CPU_FLAGS)..."
+mkdir -p "$HOME/.cargo/registry"
+docker run --rm \
   -v "$ROOT_DIR:/src" \
-  -v "rigbuilder-linux-cargo:/usr/local/cargo/registry" \
+  -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
   -v "rigbuilder-linux-target:/target" \
   -e CARGO_TARGET_DIR=/target \
-  -e RUSTFLAGS="$CPU_FLAGS" \
+  -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$CPU_FLAGS" \
   -w /src \
   "$IMAGE_NAME" \
   bash -c "$BINS_CMD && $COPY_CMD"
@@ -91,7 +101,8 @@ EOF
 fi
 
 if [ "$NO_DEPLOY" -eq 1 ]; then
-  echo "==> Built Linux binaries in $OUT_DIR (skipping deploy)."
+  echo "==> Built Linux x86_64 binaries in $OUT_DIR (skipping deploy)."
+  file "$OUT_DIR/rig-server" "$OUT_DIR/rig-scan" 2>/dev/null || true
   ls -lh "$OUT_DIR"
   exit 0
 fi

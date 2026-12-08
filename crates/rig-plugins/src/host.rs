@@ -610,6 +610,7 @@ impl AudioProcessor for HostedPlugin {
         Some(self.gui_open.clone())
     }
 
+    #[allow(unused_variables)]
     fn open_native_gui(&mut self, title: &str) -> Result<()> {
         match &mut self.inner {
             #[cfg(target_vendor = "apple")]
