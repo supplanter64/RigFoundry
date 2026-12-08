@@ -51,6 +51,8 @@ if(HAVE_VST3_SDK)
     )
     if(APPLE AND NOT CMAKE_SYSTEM_NAME MATCHES "iOS|visionOS")
         list(APPEND RACK_VST3_SOURCES src/vst3_gui.mm)
+    elseif(UNIX AND NOT APPLE)
+        list(APPEND RACK_VST3_SOURCES src/vst3_gui_linux.cpp)
     endif()
 
     # VST3 SDK base sources (required for FUID, FUnknown, etc.)

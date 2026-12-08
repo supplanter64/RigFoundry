@@ -1,4 +1,4 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use super::ffi;
 use super::util::map_error;
@@ -41,6 +41,7 @@ impl Vst3Gui {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     pub fn inspect(&self) -> crate::au::ffi::RackGuiInspect {
         let mut info = crate::au::ffi::RackGuiInspect::default();
         unsafe {
@@ -63,7 +64,7 @@ pub(crate) fn create_vst3_gui(plugin: *mut ffi::RackVST3Plugin) -> Result<Vst3Gu
     let raw = unsafe { ffi::rack_vst3_gui_create(plugin) };
     if raw.is_null() {
         return Err(Error::Other(
-            "VST3 plugin did not provide a native NSView editor".into(),
+            "VST3 plugin did not provide a native editor window (or X11 display is unavailable)".into(),
         ));
     }
     Ok(unsafe { Vst3Gui::from_raw(raw) })

@@ -2489,17 +2489,27 @@ impl RigEngine {
             ));
         }
 
-        if let Some(runner) = self.main_thread_runner.lock().clone() {
-            runner(Box::new(move || {
-                if let Err(e) = proc_arc.lock().open_native_gui(&title) {
-                    warn!("open_native_gui failed: {}", e);
-                }
-            }));
+        #[cfg(target_os = "linux")]
+        {
+            // On Linux, each VST3 editor runs on its own dedicated X11/IRunLoop thread,
+            // so native plugin GUIs work cleanly from both rigbuilder-app (KDE) and rig-server (when DISPLAY is available).
+            proc_arc.lock().open_native_gui(&title)?;
             Ok(())
-        } else {
-            Err(anyhow!(
-                "Native plugin windows require running inside the RigBuilder desktop app (Tauri)"
-            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Some(runner) = self.main_thread_runner.lock().clone() {
+                runner(Box::new(move || {
+                    if let Err(e) = proc_arc.lock().open_native_gui(&title) {
+                        warn!("open_native_gui failed: {}", e);
+                    }
+                }));
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "Native plugin windows require running inside the RigBuilder desktop app (Tauri)"
+                ))
+            }
         }
     }
 

@@ -95,7 +95,10 @@ if [ "$SERVER_ONLY" -eq 0 ]; then
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 export RIGBUILDER_UI_DIR="$DIR/ui/dist"
-# If the headless rig-server is holding port 8787, stop it cleanly before opening the desktop app
+# If the headless rig-server (or systemd user service) is holding port 8787, stop it cleanly before opening the desktop app
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user stop rigbuilder-server.service >/dev/null 2>&1 || true
+fi
 if pgrep -x rig-server >/dev/null 2>&1; then
   pkill -x rig-server 2>/dev/null || true
   sleep 0.3
@@ -118,6 +121,38 @@ echo "==> 4/4 Deploying to $TARGET_HOST:~/$REMOTE_DIR ..."
 ssh "$TARGET_HOST" "mkdir -p ~/$REMOTE_DIR/ui/dist"
 rsync -avz --progress "$OUT_DIR/" "$TARGET_HOST:~/$REMOTE_DIR/"
 rsync -avz --delete "$ROOT_DIR/ui/dist/" "$TARGET_HOST:~/$REMOTE_DIR/ui/dist/"
+
+echo "==> Installing systemd --user service (~/.config/systemd/user/rigbuilder-server.service)..."
+ssh "$TARGET_HOST" "bash -s" -- "$REMOTE_DIR" <<'REMOTE_SVC_EOF'
+set -euo pipefail
+REMOTE_DIR="$1"
+APP_DIR="$HOME/$REMOTE_DIR"
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/rigbuilder-server.service" <<EOF
+[Unit]
+Description=RigBuilder Headless Guitar Rig & NAM Server
+After=pipewire.service pipewire-pulse.service wireplumber.service graphical-session.target
+Wants=pipewire.service
+
+[Service]
+Type=simple
+Environment=RIGBUILDER_UI_DIR=$APP_DIR/ui/dist
+Environment=DISPLAY=:0
+ExecStart=$APP_DIR/rig-server
+Restart=on-abnormal
+RestartForceExitStatus=42
+RestartSec=1
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target
+EOF
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user daemon-reload || true
+  systemctl --user enable rigbuilder-server.service >/dev/null 2>&1 || true
+fi
+REMOTE_SVC_EOF
 
 if [ "$SERVER_ONLY" -eq 0 ]; then
   echo "==> Installing KDE/XDG desktop launcher (~/.local/share/applications/rigbuilder.desktop)..."

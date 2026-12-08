@@ -80,9 +80,9 @@ impl Vst3Plugin {
         self.output_channels
     }
 
-    /// Create a native macOS NSWindow GUI hosting this VST3 plugin's IPlugView.
-    /// Must be called on the macOS main thread.
-    #[cfg(target_os = "macos")]
+    /// Create a native floating GUI window (NSWindow on macOS, X11 window on Linux)
+    /// hosting this VST3 plugin's IPlugView.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn create_gui(&self) -> Result<super::Vst3Gui> {
         super::gui::create_vst3_gui(self.inner.as_ptr())
     }

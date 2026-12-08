@@ -514,16 +514,16 @@ extern "C" {
         event_count: u32,
     ) -> c_int;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_create(plugin: *mut RackVST3Plugin) -> *mut RackVST3Gui;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_show_window(gui: *mut RackVST3Gui, title: *const c_char) -> c_int;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_hide_window(gui: *mut RackVST3Gui) -> c_int;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_destroy(gui: *mut RackVST3Gui);
 
     #[cfg(target_os = "macos")]

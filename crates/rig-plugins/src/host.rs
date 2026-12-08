@@ -24,7 +24,8 @@ fn to_descriptor(info: &PluginInfo, format: PluginFormat) -> PluginDescriptor {
         path: info.path.to_string_lossy().to_string(),
         version: format!("{}", info.version),
         is_instrument: info.plugin_type == PluginType::Instrument,
-        has_gui: cfg!(target_os = "macos") && matches!(format, PluginFormat::Au | PluginFormat::Vst3),
+        has_gui: (cfg!(target_os = "macos") && matches!(format, PluginFormat::Au | PluginFormat::Vst3))
+            || (cfg!(target_os = "linux") && matches!(format, PluginFormat::Vst3)),
         favorite: false,
     }
 }
@@ -139,7 +140,7 @@ pub fn scan_vst3_path(_path: &std::path::Path) -> Vec<PluginDescriptor> {
 pub struct HostedPlugin {
     #[cfg(target_vendor = "apple")]
     au_gui: Arc<Mutex<Option<rack::au::AudioUnitGui>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     vst3_gui: Arc<Mutex<Option<rack::vst3::Vst3Gui>>>,
     alive: Arc<AtomicBool>,
     gui_open: Arc<AtomicBool>,
@@ -160,7 +161,7 @@ impl Drop for HostedPlugin {
         {
             *self.au_gui.lock() = None;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             *self.vst3_gui.lock() = None;
         }
@@ -424,7 +425,7 @@ impl HostedPlugin {
         if let Some(ref g) = *self.au_gui.lock() {
             let _ = g.hide_window();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(ref g) = *self.vst3_gui.lock() {
             let _ = g.hide_window();
         }
@@ -618,7 +619,7 @@ impl AudioProcessor for HostedPlugin {
         match self.inner {
             #[cfg(target_vendor = "apple")]
             HostedInner::Au(_) => true,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             HostedInner::Vst3(_) => true,
             #[allow(unreachable_patterns)]
             _ => false,
@@ -667,7 +668,7 @@ impl AudioProcessor for HostedPlugin {
                 });
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             HostedInner::Vst3(vst3_plugin) => {
                 let mut slot = self.vst3_gui.lock();
                 if let Some(ref gui) = *slot {
@@ -686,7 +687,7 @@ impl AudioProcessor for HostedPlugin {
                 Ok(())
             }
             #[allow(unreachable_patterns)]
-            _ => Err(anyhow!("Native plugin GUI windows are only supported on macOS")),
+            _ => Err(anyhow!("Native plugin GUI windows are only supported on macOS and Linux")),
         }
     }
 
@@ -696,7 +697,7 @@ impl AudioProcessor for HostedPlugin {
         {
             *self.au_gui.lock() = None;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             *self.vst3_gui.lock() = None;
         }
@@ -713,7 +714,13 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
-    pub fn new(cached_external: Vec<PluginDescriptor>) -> Self {
+    pub fn new(#[allow(unused_mut)] mut cached_external: Vec<PluginDescriptor>) -> Self {
+        #[cfg(target_os = "linux")]
+        for desc in &mut cached_external {
+            if desc.format == PluginFormat::Vst3 {
+                desc.has_gui = true;
+            }
+        }
         let mut all = builtin_catalog();
         all.extend(cached_external);
         Self {
@@ -828,7 +835,7 @@ impl PluginHost {
         let hosted = HostedPlugin {
             #[cfg(target_vendor = "apple")]
             au_gui: Arc::new(Mutex::new(None)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             vst3_gui: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(true)),
             gui_open: Arc::new(AtomicBool::new(false)),

@@ -637,7 +637,9 @@ async fn set_slot_file(State(eng): State<Arc<RigEngine>>, Json(req): Json<FileRe
 }
 
 async fn open_slot_gui(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {
-    eng.open_slot_gui(req.slot)?;
+    let eng_clone = eng.clone();
+    let slot = req.slot;
+    tokio::task::spawn_blocking(move || eng_clone.open_slot_gui(slot)).await??;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -785,6 +787,11 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
         std::thread::sleep(Duration::from_millis(120));
         #[cfg(unix)]
         {
+            // When supervised by systemd --user (rigbuilder-server.service sets RestartForceExitStatus=42),
+            // exit with status 42 so systemd restarts the unit cleanly within its own cgroup.
+            if std::env::var_os("INVOCATION_ID").is_some() {
+                std::process::exit(42);
+            }
             use std::process::{Command, Stdio};
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c")
