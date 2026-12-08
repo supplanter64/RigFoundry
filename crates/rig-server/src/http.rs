@@ -123,6 +123,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/midi/learn/cancel", post(cancel_midi_learn))
         .route("/api/midi/binding/delete", post(delete_midi_binding))
         .route("/api/config/theme", post(set_theme))
+        .route("/api/config/meters", post(set_meters_enabled))
         .route("/ws", get(ws_handler))
         .with_state(engine);
 
@@ -994,6 +995,14 @@ async fn set_theme(State(eng): State<Arc<RigEngine>>, Json(req): Json<ThemeReq>)
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct MetersReq { enabled: bool }
+
+async fn set_meters_enabled(State(eng): State<Arc<RigEngine>>, Json(req): Json<MetersReq>) -> ApiResult {
+    eng.set_meters_enabled(req.enabled);
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---- WebSocket Live Stream ----
 
 async fn ws_handler(ws: WebSocketUpgrade, State(eng): State<Arc<RigEngine>>) -> impl IntoResponse {
@@ -1003,11 +1012,18 @@ async fn ws_handler(ws: WebSocketUpgrade, State(eng): State<Arc<RigEngine>>) -> 
 async fn handle_ws(socket: WebSocket, eng: Arc<RigEngine>) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = eng.subscribe();
-    let mut meter_tick = tokio::time::interval(Duration::from_millis(45));
+    let mut fast_mode = eng.is_fast_telemetry_needed();
+    let mut meter_tick = tokio::time::interval(Duration::from_millis(if fast_mode { 60 } else { 250 }));
 
     loop {
         tokio::select! {
             _ = meter_tick.tick() => {
+                let want_fast = eng.is_fast_telemetry_needed();
+                if want_fast != fast_mode {
+                    fast_mode = want_fast;
+                    meter_tick = tokio::time::interval(Duration::from_millis(if fast_mode { 60 } else { 250 }));
+                    meter_tick.tick().await;
+                }
                 let ev = ServerEvent::Telemetry(eng.telemetry());
                 if let Ok(txt) = serde_json::to_string(&ev) {
                     if sender.send(Message::Text(txt.into())).await.is_err() {

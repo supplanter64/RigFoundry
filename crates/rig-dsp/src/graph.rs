@@ -148,6 +148,7 @@ pub struct SharedTelemetry {
     spectrum_write_pos: AtomicUsize,
     spectrum_ring: Box<[AtomicU32]>,
     slot_cpu_enabled: AtomicBool,
+    meters_enabled: AtomicBool,
     slot_cpu_pct: Box<[AtomicU32]>,
     slot_in_rms: Box<[AtomicU32]>,
     slot_in_peak: Box<[AtomicU32]>,
@@ -227,6 +228,7 @@ impl Default for SharedTelemetry {
             spectrum_write_pos: AtomicUsize::new(0),
             spectrum_ring: ring.into_boxed_slice(),
             slot_cpu_enabled: AtomicBool::new(false),
+            meters_enabled: AtomicBool::new(true),
             slot_cpu_pct: slot_cpu.into_boxed_slice(),
             slot_in_rms: slot_in_rms.into_boxed_slice(),
             slot_in_peak: slot_in_peak.into_boxed_slice(),
@@ -285,6 +287,48 @@ impl SharedTelemetry {
 
     pub fn is_slot_cpu_enabled(&self) -> bool {
         self.slot_cpu_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_meters_enabled(&self, enabled: bool) {
+        self.meters_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let silence = (-96.0_f32).to_bits();
+            for cell in [
+                &self.in_rms,
+                &self.in_peak,
+                &self.out_rms,
+                &self.out_peak,
+                &self.in_l_rms,
+                &self.in_r_rms,
+                &self.in_l_peak,
+                &self.in_r_peak,
+                &self.out_l_rms,
+                &self.out_r_rms,
+                &self.out_l_peak,
+                &self.out_r_peak,
+            ] {
+                cell.store(silence, Ordering::Relaxed);
+            }
+            for i in 0..self.slot_in_rms.len() {
+                self.slot_in_rms[i].store(silence, Ordering::Relaxed);
+                self.slot_in_peak[i].store(silence, Ordering::Relaxed);
+                self.slot_out_rms[i].store(silence, Ordering::Relaxed);
+                self.slot_out_peak[i].store(silence, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_meters_enabled(&self) -> bool {
+        self.meters_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn store_cpu_only(&self, gate_open: bool, cpu: f32) {
+        self.gate_open.store(gate_open, Ordering::Relaxed);
+        let prev = f32::from_bits(self.cpu_pct.load(Ordering::Relaxed));
+        let smooth = prev * 0.85 + cpu * 0.15;
+        self.cpu_pct.store(smooth.to_bits(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -412,13 +456,10 @@ impl SharedTelemetry {
         out_r_peak: f32,
         gate_open: bool,
         cpu: f32,
-        block_sec: f32,
+        attack_alpha: f32,
+        release_alpha: f32,
+        decay_db: f32,
     ) {
-        // ~45 dB/sec ballistic peak release ensures 1-sample clips & transients are always caught across 45 ms polls
-        let decay_db = (45.0 * block_sec).clamp(0.02, 4.0);
-        // Buffer-size-invariant exponential RMS ballistics: fast 4 ms attack, smooth 65 ms release
-        let attack_alpha = (1.0 - (-block_sec / 0.004).exp()).clamp(0.15, 1.0);
-        let release_alpha = (1.0 - (-block_sec / 0.065).exp()).clamp(0.01, 0.85);
         let in_rms = in_l_rms.max(in_r_rms);
         let in_peak = in_l_peak.max(in_r_peak);
         let out_rms = out_l_rms.max(out_r_rms);
@@ -573,6 +614,11 @@ pub struct DspGraph {
     rig_xfade_target: f32,
     rig_xfade_pos: usize,
     rig_xfade_len: usize,
+    // Cached meter ballistics (recomputed only if block size `n` changes — zero exp() per block)
+    meter_cached_n: usize,
+    meter_decay_db: f32,
+    meter_atk_alpha: f32,
+    meter_rel_alpha: f32,
     // Lock-free command channel & telemetry
     cmd_rx: Consumer<DspCommand>,
     telemetry: Arc<SharedTelemetry>,
@@ -617,6 +663,10 @@ impl DspGraph {
             rig_xfade_target: 1.0,
             rig_xfade_pos: 0,
             rig_xfade_len: 0,
+            meter_cached_n: 0,
+            meter_decay_db: 0.25,
+            meter_atk_alpha: 0.5,
+            meter_rel_alpha: 0.05,
             cmd_rx,
             telemetry,
         };
@@ -830,6 +880,15 @@ impl DspGraph {
             return;
         }
 
+        let meters_on = self.telemetry.is_meters_enabled();
+        let budget_sec = n as f32 / self.sample_rate;
+        if meters_on && n != self.meter_cached_n {
+            self.meter_cached_n = n;
+            self.meter_decay_db = (45.0 * budget_sec).clamp(0.02, 4.0);
+            self.meter_atk_alpha = (1.0 - (-budget_sec / 0.004).exp()).clamp(0.15, 1.0);
+            self.meter_rel_alpha = (1.0 - (-budget_sec / 0.065).exp()).clamp(0.01, 0.85);
+        }
+
         // 1. Input stage: gain, mono-to-stereo, input meters, tuner tap, noise gate
         let in_gain = 10.0_f32.powf(self.input_cfg.gain_db / 20.0);
         let mono = self.input_cfg.mono_to_stereo;
@@ -854,10 +913,12 @@ impl DspGraph {
             let al = l.abs();
             let ar = r.abs();
             let abs_m = al.max(ar);
-            in_l_sq += l * l;
-            in_r_sq += r * r;
-            if al > in_l_pk { in_l_pk = al; }
-            if ar > in_r_pk { in_r_pk = ar; }
+            if meters_on {
+                in_l_sq += l * l;
+                in_r_sq += r * r;
+                if al > in_l_pk { in_l_pk = al; }
+                if ar > in_r_pk { in_r_pk = ar; }
+            }
 
             // Noise gate envelope follower
             if abs_m > self.gate_env {
@@ -876,10 +937,9 @@ impl DspGraph {
         // 2. Dynamic signal chain execution (Straight + Placeable Signal Splitter / Signal Mixer blocks)
         let num_slots = self.active_slots.min(self.slots.len());
         let profile_slots = self.telemetry.is_slot_cpu_enabled();
-        let budget_sec_for_slots = n as f32 / self.sample_rate;
-        let slot_decay_db = (45.0 * budget_sec_for_slots).clamp(0.02, 4.0);
-        let slot_atk_alpha = (1.0 - (-budget_sec_for_slots / 0.004).exp()).clamp(0.15, 1.0);
-        let slot_rel_alpha = (1.0 - (-budget_sec_for_slots / 0.065).exp()).clamp(0.01, 0.85);
+        let slot_decay_db = self.meter_decay_db;
+        let slot_atk_alpha = self.meter_atk_alpha;
+        let slot_rel_alpha = self.meter_rel_alpha;
         let mut in_split = false;
 
         for slot in 0..num_slots {
@@ -887,18 +947,23 @@ impl DspGraph {
             let role = self.slots[slot].role;
             let enabled = self.slots[slot].enabled;
             let lane = self.slots[slot].lane;
+            let measure_this_slot = meters_on && (role != SlotRole::Normal || self.slots[slot].processor.is_some());
 
-            let (slot_in_rms, slot_in_pk) = match role {
-                SlotRole::Split => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
-                SlotRole::Mix if in_split => {
-                    let (ar, ap) = measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]);
-                    let (br, bp) = measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n]);
-                    (ar.max(br), ap.max(bp))
+            let (slot_in_rms, slot_in_pk) = if measure_this_slot {
+                match role {
+                    SlotRole::Split => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
+                    SlotRole::Mix if in_split => {
+                        let (ar, ap) = measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]);
+                        let (br, bp) = measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n]);
+                        (ar.max(br), ap.max(bp))
+                    }
+                    SlotRole::Normal if in_split && lane == 1 => {
+                        measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n])
+                    }
+                    _ => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
                 }
-                SlotRole::Normal if in_split && lane == 1 => {
-                    measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n])
-                }
-                _ => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
+            } else {
+                (-96.0, -96.0)
             };
 
             match role {
@@ -988,30 +1053,32 @@ impl DspGraph {
                 }
             }
 
-            let (slot_out_rms, slot_out_pk) = match role {
-                SlotRole::Split if in_split => {
-                    let (ar, ap) = measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]);
-                    let (br, bp) = measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n]);
-                    (ar.max(br), ap.max(bp))
-                }
-                SlotRole::Normal if in_split && lane == 1 => {
-                    measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n])
-                }
-                _ => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
-            };
-            self.telemetry.store_slot_meters(
-                slot,
-                slot_in_rms,
-                slot_in_pk,
-                slot_out_rms,
-                slot_out_pk,
-                slot_atk_alpha,
-                slot_rel_alpha,
-                slot_decay_db,
-            );
+            if measure_this_slot {
+                let (slot_out_rms, slot_out_pk) = match role {
+                    SlotRole::Split if in_split => {
+                        let (ar, ap) = measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]);
+                        let (br, bp) = measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n]);
+                        (ar.max(br), ap.max(bp))
+                    }
+                    SlotRole::Normal if in_split && lane == 1 => {
+                        measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n])
+                    }
+                    _ => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
+                };
+                self.telemetry.store_slot_meters(
+                    slot,
+                    slot_in_rms,
+                    slot_in_pk,
+                    slot_out_rms,
+                    slot_out_pk,
+                    slot_atk_alpha,
+                    slot_rel_alpha,
+                    slot_decay_db,
+                );
+            }
 
             if let Some(st0) = slot_t0 {
-                let pct = (st0.elapsed().as_secs_f32() / budget_sec_for_slots * 100.0).clamp(0.0, 200.0);
+                let pct = (st0.elapsed().as_secs_f32() / budget_sec * 100.0).clamp(0.0, 200.0);
                 self.telemetry.store_slot_cpu(slot, pct);
             }
         }
@@ -1111,46 +1178,53 @@ impl DspGraph {
             out_l[i] = l;
             out_r[i] = r;
 
-            out_l_sq += l * l;
-            out_r_sq += r * r;
-            let al = l.abs();
-            let ar = r.abs();
-            if al > out_l_pk { out_l_pk = al; }
-            if ar > out_r_pk { out_r_pk = ar; }
+            if meters_on {
+                out_l_sq += l * l;
+                out_r_sq += r * r;
+                let al = l.abs();
+                let ar = r.abs();
+                if al > out_l_pk { out_l_pk = al; }
+                if ar > out_r_pk { out_r_pk = ar; }
+            }
         }
 
         // 4. Update lock-free telemetry (plus optional post-EQ spectrum tap when EQ dialog is open)
         if self.telemetry.is_spectrum_enabled() {
             self.telemetry.push_spectrum_block(out_l, out_r, n);
         }
-        let inv_n = 1.0 / n as f32;
-        let in_l_rms_db = lin_to_db((in_l_sq * inv_n).sqrt());
-        let in_r_rms_db = lin_to_db((in_r_sq * inv_n).sqrt());
-        let in_l_pk_db = lin_to_db(in_l_pk);
-        let in_r_pk_db = lin_to_db(in_r_pk);
-        let out_l_rms_db = lin_to_db((out_l_sq * inv_n).sqrt());
-        let out_r_rms_db = lin_to_db((out_r_sq * inv_n).sqrt());
-        let out_l_pk_db = lin_to_db(out_l_pk);
-        let out_r_pk_db = lin_to_db(out_r_pk);
-        let budget_sec = n as f32 / self.sample_rate;
         let raw_cpu_pct = t0.elapsed().as_secs_f32() / budget_sec * 100.0;
         if raw_cpu_pct > 100.0 {
             self.telemetry.record_dsp_overrun();
         }
         let cpu_pct = raw_cpu_pct.clamp(0.0, 200.0);
-        self.telemetry.store_meters(
-            in_l_rms_db,
-            in_r_rms_db,
-            in_l_pk_db,
-            in_r_pk_db,
-            out_l_rms_db,
-            out_r_rms_db,
-            out_l_pk_db,
-            out_r_pk_db,
-            self.gate_gain > 0.5,
-            cpu_pct,
-            budget_sec,
-        );
+        if meters_on {
+            let inv_n = 1.0 / n as f32;
+            let in_l_rms_db = lin_to_db((in_l_sq * inv_n).sqrt());
+            let in_r_rms_db = lin_to_db((in_r_sq * inv_n).sqrt());
+            let in_l_pk_db = lin_to_db(in_l_pk);
+            let in_r_pk_db = lin_to_db(in_r_pk);
+            let out_l_rms_db = lin_to_db((out_l_sq * inv_n).sqrt());
+            let out_r_rms_db = lin_to_db((out_r_sq * inv_n).sqrt());
+            let out_l_pk_db = lin_to_db(out_l_pk);
+            let out_r_pk_db = lin_to_db(out_r_pk);
+            self.telemetry.store_meters(
+                in_l_rms_db,
+                in_r_rms_db,
+                in_l_pk_db,
+                in_r_pk_db,
+                out_l_rms_db,
+                out_r_rms_db,
+                out_l_pk_db,
+                out_r_pk_db,
+                self.gate_gain > 0.5,
+                cpu_pct,
+                self.meter_atk_alpha,
+                self.meter_rel_alpha,
+                self.meter_decay_db,
+            );
+        } else {
+            self.telemetry.store_cpu_only(self.gate_gain > 0.5, cpu_pct);
+        }
     }
 
     fn process_slot_on_a(&mut self, slot: usize, n: usize) {

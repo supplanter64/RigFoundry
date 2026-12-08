@@ -236,6 +236,7 @@ pub struct RigEngine {
     tuner_analyzer: Mutex<ChromaticTuner>,
     spectrum_active: AtomicBool,
     cpu_profiler_active: AtomicBool,
+    meters_enabled: AtomicBool,
     spectrum_analyzer: Mutex<SpectrumAnalyzer>,
     active_scene: Mutex<Option<usize>>,
     midi_learn_target: Arc<Mutex<Option<MidiTarget>>>,
@@ -309,6 +310,7 @@ impl RigEngine {
             tuner_analyzer: Mutex::new(ChromaticTuner::new(cfg.sample_rate as f32)),
             spectrum_active: AtomicBool::new(false),
             cpu_profiler_active: AtomicBool::new(false),
+            meters_enabled: AtomicBool::new(cfg.meters_enabled),
             spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new()),
             active_scene: Mutex::new(None),
             midi_learn_target: Arc::new(Mutex::new(None)),
@@ -320,10 +322,11 @@ impl RigEngine {
             exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
         });
 
-        // Apply initial rig & global EQ to DSP graph
+        // Apply initial rig, meters flag, & global EQ to DSP graph
         engine.apply_rig_to_dsp(&initial_rig);
         {
             let h = engine.audio.lock().handle.clone();
+            h.telemetry.set_meters_enabled(cfg.meters_enabled);
             h.send(DspCommand::SetGlobalEq(cfg.global_eq.clone()));
         }
 
@@ -562,13 +565,18 @@ impl RigEngine {
         } else {
             None
         };
+        let meters_on = self.meters_enabled.load(Ordering::Relaxed);
         let slot_count = self.active_rig.lock().slots.len();
         let slot_cpu_pct = if self.cpu_profiler_active.load(Ordering::Relaxed) {
             Some(handle.telemetry.slot_cpu_snapshot(slot_count))
         } else {
             None
         };
-        let slot_meters = handle.telemetry.slot_meters_snapshot(slot_count);
+        let slot_meters = if meters_on {
+            handle.telemetry.slot_meters_snapshot(slot_count)
+        } else {
+            Vec::new()
+        };
         let tuner = if self.tuner_active.load(Ordering::Relaxed) {
             let mut raw = [0.0_f32; TUNER_WINDOW_SIZE];
             handle.telemetry.copy_latest_tuner_samples(&mut raw);
@@ -2827,6 +2835,22 @@ impl RigEngine {
         self.audio.lock().handle.telemetry.set_slot_cpu_enabled(active);
     }
 
+    pub fn set_meters_enabled(&self, enabled: bool) {
+        self.meters_enabled.store(enabled, Ordering::Relaxed);
+        self.audio.lock().handle.telemetry.set_meters_enabled(enabled);
+        let mut cfg = self.config.lock();
+        cfg.meters_enabled = enabled;
+        let _ = self.storage.save_config(&cfg);
+        drop(cfg);
+        self.emit_state_changed();
+    }
+
+    pub fn is_fast_telemetry_needed(&self) -> bool {
+        self.meters_enabled.load(Ordering::Relaxed)
+            || self.tuner_active.load(Ordering::Relaxed)
+            || self.spectrum_active.load(Ordering::Relaxed)
+    }
+
     pub fn reset_xruns(&self) {
         self.audio.lock().handle.telemetry.reset_xruns();
     }
@@ -3188,6 +3212,10 @@ impl RigEngine {
             .handle
             .telemetry
             .set_spectrum_enabled(self.spectrum_active.load(Ordering::Relaxed));
+        new_audio
+            .handle
+            .telemetry
+            .set_meters_enabled(self.meters_enabled.load(Ordering::Relaxed));
         if tuner_on {
             new_audio.handle.send(DspCommand::SetTunerActive(true));
         }

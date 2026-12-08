@@ -205,17 +205,25 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .meter-bar-wrap { display: inline-flex; align-items: center; gap: 5px; }
 .meter-track {
   position: relative; width: 84px; height: 8px; border-radius: 99px;
-  background: #0b0c0e; overflow: hidden; border: 1px solid var(--line);
+  background: var(--meter-grad); overflow: hidden; border: 1px solid var(--line);
 }
 .meter-track.sm { width: 58px; height: 7px; }
 .meter-fill {
-  display: block; height: 100%; width: 100%;
-  background: var(--meter-grad);
-  clip-path: inset(0 100% 0 0);
-  transition: clip-path 40ms linear;
+  position: absolute; inset: 0;
+  background: #0b0c0e;
+  transform-origin: right center;
+  transform: scaleX(1);
+  pointer-events: none;
 }
+.meter-toggle-btn {
+  border: 1px solid var(--line); background: transparent; color: var(--muted);
+  font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 6px;
+  cursor: pointer; white-space: nowrap;
+}
+.meter-toggle-btn:hover { color: var(--text); background: var(--btn); border-color: var(--btn-line); }
+.meter-toggle-btn.off { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .meter-peak {
-  position: absolute; top: 0; bottom: 0; width: 2.5px; left: 0; opacity: 0;
+  position: absolute; top: 0; bottom: 0; width: 2.5px; left: 0; opacity: 0; z-index: 2;
   background: #f1f5f9; border-radius: 1px; pointer-events: none;
   box-shadow: 0 0 4px rgba(241, 245, 249, .55);
 }
@@ -260,26 +268,30 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 }
 .cal-track {
   position: relative; flex: 1; height: 9px; border-radius: 99px;
-  background: #0b0c0e; border: 1px solid var(--line); overflow: hidden;
+  background: var(--meter-grad); border: 1px solid var(--line); overflow: hidden;
+}
+.cal-track::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 1;
   background-image: linear-gradient(
     90deg,
-    transparent calc(20% - 1px), rgba(255,255,255,.07) 20%, transparent calc(20% + 1px),
-    transparent calc(40% - 1px), rgba(255,255,255,.07) 40%, transparent calc(40% + 1px),
-    transparent calc(60% - 1px), rgba(255,255,255,.07) 60%, transparent calc(60% + 1px),
-    transparent calc(80% - 1px), rgba(250,204,21,.22) 80%, transparent calc(80% + 1px),
-    transparent calc(90% - 1px), rgba(249,115,22,.20) 90%, transparent calc(90% + 1px)
+    transparent calc(20% - 1px), rgba(255,255,255,.10) 20%, transparent calc(20% + 1px),
+    transparent calc(40% - 1px), rgba(255,255,255,.10) 40%, transparent calc(40% + 1px),
+    transparent calc(60% - 1px), rgba(255,255,255,.10) 60%, transparent calc(60% + 1px),
+    transparent calc(80% - 1px), rgba(250,204,21,.28) 80%, transparent calc(80% + 1px),
+    transparent calc(90% - 1px), rgba(249,115,22,.24) 90%, transparent calc(90% + 1px)
   );
 }
 .cal-track.lg { height: 12px; border-radius: 6px; overflow: visible; }
-.cal-track.lg .cal-fill { border-radius: 5px; }
+.cal-track.lg .cal-fill { border-radius: 0 5px 5px 0; }
 .cal-fill {
-  display: block; height: 100%; width: 100%;
-  background: var(--meter-grad);
-  clip-path: inset(0 100% 0 0);
-  transition: clip-path 40ms linear;
+  position: absolute; inset: 0;
+  background: #0b0c0e;
+  transform-origin: right center;
+  transform: scaleX(1);
+  pointer-events: none;
 }
 .cal-peak {
-  position: absolute; top: 0; bottom: 0; width: 2.5px; left: 0; opacity: 0;
+  position: absolute; top: 0; bottom: 0; width: 2.5px; left: 0; opacity: 0; z-index: 2;
   background: #f8fafc; pointer-events: none;
   box-shadow: 0 0 5px rgba(248, 250, 252, .65);
 }
@@ -441,13 +453,14 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .c-io-lbl { line-height: 1; }
 .c-io-meter {
   position: relative; width: 100%; height: 3px; border-radius: 99px;
-  background: #0b0c0e; overflow: hidden;
+  background: var(--meter-grad); overflow: hidden;
 }
 .c-io-meter-fill {
-  display: block; width: 100%; height: 100%;
-  background: var(--meter-grad);
-  clip-path: inset(0 100% 0 0);
-  transition: clip-path 40ms linear;
+  position: absolute; inset: 0;
+  background: #0b0c0e;
+  transform-origin: right center;
+  transform: scaleX(1);
+  pointer-events: none;
 }
 .c-io.mix { width: 34px; height: 34px; border-radius: 50%; font-size: 9px; letter-spacing: .04em; }
 .c-io:hover { border-color: #6b7380; color: var(--text); }

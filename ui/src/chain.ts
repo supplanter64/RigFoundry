@@ -55,6 +55,7 @@ export function renderSignalChain(
   rig: Rig,
   selected: ChainSelection,
   cb: ChainCallbacks,
+  showMeters = true,
 ) {
   const slots = rig.slots;
   const hasAnySplit = slots.some((b) => b?.plugin_uid === "builtin:split");
@@ -216,7 +217,7 @@ export function renderSignalChain(
   stage.innerHTML = `<svg class="chain-wires" viewBox="0 0 ${totalWidth} ${height}">${wires}</svg>`;
 
   // IN node
-  stage.appendChild(makeIoNode("IN", inX, yMain, selected.kind === "in", "chainInMeter", () => cb.onSelect({ kind: "in" })));
+  stage.appendChild(makeIoNode("IN", inX, yMain, selected.kind === "in", showMeters ? "chainInMeter" : null, () => cb.onSelect({ kind: "in" })));
 
   // Placed slot nodes
   for (const node of placed) {
@@ -507,7 +508,7 @@ export function renderSignalChain(
   }
 
   // OUT node
-  stage.appendChild(makeIoNode("OUT", outX, yMain, selected.kind === "out", "chainOutMeter", () => cb.onSelect({ kind: "out" })));
+  stage.appendChild(makeIoNode("OUT", outX, yMain, selected.kind === "out", showMeters ? "chainOutMeter" : null, () => cb.onSelect({ kind: "out" })));
 
   container.appendChild(stage);
   if (scrollParent) {
@@ -520,7 +521,7 @@ function makeIoNode(
   xPx: number,
   y: number,
   selected: boolean,
-  meterId: string,
+  meterId: string | null,
   onClick: () => void,
 ): HTMLElement {
   const btn = document.createElement("button");
@@ -528,7 +529,9 @@ function makeIoNode(
   btn.className = `c-node c-io${selected ? " selected" : ""}`;
   btn.style.left = `${xPx}px`;
   btn.style.top = `${y}px`;
-  btn.innerHTML = `<span class="c-io-lbl">${label}</span><span class="c-io-meter"><span class="c-io-meter-fill" id="${meterId}"></span></span>`;
+  btn.innerHTML = meterId
+    ? `<span class="c-io-lbl">${label}</span><span class="c-io-meter"><span class="c-io-meter-fill" id="${meterId}"></span></span>`
+    : `<span class="c-io-lbl">${label}</span>`;
   btn.addEventListener("click", onClick);
   return btn;
 }

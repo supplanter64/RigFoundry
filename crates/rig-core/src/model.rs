@@ -795,6 +795,14 @@ pub struct AppConfig {
     /// Most-recently loaded `.nam` / `.wav` capture file paths (newest first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_captures: Vec<String>,
+    /// Enable live level meters (toolbar, stereo popover, IN/OUT panels, per-slot meters).
+    /// Disable to eliminate all metering DSP & WebView repaint overhead on low-power machines.
+    #[serde(default = "default_meters_enabled")]
+    pub meters_enabled: bool,
+}
+
+fn default_meters_enabled() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -825,6 +833,7 @@ impl Default for AppConfig {
             ir_library_dirs: Vec::new(),
             favorite_captures: Vec::new(),
             recent_captures: Vec::new(),
+            meters_enabled: true,
         }
     }
 }

@@ -47,6 +47,24 @@ const meterState = {
   slotOut: makeMeterChannel(),
 };
 let lastMeterSlotIdx = -1;
+const lastPaintedMask = new Map<string, string>();
+const lastPaintedPeak = new Map<string, string>();
+
+function isMetersEnabled(): boolean {
+  return state?.config.meters_enabled !== false;
+}
+
+function toggleMetersEnabled() {
+  if (!state) return;
+  const next = !isMetersEnabled();
+  state.config.meters_enabled = next;
+  if (!next && openPop === "meters") {
+    setOpenPop(null);
+  }
+  render();
+  apiPost("/api/config/meters", { enabled: next }).catch(() => {});
+  showToast(next ? "Level meters enabled" : "All level meters disabled (lowest CPU mode)", true);
+}
 
 function resetSlotMeterPeaks() {
   for (const ch of [meterState.slotIn, meterState.slotOut]) {
@@ -56,6 +74,8 @@ function resetSlotMeterPeaks() {
     ch.clipped = false;
   }
   lastMeterTextUpdateMs = 0;
+  lastPaintedPeak.delete("slotMeterInPeak");
+  lastPaintedPeak.delete("slotMeterOutPeak");
   if (lastTelemetry) {
     syncMetersDom(lastTelemetry, true);
   }
@@ -87,6 +107,7 @@ function resetMeterPeaks() {
     ch.clipped = false;
   }
   lastMeterTextUpdateMs = 0;
+  lastPaintedPeak.clear();
   if (lastTelemetry) {
     syncMetersDom(lastTelemetry, true);
   } else {
@@ -199,23 +220,30 @@ function dbToMeterPct(db: number): number {
 }
 
 function paintMeterFill(fillId: string, rmsDb: number) {
+  const pct = dbToMeterPct(rmsDb);
+  // Quantize to 0.5% steps and skip DOM write when unchanged (zero repaints when silent/steady)
+  const maskScale = (Math.round((100 - pct) * 2) / 200).toFixed(3);
+  if (lastPaintedMask.get(fillId) === maskScale) return;
   const fill = document.getElementById(fillId);
   if (fill) {
-    const rightInset = (100 - dbToMeterPct(rmsDb)).toFixed(1);
-    fill.style.clipPath = `inset(0 ${rightInset}% 0 0)`;
+    lastPaintedMask.set(fillId, maskScale);
+    fill.style.transform = `scaleX(${maskScale})`;
   }
 }
 
 function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: number) {
   paintMeterFill(fillId, rmsDb);
+  const pct = dbToMeterPct(holdDb);
+  const key = pct <= 0.4 ? "0" : `${(Math.round(pct * 2) / 2).toFixed(1)}:${holdDb >= CLIP_THRESHOLD_DB ? 2 : holdDb >= -12 ? 1 : 0}`;
+  if (lastPaintedPeak.get(peakId) === key) return;
   const peak = document.getElementById(peakId);
   if (peak) {
-    const pct = dbToMeterPct(holdDb);
+    lastPaintedPeak.set(peakId, key);
     if (pct <= 0.4) {
       peak.style.opacity = "0";
     } else {
       peak.style.opacity = "1";
-      peak.style.left = `calc(${pct.toFixed(1)}% - 1.5px)`;
+      peak.style.left = `calc(${(Math.round(pct * 2) / 2).toFixed(1)}% - 1.5px)`;
       peak.classList.toggle("hot", holdDb >= -12 && holdDb < CLIP_THRESHOLD_DB);
       peak.classList.toggle("clip", holdDb >= CLIP_THRESHOLD_DB);
     }
@@ -223,6 +251,7 @@ function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: 
 }
 
 function syncMetersDom(t: TelemetryFrame, forceText = false) {
+  if (!isMetersEnabled()) return;
   const now = performance.now();
   const inLRms = t.input_l_rms_db ?? t.input_rms_db;
   const inRRms = t.input_r_rms_db ?? t.input_rms_db;
@@ -786,6 +815,7 @@ function render() {
               <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap">
                 <span style="color:var(--muted)">Engine</span>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn ${isMetersEnabled() ? "primary" : ""}" id="lanMetersBtn" style="font-size:12px;padding:5px 9px" title="Toggle all live level meters on or off to minimize CPU/UI overhead">Meters: ${isMetersEnabled() ? "ON" : "OFF"}</button>
                   <button type="button" class="btn" id="lanRestartAudioBtn" style="font-size:12px;padding:5px 9px" title="Tear down and re-open audio streams without closing RigBuilder">↻ Restart Audio</button>
                   <button type="button" class="btn danger" id="lanRestartAppBtn" style="font-size:12px;padding:5px 9px" title="Restart the RigBuilder process cleanly">⟳ Restart RigBuilder</button>
                 </div>
@@ -800,7 +830,9 @@ function render() {
       <section class="panel">
         <div class="chain-tools">
           <div class="meter-strip">
-            <div class="pop-wrap">
+            ${
+              isMetersEnabled()
+                ? `<div class="pop-wrap">
               <button type="button" class="meter-pop-btn ${openPop === "meters" ? "active" : ""}" id="metersPopBtn" title="Click for Stereo L/R Gain-Staging Meters · Click red CLIP LED to reset">
                 <span class="meter-bar-wrap">
                   <span class="meter-tag">IN</span>
@@ -832,7 +864,10 @@ function render() {
                 <div class="meter-pop-grid">
                   <div class="meter-pop-head">
                     <span class="label-xs">Stereo Gain-Staging Meters</span>
-                    <button type="button" class="btn" id="resetMeterPeaksBtn" style="padding:3px 9px;font-size:11px">Reset Peaks</button>
+                    <div style="display:flex;gap:6px">
+                      <button type="button" class="btn" id="resetMeterPeaksBtn" style="padding:3px 9px;font-size:11px">Reset Peaks</button>
+                      <button type="button" class="btn" id="popDisableMetersBtn" style="padding:3px 9px;font-size:11px" title="Turn off all live level meters to reduce CPU/UI load">Disable</button>
+                    </div>
                   </div>
 
                   <div class="meter-pop-section">
@@ -892,6 +927,9 @@ function render() {
                 </div>
               </div>
             </div>
+            <button type="button" class="meter-toggle-btn" id="toggleMetersBtn" title="Disable all live level meters (lowest CPU / zero audio glitches)">Meters: ON</button>`
+                : `<button type="button" class="meter-toggle-btn off" id="toggleMetersBtn" title="Enable live level meters">Meters: OFF</button>`
+            }
             <div class="pop-wrap">
               <button type="button" class="cpu-stat-btn ${openPop === "cpu" ? "active" : ""}" id="cpuStatBtn" title="Click for live per-slot DSP CPU breakdown">
                 <span id="cpuStat">${escapeHtml(lastCpuStatText)}</span> ▾
@@ -971,6 +1009,8 @@ function render() {
   );
 
   // Render SVG signal chain
+  lastPaintedMask.clear();
+  lastPaintedPeak.clear();
   const chainHost = document.getElementById("chainHost") as HTMLElement;
   renderSignalChain(chainHost, rig, selected, {
     onSelect: (sel) => {
@@ -1044,7 +1084,7 @@ function render() {
     onDeleteSlot: (slot) => {
       deleteSlot(slot);
     },
-  });
+  }, isMetersEnabled());
 
   // Render Block / IO Editor panel
   renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);
@@ -1133,7 +1173,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <button type="button" class="btn on-btn ${inp.gate_enabled ? "is-on" : "is-off"}" id="inGateBtn">Gate: ${inp.gate_enabled ? "ON" : "OFF"}</button>
         </div>
       </div>
-      <div class="io-meter-card">
+      ${
+        isMetersEnabled()
+          ? `<div class="io-meter-card">
         <div class="io-meter-top">
           <div class="io-meter-title">
             <span class="label-xs">Input Level &amp; Gate Threshold</span>
@@ -1166,7 +1208,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <span class="cal-db" id="ioInRDb">-∞</span>
         </div>
         ${renderCalRulerHtml()}
-      </div>
+      </div>`
+          : ""
+      }
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="inKnobs"></div>
     `;
     const grid = el.querySelector("#inKnobs") as HTMLElement;
@@ -1300,7 +1344,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <button type="button" class="btn ${out.limiter_enabled ? "primary" : ""}" id="outLimBtn">Soft Clip Guard: ${out.limiter_enabled ? "ON" : "OFF"}</button>
         </div>
       </div>
-      <div class="io-meter-card">
+      ${
+        isMetersEnabled()
+          ? `<div class="io-meter-card">
         <div class="io-meter-top">
           <div class="io-meter-title">
             <span class="label-xs">Output Level &amp; Clip Guard</span>
@@ -1333,7 +1379,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <span class="cal-db" id="ioOutRDb">-∞</span>
         </div>
         ${renderCalRulerHtml()}
-      </div>
+      </div>`
+          : ""
+      }
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="outKnobs"></div>
     `;
     const grid = el.querySelector("#outKnobs") as HTMLElement;
@@ -1440,7 +1488,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[block.category]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
         </div>
       </div>
-      <button type="button" class="slot-meter-strip" id="slotMeterStrip" title="Slot ${slot + 1} Pre/Post Level (IN → OUT) · Click to reset peak hold &amp; clip LEDs">
+      ${
+        isMetersEnabled()
+          ? `<button type="button" class="slot-meter-strip" id="slotMeterStrip" title="Slot ${slot + 1} Pre/Post Level (IN → OUT) · Click to reset peak hold &amp; clip LEDs">
         <span class="meter-bar-wrap">
           <span class="meter-tag">IN</span>
           <span class="meter-track sm">
@@ -1460,7 +1510,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <span class="meter-db" id="slotMeterOutDb">-∞</span>
           <span class="clip-led" id="slotClipOutLed"></span>
         </span>
-      </button>
+      </button>`
+          : ""
+      }
       <div class="ed-actions">
         ${
           inSplit
@@ -1883,6 +1935,18 @@ function wireHeaderEvents(s: FullStateDto) {
   document.getElementById("resetMeterPeaksBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     resetMeterPeaks();
+  });
+  document.getElementById("popDisableMetersBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMetersEnabled();
+  });
+  document.getElementById("toggleMetersBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMetersEnabled();
+  });
+  document.getElementById("lanMetersBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMetersEnabled();
   });
   for (const id of ["mpInLClip", "mpInRClip", "mpOutLClip", "mpOutRClip"]) {
     document.getElementById(id)?.addEventListener("click", (e) => {

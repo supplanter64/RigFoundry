@@ -269,6 +269,7 @@ export interface AppConfig {
   ir_library_dirs?: string[];
   favorite_captures?: string[];
   recent_captures?: string[];
+  meters_enabled?: boolean;
 }
 
 export interface LanInfoDto {
