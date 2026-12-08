@@ -820,8 +820,15 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
 #[derive(Deserialize)]
 struct ActiveReq { active: bool }
 
-async fn set_tuner(State(eng): State<Arc<RigEngine>>, Json(req): Json<ActiveReq>) -> ApiResult {
-    eng.set_tuner_active(req.active);
+#[derive(Deserialize)]
+struct TunerReq {
+    active: bool,
+    #[serde(default)]
+    mute: Option<bool>,
+}
+
+async fn set_tuner(State(eng): State<Arc<RigEngine>>, Json(req): Json<TunerReq>) -> ApiResult {
+    eng.set_tuner_state(req.active, req.mute);
     Ok(Json(json!({ "ok": true })))
 }
 

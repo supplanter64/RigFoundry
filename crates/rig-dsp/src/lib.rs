@@ -10,4 +10,4 @@ pub use builtins::{builtin_catalog, create_builtin};
 pub use graph::{AudioProcessor, DspCommand, DspGraph, SharedProcessor, SharedTelemetry, SlotRole, TelemetrySnapshot};
 pub use nam::NamModel;
 pub use spectrum::{SpectrumAnalyzer, SPECTRUM_BINS, SPECTRUM_FFT_SIZE, SPECTRUM_RING_SIZE};
-pub use tuner::ChromaticTuner;
+pub use tuner::{ChromaticTuner, TUNER_RING_SIZE, TUNER_WINDOW_SIZE};

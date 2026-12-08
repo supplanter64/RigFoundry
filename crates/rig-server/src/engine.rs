@@ -13,7 +13,8 @@ use rig_core::{
     MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
 };
 use rig_dsp::{
-    compute_eq_curve, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer, SPECTRUM_FFT_SIZE,
+    compute_eq_curve, ChromaticTuner, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer,
+    SPECTRUM_FFT_SIZE, TUNER_WINDOW_SIZE,
 };
 use rig_plugins::PluginHost;
 use serde::{Deserialize, Serialize};
@@ -231,6 +232,8 @@ pub struct RigEngine {
     prewarm_gen: AtomicU64,
     prewarm_running: AtomicBool,
     tuner_active: AtomicBool,
+    tuner_mute: AtomicBool,
+    tuner_analyzer: Mutex<ChromaticTuner>,
     spectrum_active: AtomicBool,
     cpu_profiler_active: AtomicBool,
     spectrum_analyzer: Mutex<SpectrumAnalyzer>,
@@ -302,6 +305,8 @@ impl RigEngine {
             prewarm_gen: AtomicU64::new(0),
             prewarm_running: AtomicBool::new(false),
             tuner_active: AtomicBool::new(false),
+            tuner_mute: AtomicBool::new(false),
+            tuner_analyzer: Mutex::new(ChromaticTuner::new(cfg.sample_rate as f32)),
             spectrum_active: AtomicBool::new(false),
             cpu_profiler_active: AtomicBool::new(false),
             spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new()),
@@ -563,6 +568,13 @@ impl RigEngine {
         } else {
             None
         };
+        let tuner = if self.tuner_active.load(Ordering::Relaxed) {
+            let mut raw = [0.0_f32; TUNER_WINDOW_SIZE];
+            handle.telemetry.copy_latest_tuner_samples(&mut raw);
+            self.tuner_analyzer.lock().analyze_window(&raw, sr as f32, true)
+        } else {
+            rig_core::TunerReading::default()
+        };
         TelemetryFrame {
             input_rms_db: snap.in_rms_db,
             input_peak_db: snap.in_peak_db,
@@ -578,7 +590,7 @@ impl RigEngine {
             buffer_size: handle.buffer_size(),
             latency_ms: handle.latency_ms(),
             audio_running: handle.is_running(),
-            tuner: snap.tuner,
+            tuner,
             spectrum_db,
             slot_cpu_pct,
         }
@@ -3159,10 +3171,17 @@ impl RigEngine {
         let new_audio = AudioEngine::start(stream_cfg.clone())?;
         new_audio.handle.set_test_style(prev_style);
         new_audio.handle.set_custom_wav(prev_wav);
+        let tuner_on = self.tuner_active.load(Ordering::Relaxed);
+        let tuner_mute = self.tuner_mute.load(Ordering::Relaxed);
+        new_audio.handle.telemetry.set_tuner_enabled(tuner_on);
         new_audio
             .handle
             .telemetry
             .set_spectrum_enabled(self.spectrum_active.load(Ordering::Relaxed));
+        if tuner_on {
+            new_audio.handle.send(DspCommand::SetTunerActive(true));
+        }
+        new_audio.handle.send(DspCommand::SetTunerMute(tuner_mute));
         let is_running = new_audio.handle.is_running();
         *self.audio.lock() = new_audio;
         self.clear_warm_pool();
@@ -3239,8 +3258,25 @@ impl RigEngine {
     }
 
     pub fn set_tuner_active(&self, active: bool) {
+        self.set_tuner_state(active, None);
+    }
+
+    pub fn set_tuner_state(&self, active: bool, mute: Option<bool>) {
         self.tuner_active.store(active, Ordering::Relaxed);
-        self.audio.lock().handle.send(DspCommand::SetTunerActive(active));
+        let mute_val = match mute {
+            Some(m) => {
+                self.tuner_mute.store(m, Ordering::Relaxed);
+                m
+            }
+            None => self.tuner_mute.load(Ordering::Relaxed),
+        };
+        if !active {
+            self.tuner_analyzer.lock().reset();
+        }
+        let h = self.audio.lock().handle.clone();
+        h.telemetry.set_tuner_enabled(active);
+        h.send(DspCommand::SetTunerActive(active));
+        h.send(DspCommand::SetTunerMute(mute_val));
         self.emit_state_changed();
     }
 

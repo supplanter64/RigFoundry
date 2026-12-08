@@ -750,20 +750,35 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 /* ---- Chromatic Tuner Overlay ---- */
 .tuner-overlay {
   position: fixed; inset: 0; z-index: 90; background: rgba(8,9,11,.94);
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 24px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 24px;
 }
-.tuner-note { font-size: clamp(88px, 16vw, 160px); font-weight: 800; line-height: 1; letter-spacing: -.02em; }
+.tuner-note-row {
+  display: flex; align-items: center; justify-content: center; gap: clamp(20px, 5vw, 56px);
+}
+.tuner-arrow {
+  font-size: clamp(22px, 4vw, 34px); font-weight: 800; color: var(--muted); opacity: 0.2;
+  transition: opacity 70ms ease, color 70ms ease, text-shadow 70ms ease; user-select: none;
+}
+.tuner-arrow.lit {
+  opacity: 1; color: var(--warn); text-shadow: 0 0 18px rgba(242,184,75,.6);
+}
+.tuner-note { font-size: clamp(88px, 16vw, 160px); font-weight: 800; line-height: 1; letter-spacing: -.02em; min-width: 2.2ch; text-align: center; }
 .tuner-note.in-tune { color: var(--accent); text-shadow: 0 0 36px color-mix(in srgb, var(--accent) 55%, transparent); }
 .tuner-gauge {
   width: min(560px, 90vw); height: 26px; background: var(--panel-2); border: 1px solid var(--line);
   border-radius: 999px; position: relative; overflow: hidden;
 }
+.tuner-tick { position: absolute; top: 5px; bottom: 5px; width: 1px; background: rgba(255,255,255,.16); transform: translateX(-50%); }
 .tuner-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 3px; background: var(--accent); transform: translateX(-50%); }
 .tuner-needle {
   position: absolute; top: 3px; bottom: 3px; width: 18px; border-radius: 999px;
   background: var(--warn); transform: translateX(-50%); transition: left 60ms ease-out;
 }
 .tuner-needle.in-tune { background: var(--accent); box-shadow: 0 0 14px var(--accent); }
+.tuner-scale {
+  width: min(560px, 90vw); display: flex; justify-content: space-between;
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: -12px; opacity: 0.72;
+}
 
 /* ---- Global EQ SVG ---- */
 .eq-topbar {

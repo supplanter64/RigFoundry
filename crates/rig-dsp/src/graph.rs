@@ -1,6 +1,6 @@
 use crate::biquad::{Biquad, BiquadMode, SmoothedBiquad};
 use crate::spectrum::SPECTRUM_RING_SIZE;
-use crate::tuner::ChromaticTuner;
+use crate::tuner::TUNER_RING_SIZE;
 use anyhow::Result;
 use parking_lot::Mutex;
 use rig_core::{
@@ -111,6 +111,7 @@ pub enum DspCommand {
     SetOutput(OutputConfig),
     SetGlobalEq(GlobalEqConfig),
     SetTunerActive(bool),
+    SetTunerMute(bool),
     SwapSlots(usize, usize),
     /// Smoothly ramp live output down to silence before swapping rig slots (raised-cosine S-curve).
     BeginRigFadeOut { duration_ms: u32 },
@@ -132,6 +133,9 @@ pub struct SharedTelemetry {
     lock_skips: AtomicU64,
     ring_underruns: AtomicU64,
     tuner: Mutex<TunerReading>,
+    tuner_enabled: AtomicBool,
+    tuner_write_pos: AtomicUsize,
+    tuner_ring: Box<[AtomicU32]>,
     spectrum_enabled: AtomicBool,
     spectrum_write_pos: AtomicUsize,
     spectrum_ring: Box<[AtomicU32]>,
@@ -160,6 +164,10 @@ impl Default for SharedTelemetry {
         for _ in 0..SPECTRUM_RING_SIZE {
             ring.push(AtomicU32::new(0));
         }
+        let mut tuner_ring = Vec::with_capacity(TUNER_RING_SIZE);
+        for _ in 0..TUNER_RING_SIZE {
+            tuner_ring.push(AtomicU32::new(0));
+        }
         let mut slot_cpu = Vec::with_capacity(MAX_SLOTS);
         for _ in 0..MAX_SLOTS {
             slot_cpu.push(AtomicU32::new(0.0_f32.to_bits()));
@@ -176,6 +184,9 @@ impl Default for SharedTelemetry {
             lock_skips: AtomicU64::new(0),
             ring_underruns: AtomicU64::new(0),
             tuner: Mutex::new(TunerReading::default()),
+            tuner_enabled: AtomicBool::new(false),
+            tuner_write_pos: AtomicUsize::new(0),
+            tuner_ring: tuner_ring.into_boxed_slice(),
             spectrum_enabled: AtomicBool::new(false),
             spectrum_write_pos: AtomicUsize::new(0),
             spectrum_ring: ring.into_boxed_slice(),
@@ -186,6 +197,35 @@ impl Default for SharedTelemetry {
 }
 
 impl SharedTelemetry {
+    pub fn set_tuner_enabled(&self, enabled: bool) {
+        self.tuner_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_tuner_enabled(&self) -> bool {
+        self.tuner_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free atomic push of clean pre-gate, pre-FX dry mono samples for off-thread tuner pitch analysis.
+    #[inline]
+    fn push_tuner_sample(&self, sample: f32) {
+        let mask = TUNER_RING_SIZE - 1;
+        let pos = self.tuner_write_pos.load(Ordering::Relaxed);
+        self.tuner_ring[pos & mask].store(sample.to_bits(), Ordering::Relaxed);
+        self.tuner_write_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Copy the latest `dst.len()` clean dry mono input samples into `dst` (oldest -> newest).
+    pub fn copy_latest_tuner_samples(&self, dst: &mut [f32]) {
+        let mask = TUNER_RING_SIZE - 1;
+        let end = self.tuner_write_pos.load(Ordering::Acquire);
+        let len = dst.len().min(TUNER_RING_SIZE);
+        let start = end.wrapping_sub(len);
+        for (i, slot) in dst.iter_mut().take(len).enumerate() {
+            let bits = self.tuner_ring[start.wrapping_add(i) & mask].load(Ordering::Relaxed);
+            *slot = f32::from_bits(bits);
+        }
+    }
+
     pub fn set_spectrum_enabled(&self, enabled: bool) {
         self.spectrum_enabled.store(enabled, Ordering::Relaxed);
     }
@@ -392,10 +432,10 @@ pub struct DspGraph {
     // Gate envelope
     gate_env: f32,
     gate_gain: f32,
-    // Tuner
-    tuner: ChromaticTuner,
+    // Tuner (lock-free pre-FX ring tap + optional click-free mute ramp)
     tuner_active: bool,
-    tuner_frames_accum: usize,
+    tuner_mute: bool,
+    tuner_mute_gain: f32,
     // Smooth click-free rig-switch crossfade envelope (1.0 steady state, 0.0 during swap)
     rig_xfade_gain: f32,
     rig_xfade_start: f32,
@@ -438,9 +478,9 @@ impl DspGraph {
             wet_r: vec![0.0; cap],
             gate_env: 0.0,
             gate_gain: 1.0,
-            tuner: ChromaticTuner::new(sample_rate),
             tuner_active: false,
-            tuner_frames_accum: 0,
+            tuner_mute: false,
+            tuner_mute_gain: 1.0,
             rig_xfade_gain: 1.0,
             rig_xfade_start: 1.0,
             rig_xfade_target: 1.0,
@@ -546,6 +586,7 @@ impl DspGraph {
                     self.update_global_eq(false);
                 }
                 DspCommand::SetTunerActive(active) => self.tuner_active = active,
+                DspCommand::SetTunerMute(mute) => self.tuner_mute = mute,
                 DspCommand::SwapSlots(a, b) => {
                     if a < self.slots.len() && b < self.slots.len() {
                         self.slots.swap(a, b);
@@ -666,11 +707,17 @@ impl DspGraph {
         let gate_rel = (-1.0 / ((self.input_cfg.gate_release_ms * 0.001) * self.sample_rate).max(1.0)).exp();
         let gate_atk = (-1.0 / (0.002 * self.sample_rate)).exp();
 
+        let tuner_tap = self.tuner_active || self.telemetry.is_tuner_enabled();
         let mut in_sq = 0.0_f32;
         let mut in_pk = 0.0_f32;
         for i in 0..n {
             let l = in_l[i] * in_gain;
             let r = if mono { l } else { in_r[i] * in_gain };
+            // Tap clean dry guitar strictly BEFORE the noise gate and BEFORE all slot plugins
+            if tuner_tap {
+                let dry_mono = if mono { l } else { 0.5 * (l + r) };
+                self.telemetry.push_tuner_sample(dry_mono);
+            }
             let abs_m = l.abs().max(r.abs());
             in_sq += l * l + r * r;
             if abs_m > in_pk { in_pk = abs_m; }
@@ -687,19 +734,6 @@ impl DspGraph {
 
             self.a_l[i] = l * self.gate_gain;
             self.a_r[i] = r * self.gate_gain;
-        }
-
-        // Feed tuner pre-gate raw signal from in_l
-        if self.tuner_active {
-            self.tuner.push_samples(&in_l[..n]);
-            self.tuner_frames_accum += n;
-            if self.tuner_frames_accum >= 1024 {
-                self.tuner_frames_accum = 0;
-                let reading = self.tuner.analyze(true);
-                if let Some(mut guard) = self.telemetry.tuner.try_lock() {
-                    *guard = reading;
-                }
-            }
         }
 
         // 2. Dynamic signal chain execution (Straight + Placeable Signal Splitter / Signal Mixer blocks)
@@ -858,7 +892,18 @@ impl DspGraph {
             l *= out_gain * out_pl;
             r *= out_gain * out_pr;
 
-            // Mute output during active chromatic tuner if desired? Keep audible or subtle; let's soft-clip protect always.
+            // Smooth click-free mute when tuning in Mute mode
+            let mute_target = if self.tuner_active && self.tuner_mute { 0.0_f32 } else { 1.0_f32 };
+            if (self.tuner_mute_gain - mute_target).abs() > 1e-4 {
+                self.tuner_mute_gain += (mute_target - self.tuner_mute_gain) * eq_slew;
+            } else {
+                self.tuner_mute_gain = mute_target;
+            }
+            if self.tuner_mute_gain < 0.9999 {
+                l *= self.tuner_mute_gain;
+                r *= self.tuner_mute_gain;
+            }
+
             if limiter {
                 if l.abs() > 0.92 { l = l.signum() * (0.92 + 0.08 * ((l.abs() - 0.92) / 0.08).tanh()); }
                 if r.abs() > 0.92 { r = r.signum() * (0.92 + 0.08 * ((r.abs() - 0.92) / 0.08).tanh()); }
