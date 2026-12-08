@@ -836,6 +836,22 @@ pub struct TelemetryFrame {
     pub input_peak_db: f32,
     pub output_rms_db: f32,
     pub output_peak_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub input_l_rms_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub input_r_rms_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub input_l_peak_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub input_r_peak_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub output_l_rms_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub output_r_rms_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub output_l_peak_db: f32,
+    #[serde(default = "default_neg_inf_db")]
+    pub output_r_peak_db: f32,
     pub gate_open: bool,
     pub cpu_percent: f32,
     pub xruns: u64,
@@ -856,6 +872,10 @@ pub struct TelemetryFrame {
     /// Optional per-slot DSP CPU utilization (% of audio buffer budget) streamed while CPU profiler is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_cpu_pct: Option<Vec<f32>>,
+}
+
+fn default_neg_inf_db() -> f32 {
+    -96.0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

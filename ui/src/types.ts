@@ -295,6 +295,14 @@ export interface TelemetryFrame {
   input_peak_db: number;
   output_rms_db: number;
   output_peak_db: number;
+  input_l_rms_db?: number;
+  input_r_rms_db?: number;
+  input_l_peak_db?: number;
+  input_r_peak_db?: number;
+  output_l_rms_db?: number;
+  output_r_rms_db?: number;
+  output_l_peak_db?: number;
+  output_r_peak_db?: number;
   gate_open: boolean;
   cpu_percent: number;
   xruns: number;

@@ -126,6 +126,14 @@ pub struct SharedTelemetry {
     in_peak: AtomicU32,
     out_rms: AtomicU32,
     out_peak: AtomicU32,
+    in_l_rms: AtomicU32,
+    in_r_rms: AtomicU32,
+    in_l_peak: AtomicU32,
+    in_r_peak: AtomicU32,
+    out_l_rms: AtomicU32,
+    out_r_rms: AtomicU32,
+    out_l_peak: AtomicU32,
+    out_r_peak: AtomicU32,
     gate_open: AtomicBool,
     cpu_pct: AtomicU32,
     xruns: AtomicU64,
@@ -149,6 +157,14 @@ pub struct TelemetrySnapshot {
     pub in_peak_db: f32,
     pub out_rms_db: f32,
     pub out_peak_db: f32,
+    pub in_l_rms_db: f32,
+    pub in_r_rms_db: f32,
+    pub in_l_peak_db: f32,
+    pub in_r_peak_db: f32,
+    pub out_l_rms_db: f32,
+    pub out_r_rms_db: f32,
+    pub out_l_peak_db: f32,
+    pub out_r_peak_db: f32,
     pub gate_open: bool,
     pub cpu_percent: f32,
     pub xruns: u64,
@@ -177,6 +193,14 @@ impl Default for SharedTelemetry {
             in_peak: AtomicU32::new((-96.0_f32).to_bits()),
             out_rms: AtomicU32::new((-96.0_f32).to_bits()),
             out_peak: AtomicU32::new((-96.0_f32).to_bits()),
+            in_l_rms: AtomicU32::new((-96.0_f32).to_bits()),
+            in_r_rms: AtomicU32::new((-96.0_f32).to_bits()),
+            in_l_peak: AtomicU32::new((-96.0_f32).to_bits()),
+            in_r_peak: AtomicU32::new((-96.0_f32).to_bits()),
+            out_l_rms: AtomicU32::new((-96.0_f32).to_bits()),
+            out_r_rms: AtomicU32::new((-96.0_f32).to_bits()),
+            out_l_peak: AtomicU32::new((-96.0_f32).to_bits()),
+            out_r_peak: AtomicU32::new((-96.0_f32).to_bits()),
             gate_open: AtomicBool::new(false),
             cpu_pct: AtomicU32::new(0.0_f32.to_bits()),
             xruns: AtomicU64::new(0),
@@ -292,6 +316,14 @@ impl SharedTelemetry {
             in_peak_db: f32::from_bits(self.in_peak.load(Ordering::Relaxed)),
             out_rms_db: f32::from_bits(self.out_rms.load(Ordering::Relaxed)),
             out_peak_db: f32::from_bits(self.out_peak.load(Ordering::Relaxed)),
+            in_l_rms_db: f32::from_bits(self.in_l_rms.load(Ordering::Relaxed)),
+            in_r_rms_db: f32::from_bits(self.in_r_rms.load(Ordering::Relaxed)),
+            in_l_peak_db: f32::from_bits(self.in_l_peak.load(Ordering::Relaxed)),
+            in_r_peak_db: f32::from_bits(self.in_r_peak.load(Ordering::Relaxed)),
+            out_l_rms_db: f32::from_bits(self.out_l_rms.load(Ordering::Relaxed)),
+            out_r_rms_db: f32::from_bits(self.out_r_rms.load(Ordering::Relaxed)),
+            out_l_peak_db: f32::from_bits(self.out_l_peak.load(Ordering::Relaxed)),
+            out_r_peak_db: f32::from_bits(self.out_r_peak.load(Ordering::Relaxed)),
             gate_open: self.gate_open.load(Ordering::Relaxed),
             cpu_percent: f32::from_bits(self.cpu_pct.load(Ordering::Relaxed)),
             xruns: self.xruns.load(Ordering::Relaxed),
@@ -302,11 +334,60 @@ impl SharedTelemetry {
         }
     }
 
-    fn store_meters(&self, in_rms: f32, in_peak: f32, out_rms: f32, out_peak: f32, gate_open: bool, cpu: f32) {
-        self.in_rms.store(in_rms.to_bits(), Ordering::Relaxed);
-        self.in_peak.store(in_peak.to_bits(), Ordering::Relaxed);
-        self.out_rms.store(out_rms.to_bits(), Ordering::Relaxed);
-        self.out_peak.store(out_peak.to_bits(), Ordering::Relaxed);
+    #[inline]
+    fn store_peak_decay(cell: &AtomicU32, db: f32, decay_db: f32) {
+        let prev = f32::from_bits(cell.load(Ordering::Relaxed));
+        let next = db.max((prev - decay_db).max(-96.0));
+        cell.store(next.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn store_rms_smooth(cell: &AtomicU32, db: f32, attack_alpha: f32, release_alpha: f32) {
+        let prev = f32::from_bits(cell.load(Ordering::Relaxed));
+        let alpha = if db > prev { attack_alpha } else { release_alpha };
+        let next = prev + (db - prev) * alpha;
+        cell.store(next.to_bits(), Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_meters(
+        &self,
+        in_l_rms: f32,
+        in_r_rms: f32,
+        in_l_peak: f32,
+        in_r_peak: f32,
+        out_l_rms: f32,
+        out_r_rms: f32,
+        out_l_peak: f32,
+        out_r_peak: f32,
+        gate_open: bool,
+        cpu: f32,
+        block_sec: f32,
+    ) {
+        // ~45 dB/sec ballistic peak release ensures 1-sample clips & transients are always caught across 45 ms polls
+        let decay_db = (45.0 * block_sec).clamp(0.02, 4.0);
+        // Buffer-size-invariant exponential RMS ballistics: fast 4 ms attack, smooth 65 ms release
+        let attack_alpha = (1.0 - (-block_sec / 0.004).exp()).clamp(0.15, 1.0);
+        let release_alpha = (1.0 - (-block_sec / 0.065).exp()).clamp(0.01, 0.85);
+        let in_rms = in_l_rms.max(in_r_rms);
+        let in_peak = in_l_peak.max(in_r_peak);
+        let out_rms = out_l_rms.max(out_r_rms);
+        let out_peak = out_l_peak.max(out_r_peak);
+
+        Self::store_rms_smooth(&self.in_rms, in_rms, attack_alpha, release_alpha);
+        Self::store_rms_smooth(&self.in_l_rms, in_l_rms, attack_alpha, release_alpha);
+        Self::store_rms_smooth(&self.in_r_rms, in_r_rms, attack_alpha, release_alpha);
+        Self::store_peak_decay(&self.in_peak, in_peak, decay_db);
+        Self::store_peak_decay(&self.in_l_peak, in_l_peak, decay_db);
+        Self::store_peak_decay(&self.in_r_peak, in_r_peak, decay_db);
+
+        Self::store_rms_smooth(&self.out_rms, out_rms, attack_alpha, release_alpha);
+        Self::store_rms_smooth(&self.out_l_rms, out_l_rms, attack_alpha, release_alpha);
+        Self::store_rms_smooth(&self.out_r_rms, out_r_rms, attack_alpha, release_alpha);
+        Self::store_peak_decay(&self.out_peak, out_peak, decay_db);
+        Self::store_peak_decay(&self.out_l_peak, out_l_peak, decay_db);
+        Self::store_peak_decay(&self.out_r_peak, out_r_peak, decay_db);
+
         self.gate_open.store(gate_open, Ordering::Relaxed);
         let prev = f32::from_bits(self.cpu_pct.load(Ordering::Relaxed));
         let smooth = prev * 0.85 + cpu * 0.15;
@@ -708,8 +789,10 @@ impl DspGraph {
         let gate_atk = (-1.0 / (0.002 * self.sample_rate)).exp();
 
         let tuner_tap = self.tuner_active || self.telemetry.is_tuner_enabled();
-        let mut in_sq = 0.0_f32;
-        let mut in_pk = 0.0_f32;
+        let mut in_l_sq = 0.0_f32;
+        let mut in_r_sq = 0.0_f32;
+        let mut in_l_pk = 0.0_f32;
+        let mut in_r_pk = 0.0_f32;
         for i in 0..n {
             let l = in_l[i] * in_gain;
             let r = if mono { l } else { in_r[i] * in_gain };
@@ -718,9 +801,13 @@ impl DspGraph {
                 let dry_mono = if mono { l } else { 0.5 * (l + r) };
                 self.telemetry.push_tuner_sample(dry_mono);
             }
-            let abs_m = l.abs().max(r.abs());
-            in_sq += l * l + r * r;
-            if abs_m > in_pk { in_pk = abs_m; }
+            let al = l.abs();
+            let ar = r.abs();
+            let abs_m = al.max(ar);
+            in_l_sq += l * l;
+            in_r_sq += r * r;
+            if al > in_l_pk { in_l_pk = al; }
+            if ar > in_r_pk { in_r_pk = ar; }
 
             // Noise gate envelope follower
             if abs_m > self.gate_env {
@@ -862,8 +949,10 @@ impl DspGraph {
         let (out_pl, out_pr) = pan_gains(self.output_cfg.pan);
         let limiter = self.output_cfg.limiter_enabled;
 
-        let mut out_sq = 0.0_f32;
-        let mut out_pk = 0.0_f32;
+        let mut out_l_sq = 0.0_f32;
+        let mut out_r_sq = 0.0_f32;
+        let mut out_l_pk = 0.0_f32;
+        let mut out_r_pk = 0.0_f32;
         for i in 0..n {
             let mut l = self.a_l[i];
             let mut r = self.a_r[i];
@@ -933,26 +1022,46 @@ impl DspGraph {
             out_l[i] = l;
             out_r[i] = r;
 
-            out_sq += l * l + r * r;
-            let pk = l.abs().max(r.abs());
-            if pk > out_pk { out_pk = pk; }
+            out_l_sq += l * l;
+            out_r_sq += r * r;
+            let al = l.abs();
+            let ar = r.abs();
+            if al > out_l_pk { out_l_pk = al; }
+            if ar > out_r_pk { out_r_pk = ar; }
         }
 
         // 4. Update lock-free telemetry (plus optional post-EQ spectrum tap when EQ dialog is open)
         if self.telemetry.is_spectrum_enabled() {
             self.telemetry.push_spectrum_block(out_l, out_r, n);
         }
-        let in_rms_db = lin_to_db((in_sq / (2.0 * n as f32)).sqrt());
-        let in_pk_db = lin_to_db(in_pk);
-        let out_rms_db = lin_to_db((out_sq / (2.0 * n as f32)).sqrt());
-        let out_pk_db = lin_to_db(out_pk);
+        let inv_n = 1.0 / n as f32;
+        let in_l_rms_db = lin_to_db((in_l_sq * inv_n).sqrt());
+        let in_r_rms_db = lin_to_db((in_r_sq * inv_n).sqrt());
+        let in_l_pk_db = lin_to_db(in_l_pk);
+        let in_r_pk_db = lin_to_db(in_r_pk);
+        let out_l_rms_db = lin_to_db((out_l_sq * inv_n).sqrt());
+        let out_r_rms_db = lin_to_db((out_r_sq * inv_n).sqrt());
+        let out_l_pk_db = lin_to_db(out_l_pk);
+        let out_r_pk_db = lin_to_db(out_r_pk);
         let budget_sec = n as f32 / self.sample_rate;
         let raw_cpu_pct = t0.elapsed().as_secs_f32() / budget_sec * 100.0;
         if raw_cpu_pct > 100.0 {
             self.telemetry.record_dsp_overrun();
         }
         let cpu_pct = raw_cpu_pct.clamp(0.0, 200.0);
-        self.telemetry.store_meters(in_rms_db, in_pk_db, out_rms_db, out_pk_db, self.gate_gain > 0.5, cpu_pct);
+        self.telemetry.store_meters(
+            in_l_rms_db,
+            in_r_rms_db,
+            in_l_pk_db,
+            in_r_pk_db,
+            out_l_rms_db,
+            out_r_rms_db,
+            out_l_pk_db,
+            out_r_pk_db,
+            self.gate_gain > 0.5,
+            cpu_pct,
+            budget_sec,
+        );
     }
 
     fn process_slot_on_a(&mut self, slot: usize, n: usize) {
@@ -1280,5 +1389,74 @@ mod tests {
             );
         }
         assert!(after_peak < 1e-6, "deleted delay/reverb still audible after shrink: peak={}", after_peak);
+    }
+
+    #[test]
+    fn test_stereo_lr_telemetry_and_ballistic_peak_hold() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(32);
+        let tel = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, tel.clone());
+        tx.push(DspCommand::SetInput(InputConfig {
+            gate_enabled: false,
+            mono_to_stereo: false,
+            gain_db: 0.0,
+            ..InputConfig::default()
+        }))
+        .unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig {
+            limiter_enabled: false,
+            level_db: 0.0,
+            pan: 0.0,
+        }))
+        .unwrap();
+        tx.push(DspCommand::SetSlotCount(0)).unwrap();
+
+        // Feed distinct stereo levels: L = 0.5 (-6 dB peak), R = 0.125 (-18 dB peak)
+        let mut in_l = vec![0.0_f32; 256];
+        let mut in_r = vec![0.0_f32; 256];
+        for i in 0..256 {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin();
+            in_l[i] = s * 0.5;
+            in_r[i] = s * 0.125;
+        }
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+        for _ in 0..20 {
+            graph.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        }
+        let snap = tel.snapshot();
+        assert!(
+            (snap.in_l_peak_db - (-6.02)).abs() < 0.3,
+            "expected in L peak ~ -6.0 dB, got {}",
+            snap.in_l_peak_db
+        );
+        assert!(
+            (snap.in_r_peak_db - (-18.06)).abs() < 0.3,
+            "expected in R peak ~ -18.1 dB, got {}",
+            snap.in_r_peak_db
+        );
+        assert!(
+            snap.in_l_rms_db > snap.in_r_rms_db + 10.0,
+            "expected L RMS >> R RMS, got L={} R={}",
+            snap.in_l_rms_db,
+            snap.in_r_rms_db
+        );
+        assert!(
+            (snap.out_l_peak_db - snap.in_l_peak_db).abs() < 0.3,
+            "expected unity out L peak, got {}",
+            snap.out_l_peak_db
+        );
+
+        // Now feed 1 block of silence (5.3 ms): ballistic 45 dB/sec release keeps peak near -6.26 dB
+        // so short transients are never missed between 45 ms WS telemetry frames.
+        let silence = vec![0.0_f32; 256];
+        graph.process(&silence, &silence, &mut out_l, &mut out_r);
+        let after = tel.snapshot();
+        assert!(
+            after.in_l_peak_db > -7.0 && after.in_l_peak_db < snap.in_l_peak_db,
+            "expected ballistic decay from {} to ~ -6.26 dB, got {}",
+            snap.in_l_peak_db,
+            after.in_l_peak_db
+        );
     }
 }

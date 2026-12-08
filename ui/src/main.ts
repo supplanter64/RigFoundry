@@ -12,13 +12,94 @@ let ctrlMode: "auto" | "knobs" | "sliders" = "auto";
 let paramQuery = "";
 let showAllParams = false;
 let drawerOpen = false;
-let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" = null;
+let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" | "meters" = null;
 let wsConnected = false;
 let tapTimes: number[] = [];
 const CPU_UI_REFRESH_MS = 500;
+const METER_TEXT_REFRESH_MS = 160;
+const PEAK_HOLD_MS = 1400;
+const PEAK_DECAY_DB_PER_SEC = 18;
+const CLIP_THRESHOLD_DB = -0.3;
+const SOFT_CLIP_GUARD_DB = -0.72; // 20 * log10(0.92)
 let lastCpuUiUpdateMs = 0;
+let lastMeterTextUpdateMs = 0;
 let lastCpuStatText = "0.0% CPU";
 let lastTelemetry: TelemetryFrame | null = null;
+
+interface MeterChannelState {
+  holdDb: number;
+  holdUntil: number;
+  maxDb: number;
+  clipped: boolean;
+  lastUpdateMs: number;
+}
+function makeMeterChannel(): MeterChannelState {
+  return { holdDb: -96, holdUntil: 0, maxDb: -96, clipped: false, lastUpdateMs: 0 };
+}
+const meterState = {
+  in: makeMeterChannel(),
+  out: makeMeterChannel(),
+  inL: makeMeterChannel(),
+  inR: makeMeterChannel(),
+  outL: makeMeterChannel(),
+  outR: makeMeterChannel(),
+};
+
+function updateMeterChannel(ch: MeterChannelState, peakDb: number, now: number) {
+  const safePeak = Number.isFinite(peakDb) ? peakDb : -96;
+  const dtSec = ch.lastUpdateMs > 0 ? Math.min(0.25, Math.max(0, (now - ch.lastUpdateMs) / 1000)) : 0;
+  ch.lastUpdateMs = now;
+  if (safePeak >= ch.holdDb) {
+    ch.holdDb = safePeak;
+    ch.holdUntil = now + PEAK_HOLD_MS;
+  } else if (now > ch.holdUntil) {
+    ch.holdDb = Math.max(safePeak, ch.holdDb - PEAK_DECAY_DB_PER_SEC * dtSec);
+  }
+  if (safePeak > ch.maxDb) {
+    ch.maxDb = safePeak;
+  }
+  if (safePeak >= CLIP_THRESHOLD_DB) {
+    ch.clipped = true;
+  }
+}
+
+function resetMeterPeaks() {
+  for (const ch of Object.values(meterState)) {
+    ch.holdDb = -96;
+    ch.holdUntil = 0;
+    ch.maxDb = -96;
+    ch.clipped = false;
+  }
+  lastMeterTextUpdateMs = 0;
+  if (lastTelemetry) {
+    syncMetersDom(lastTelemetry, true);
+  } else {
+    for (const id of ["clipInLed", "clipOutLed", "mpInLClip", "mpInRClip", "mpOutLClip", "mpOutRClip", "ioInClip", "ioOutClip"]) {
+      document.getElementById(id)?.classList.remove("lit");
+    }
+  }
+}
+
+function formatDbShort(db: number): string {
+  if (!Number.isFinite(db) || db <= -59.5) return "-∞";
+  if (db >= -0.05) return "0.0";
+  return db.toFixed(1);
+}
+
+function formatSignedDb(db: number): string {
+  if (!Number.isFinite(db)) return "—";
+  return `${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
+}
+
+const CAL_TICKS = [-60, -48, -36, -24, -12, -6, 0] as const;
+function renderCalRulerHtml(): string {
+  return `<div class="cal-ruler">${CAL_TICKS.map((db) => {
+    const pct = dbToMeterPct(db).toFixed(1);
+    const cls = db === 0 ? "tick end" : db === -60 ? "tick start" : "tick";
+    return `<span class="${cls}" style="left:${pct}%">${db}</span>`;
+  }).join("")}</div>`;
+}
+
 const tuner = new TunerOverlay();
 const captureListCache: Partial<Record<"nam" | "wav", { ts: number; files: CaptureFileEntry[] }>> = {};
 
@@ -28,6 +109,9 @@ function setOpenPop(next: typeof openPop) {
   openPop = next;
   if (isCpu) {
     lastCpuUiUpdateMs = 0;
+  }
+  if (next === "meters") {
+    lastMeterTextUpdateMs = 0;
   }
   if (wasCpu !== isCpu) {
     apiPost("/api/audio/cpu-profiler", { active: isCpu }).catch(() => {});
@@ -94,19 +178,171 @@ function applyTheme(theme: string) {
 }
 
 function dbToMeterPct(db: number): number {
+  if (!Number.isFinite(db)) return 0;
   return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+}
+
+function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: number) {
+  const fill = document.getElementById(fillId);
+  if (fill) {
+    fill.style.width = `${dbToMeterPct(rmsDb).toFixed(1)}%`;
+  }
+  const peak = document.getElementById(peakId);
+  if (peak) {
+    const pct = dbToMeterPct(holdDb);
+    if (pct <= 0.4) {
+      peak.style.opacity = "0";
+    } else {
+      peak.style.opacity = "1";
+      peak.style.left = `calc(${pct.toFixed(1)}% - 1.5px)`;
+      peak.classList.toggle("hot", holdDb >= -6 && holdDb < CLIP_THRESHOLD_DB);
+      peak.classList.toggle("clip", holdDb >= CLIP_THRESHOLD_DB);
+    }
+  }
+}
+
+function syncMetersDom(t: TelemetryFrame, forceText = false) {
+  const now = performance.now();
+  const inLRms = t.input_l_rms_db ?? t.input_rms_db;
+  const inRRms = t.input_r_rms_db ?? t.input_rms_db;
+  const inLPeak = t.input_l_peak_db ?? t.input_peak_db;
+  const inRPeak = t.input_r_peak_db ?? t.input_peak_db;
+  const outLRms = t.output_l_rms_db ?? t.output_rms_db;
+  const outRRms = t.output_r_rms_db ?? t.output_rms_db;
+  const outLPeak = t.output_l_peak_db ?? t.output_peak_db;
+  const outRPeak = t.output_r_peak_db ?? t.output_peak_db;
+
+  if (!forceText) {
+    updateMeterChannel(meterState.in, t.input_peak_db, now);
+    updateMeterChannel(meterState.out, t.output_peak_db, now);
+    updateMeterChannel(meterState.inL, inLPeak, now);
+    updateMeterChannel(meterState.inR, inRPeak, now);
+    updateMeterChannel(meterState.outL, outLPeak, now);
+    updateMeterChannel(meterState.outR, outRPeak, now);
+  }
+
+  // Option 1: Toolbar strip (bars + peak-hold ticks + clip LEDs at full frame rate)
+  paintBarAndPeak("meterIn", "meterInPeak", t.input_rms_db, meterState.in.holdDb);
+  paintBarAndPeak("meterOut", "meterOutPeak", t.output_rms_db, meterState.out.holdDb);
+  document.getElementById("clipInLed")?.classList.toggle("lit", meterState.in.clipped);
+  document.getElementById("clipOutLed")?.classList.toggle("lit", meterState.out.clipped);
+  const gateLed = document.getElementById("gateLed");
+  if (gateLed) gateLed.classList.toggle("open", t.gate_open);
+
+  // Option 3: Stereo Gain-Staging Popover bars & clips
+  if (openPop === "meters") {
+    paintBarAndPeak("mpInL", "mpInLPeak", inLRms, meterState.inL.holdDb);
+    paintBarAndPeak("mpInR", "mpInRPeak", inRRms, meterState.inR.holdDb);
+    paintBarAndPeak("mpOutL", "mpOutLPeak", outLRms, meterState.outL.holdDb);
+    paintBarAndPeak("mpOutR", "mpOutRPeak", outRRms, meterState.outR.holdDb);
+    document.getElementById("mpInLClip")?.classList.toggle("lit", meterState.inL.clipped);
+    document.getElementById("mpInRClip")?.classList.toggle("lit", meterState.inR.clipped);
+    document.getElementById("mpOutLClip")?.classList.toggle("lit", meterState.outL.clipped);
+    document.getElementById("mpOutRClip")?.classList.toggle("lit", meterState.outR.clipped);
+  }
+
+  // Option 2: IN / OUT inspector panel calibrated studio meters
+  if (selected.kind === "in") {
+    paintBarAndPeak("ioInL", "ioInLPeak", inLRms, meterState.inL.holdDb);
+    paintBarAndPeak("ioInR", "ioInRPeak", inRRms, meterState.inR.holdDb);
+    document.getElementById("ioInClip")?.classList.toggle("lit", meterState.in.clipped);
+    const badge = document.getElementById("ioInGateBadge");
+    if (badge) {
+      const gateEnabled = state?.rig.input.gate_enabled ?? true;
+      badge.textContent = !gateEnabled ? "GATE OFF" : t.gate_open ? "GATE OPEN" : "GATE CLOSED";
+      badge.className = `io-status-pill ${!gateEnabled ? "off" : t.gate_open ? "open" : "closed"}`;
+    }
+  } else if (selected.kind === "out") {
+    paintBarAndPeak("ioOutL", "ioOutLPeak", outLRms, meterState.outL.holdDb);
+    paintBarAndPeak("ioOutR", "ioOutRPeak", outRRms, meterState.outR.holdDb);
+    document.getElementById("ioOutClip")?.classList.toggle("lit", meterState.out.clipped);
+  }
+
+  // Throttled numeric dB text (~160 ms) to keep numbers legible and jitter-free
+  if (forceText || now - lastMeterTextUpdateMs >= METER_TEXT_REFRESH_MS) {
+    lastMeterTextUpdateMs = now;
+    const inDbEl = document.getElementById("meterInDb");
+    if (inDbEl) {
+      inDbEl.textContent = formatDbShort(meterState.in.holdDb);
+      inDbEl.classList.toggle("hot", meterState.in.holdDb >= -6 && !meterState.in.clipped);
+      inDbEl.classList.toggle("clip", meterState.in.clipped);
+    }
+    const outDbEl = document.getElementById("meterOutDb");
+    if (outDbEl) {
+      outDbEl.textContent = formatDbShort(meterState.out.holdDb);
+      outDbEl.classList.toggle("hot", meterState.out.holdDb >= -6 && !meterState.out.clipped);
+      outDbEl.classList.toggle("clip", meterState.out.clipped);
+    }
+
+    const headroomDb = meterState.out.holdDb <= -59.5 ? null : Math.max(0, -meterState.out.holdDb);
+    const headroomClass =
+      headroomDb === null ? "" : headroomDb < 1.5 ? "crit" : headroomDb < 6 ? "warn" : "ok";
+
+    if (openPop === "meters") {
+      const setTxt = (id: string, txt: string) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = txt;
+      };
+      setTxt("mpInLDb", formatDbShort(meterState.inL.holdDb));
+      setTxt("mpInRDb", formatDbShort(meterState.inR.holdDb));
+      setTxt("mpOutLDb", formatDbShort(meterState.outL.holdDb));
+      setTxt("mpOutRDb", formatDbShort(meterState.outR.holdDb));
+      setTxt("mpInMax", `Max ${formatDbShort(meterState.in.maxDb)} dB`);
+      setTxt("mpOutMax", `Max ${formatDbShort(meterState.out.maxDb)} dB`);
+
+      const netEl = document.getElementById("mpNetGain");
+      if (netEl) {
+        if (t.input_rms_db > -55 && t.output_rms_db > -55) {
+          netEl.textContent = formatSignedDb(t.output_rms_db - t.input_rms_db);
+        } else {
+          netEl.textContent = "—";
+        }
+      }
+      const hrEl = document.getElementById("mpHeadroom");
+      if (hrEl) {
+        hrEl.textContent = headroomDb === null ? "—" : `${headroomDb.toFixed(1)} dB`;
+        hrEl.className = `meter-stat-val ${headroomClass}`;
+      }
+      const gateEl = document.getElementById("mpGateState");
+      if (gateEl) {
+        const gateEnabled = state?.rig.input.gate_enabled ?? true;
+        gateEl.textContent = !gateEnabled ? "BYPASSED" : t.gate_open ? "OPEN" : "CLOSED";
+        gateEl.className = `meter-stat-val ${!gateEnabled ? "" : t.gate_open ? "ok" : "warn"}`;
+      }
+    }
+
+    if (selected.kind === "in") {
+      const setTxt = (id: string, txt: string) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = txt;
+      };
+      setTxt("ioInLDb", formatDbShort(meterState.inL.holdDb));
+      setTxt("ioInRDb", formatDbShort(meterState.inR.holdDb));
+      setTxt("ioInPeakDb", `${formatDbShort(meterState.in.holdDb)} dB`);
+      setTxt("ioInMaxDb", `${formatDbShort(meterState.in.maxDb)} dB`);
+    } else if (selected.kind === "out") {
+      const setTxt = (id: string, txt: string) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = txt;
+      };
+      setTxt("ioOutLDb", formatDbShort(meterState.outL.holdDb));
+      setTxt("ioOutRDb", formatDbShort(meterState.outR.holdDb));
+      setTxt("ioOutPeakDb", `${formatDbShort(meterState.out.holdDb)} dB`);
+      setTxt("ioOutMaxDb", `${formatDbShort(meterState.out.maxDb)} dB`);
+      const hrEl = document.getElementById("ioOutHeadroom");
+      if (hrEl) {
+        hrEl.textContent = headroomDb === null ? "Headroom —" : `Headroom ${headroomDb.toFixed(1)} dB`;
+        hrEl.className = `io-status-pill ${headroomClass}`;
+      }
+    }
+  }
 }
 
 function updateTelemetryDom(t: TelemetryFrame) {
   lastTelemetry = t;
-  const inFill = document.getElementById("meterIn");
-  const outFill = document.getElementById("meterOut");
-  const gateLed = document.getElementById("gateLed");
+  syncMetersDom(t, false);
   const cpuEl = document.getElementById("cpuStat");
   const connText = document.getElementById("connText");
-  if (inFill) inFill.style.width = `${dbToMeterPct(t.input_rms_db).toFixed(1)}%`;
-  if (outFill) outFill.style.width = `${dbToMeterPct(t.output_rms_db).toFixed(1)}%`;
-  if (gateLed) gateLed.classList.toggle("open", t.gate_open);
   const now = performance.now();
   if (now - lastCpuUiUpdateMs >= CPU_UI_REFRESH_MS) {
     lastCpuUiUpdateMs = now;
@@ -494,9 +730,98 @@ function render() {
       <section class="panel">
         <div class="chain-tools">
           <div class="meter-strip">
-            <span class="meter-bar-wrap">IN <span class="meter-track"><span class="meter-fill" id="meterIn"></span></span></span>
-            <span class="meter-bar-wrap">GATE <span class="gate-led" id="gateLed"></span></span>
-            <span class="meter-bar-wrap">OUT <span class="meter-track"><span class="meter-fill" id="meterOut"></span></span></span>
+            <div class="pop-wrap">
+              <button type="button" class="meter-pop-btn ${openPop === "meters" ? "active" : ""}" id="metersPopBtn" title="Click for Stereo L/R Gain-Staging Meters · Click red CLIP LED to reset">
+                <span class="meter-bar-wrap">
+                  <span class="meter-tag">IN</span>
+                  <span class="meter-track">
+                    <span class="meter-fill" id="meterIn"></span>
+                    <span class="meter-peak" id="meterInPeak"></span>
+                  </span>
+                  <span class="meter-db" id="meterInDb">-∞</span>
+                  <span class="clip-led" id="clipInLed" title="Input clip indicator (click to clear)"></span>
+                </span>
+                <span class="meter-sep"></span>
+                <span class="meter-bar-wrap">
+                  <span class="meter-tag">GATE</span>
+                  <span class="gate-led" id="gateLed"></span>
+                </span>
+                <span class="meter-sep"></span>
+                <span class="meter-bar-wrap">
+                  <span class="meter-tag">OUT</span>
+                  <span class="meter-track">
+                    <span class="meter-fill" id="meterOut"></span>
+                    <span class="meter-peak" id="meterOutPeak"></span>
+                  </span>
+                  <span class="meter-db" id="meterOutDb">-∞</span>
+                  <span class="clip-led" id="clipOutLed" title="Output clip indicator (click to clear)"></span>
+                </span>
+                <span class="meter-caret">▾</span>
+              </button>
+              <div class="popover left" id="meterPop" ${openPop === "meters" ? "" : "hidden"} style="width:min(395px, calc(100vw - 32px))">
+                <div class="meter-pop-grid">
+                  <div class="meter-pop-head">
+                    <span class="label-xs">Stereo Gain-Staging Meters</span>
+                    <button type="button" class="btn" id="resetMeterPeaksBtn" style="padding:3px 9px;font-size:11px">Reset Peaks</button>
+                  </div>
+
+                  <div class="meter-pop-section">
+                    <div class="meter-pop-sec-head">
+                      <span class="meter-sec-title">INPUT <span class="meter-sec-sub">Post-Gain / Gate</span></span>
+                      <span class="meter-meta-val" id="mpInMax">Max -∞ dB</span>
+                    </div>
+                    <div class="cal-meter-row">
+                      <span class="cal-ch">L</span>
+                      <span class="cal-track"><span class="cal-fill" id="mpInL"></span><span class="cal-peak" id="mpInLPeak"></span></span>
+                      <span class="cal-db" id="mpInLDb">-∞</span>
+                      <span class="clip-led" id="mpInLClip" title="Input L clip"></span>
+                    </div>
+                    <div class="cal-meter-row">
+                      <span class="cal-ch">R</span>
+                      <span class="cal-track"><span class="cal-fill" id="mpInR"></span><span class="cal-peak" id="mpInRPeak"></span></span>
+                      <span class="cal-db" id="mpInRDb">-∞</span>
+                      <span class="clip-led" id="mpInRClip" title="Input R clip"></span>
+                    </div>
+                    ${renderCalRulerHtml()}
+                  </div>
+
+                  <div class="meter-pop-section">
+                    <div class="meter-pop-sec-head">
+                      <span class="meter-sec-title">OUTPUT <span class="meter-sec-sub">Master Stage</span></span>
+                      <span class="meter-meta-val" id="mpOutMax">Max -∞ dB</span>
+                    </div>
+                    <div class="cal-meter-row">
+                      <span class="cal-ch">L</span>
+                      <span class="cal-track"><span class="cal-fill" id="mpOutL"></span><span class="cal-peak" id="mpOutLPeak"></span></span>
+                      <span class="cal-db" id="mpOutLDb">-∞</span>
+                      <span class="clip-led" id="mpOutLClip" title="Output L clip"></span>
+                    </div>
+                    <div class="cal-meter-row">
+                      <span class="cal-ch">R</span>
+                      <span class="cal-track"><span class="cal-fill" id="mpOutR"></span><span class="cal-peak" id="mpOutRPeak"></span></span>
+                      <span class="cal-db" id="mpOutRDb">-∞</span>
+                      <span class="clip-led" id="mpOutRClip" title="Output R clip"></span>
+                    </div>
+                    ${renderCalRulerHtml()}
+                  </div>
+
+                  <div class="meter-pop-footer">
+                    <div class="meter-stat">
+                      <span class="label-xs">Net Gain</span>
+                      <span class="meter-stat-val" id="mpNetGain">—</span>
+                    </div>
+                    <div class="meter-stat">
+                      <span class="label-xs">Headroom</span>
+                      <span class="meter-stat-val" id="mpHeadroom">—</span>
+                    </div>
+                    <div class="meter-stat">
+                      <span class="label-xs">Noise Gate</span>
+                      <span class="meter-stat-val" id="mpGateState">—</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="pop-wrap">
               <button type="button" class="cpu-stat-btn ${openPop === "cpu" ? "active" : ""}" id="cpuStatBtn" title="Click for live per-slot DSP CPU breakdown">
                 <span id="cpuStat">${escapeHtml(lastCpuStatText)}</span> ▾
@@ -655,6 +980,9 @@ function render() {
   renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);
 
   wireHeaderEvents(s);
+  if (lastTelemetry) {
+    syncMetersDom(lastTelemetry, true);
+  }
 
   // Restore scroll positions synchronously, then release temporary height lock
   const nextChainScroll = document.getElementById("chainScroll");
@@ -722,6 +1050,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
   if (selected.kind === "in") {
     const inp = { ...rig.input };
+    const gatePct = dbToMeterPct(inp.gate_threshold_db);
+    const gateOutOfRange = inp.gate_threshold_db < -60;
     el.innerHTML = `
       <div class="ed-head">
         <div class="ed-title">
@@ -732,6 +1062,40 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <button type="button" class="btn ${inp.mono_to_stereo ? "primary" : ""}" id="inMonoBtn">Mono → Stereo: ${inp.mono_to_stereo ? "ON" : "OFF"}</button>
           <button type="button" class="btn on-btn ${inp.gate_enabled ? "is-on" : "is-off"}" id="inGateBtn">Gate: ${inp.gate_enabled ? "ON" : "OFF"}</button>
         </div>
+      </div>
+      <div class="io-meter-card">
+        <div class="io-meter-top">
+          <div class="io-meter-title">
+            <span class="label-xs">Input Level &amp; Gate Threshold</span>
+            <span class="io-status-pill ${inp.gate_enabled ? "closed" : "off"}" id="ioInGateBadge">${inp.gate_enabled ? "GATE CLOSED" : "GATE OFF"}</span>
+            <span class="io-marker-legend ${inp.gate_enabled ? "" : "dim"}" id="ioGateThreshLabel"><span class="legend-swatch amber"></span>Thresh ${inp.gate_threshold_db.toFixed(0)} dB</span>
+          </div>
+          <div class="io-meter-readouts">
+            <span class="io-readout">Peak <strong id="ioInPeakDb">-∞ dB</strong></span>
+            <span class="io-readout">Max <strong id="ioInMaxDb">-∞ dB</strong></span>
+            <button type="button" class="io-clip-pill" id="ioInClip" title="Input clip latched (click to clear)">CLIP</button>
+            <button type="button" class="btn" id="ioInResetBtn" style="padding:2px 8px;font-size:11px">Reset</button>
+          </div>
+        </div>
+        <div class="cal-meter-row lg">
+          <span class="cal-ch">L</span>
+          <span class="cal-track lg">
+            <span class="cal-fill" id="ioInL"></span>
+            <span class="cal-peak" id="ioInLPeak"></span>
+            <span class="cal-marker gate ${inp.gate_enabled ? "" : "dim"} ${gateOutOfRange ? "clamped" : ""}" id="ioGateMarkerL" style="left:${gatePct.toFixed(1)}%" title="Noise Gate Threshold"></span>
+          </span>
+          <span class="cal-db" id="ioInLDb">-∞</span>
+        </div>
+        <div class="cal-meter-row lg">
+          <span class="cal-ch">R</span>
+          <span class="cal-track lg">
+            <span class="cal-fill" id="ioInR"></span>
+            <span class="cal-peak" id="ioInRPeak"></span>
+            <span class="cal-marker gate ${inp.gate_enabled ? "" : "dim"} ${gateOutOfRange ? "clamped" : ""}" id="ioGateMarkerR" style="left:${gatePct.toFixed(1)}%" title="Noise Gate Threshold"></span>
+          </span>
+          <span class="cal-db" id="ioInRDb">-∞</span>
+        </div>
+        ${renderCalRulerHtml()}
       </div>
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="inKnobs"></div>
     `;
@@ -753,7 +1117,23 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       formatValue: (n) => `${(-90 + n * 80).toFixed(0)} dB`,
       parseValue: parseLinear(-90, -10),
       mode,
-      onChange: (n) => { inp.gate_threshold_db = -90 + n * 80; push(); },
+      onChange: (n) => {
+        inp.gate_threshold_db = -90 + n * 80;
+        const pct = dbToMeterPct(inp.gate_threshold_db).toFixed(1);
+        const clamped = inp.gate_threshold_db < -60;
+        for (const id of ["ioGateMarkerL", "ioGateMarkerR"]) {
+          const m = document.getElementById(id);
+          if (m) {
+            m.style.left = `${pct}%`;
+            m.classList.toggle("clamped", clamped);
+          }
+        }
+        const lbl = document.getElementById("ioGateThreshLabel");
+        if (lbl) {
+          lbl.innerHTML = `<span class="legend-swatch amber"></span>Thresh ${inp.gate_threshold_db.toFixed(0)} dB`;
+        }
+        push();
+      },
     }));
     grid.appendChild(createKnobControl({
       label: "Gate Release",
@@ -772,6 +1152,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       inp.gate_enabled = !inp.gate_enabled;
       apiPost("/api/io/input", inp);
     });
+    el.querySelector("#ioInClip")?.addEventListener("click", () => resetMeterPeaks());
+    el.querySelector("#ioInResetBtn")?.addEventListener("click", () => resetMeterPeaks());
     return;
   }
 
@@ -836,6 +1218,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
   if (selected.kind === "out") {
     const out = { ...rig.output };
+    const clipGuardPct = dbToMeterPct(SOFT_CLIP_GUARD_DB).toFixed(1);
     el.innerHTML = `
       <div class="ed-head">
         <div class="ed-title">
@@ -846,6 +1229,40 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <button type="button" class="btn ${rig.clear_spillover ? "warn-pill" : ""}" id="outSpilloverBtn" title="When Cut, switching into this rig flushes lingering reverb and delay tails from the previous rig">Prev Spillover: ${rig.clear_spillover ? "Cut" : "Keep"}</button>
           <button type="button" class="btn ${out.limiter_enabled ? "primary" : ""}" id="outLimBtn">Soft Clip Guard: ${out.limiter_enabled ? "ON" : "OFF"}</button>
         </div>
+      </div>
+      <div class="io-meter-card">
+        <div class="io-meter-top">
+          <div class="io-meter-title">
+            <span class="label-xs">Output Level &amp; Clip Guard</span>
+            <span class="io-status-pill" id="ioOutHeadroom">Headroom —</span>
+            <span class="io-marker-legend ${out.limiter_enabled ? "" : "dim"}"><span class="legend-swatch teal"></span>Soft Clip -0.7 dB ${out.limiter_enabled ? "" : "(OFF)"}</span>
+          </div>
+          <div class="io-meter-readouts">
+            <span class="io-readout">Peak <strong id="ioOutPeakDb">-∞ dB</strong></span>
+            <span class="io-readout">Max <strong id="ioOutMaxDb">-∞ dB</strong></span>
+            <button type="button" class="io-clip-pill" id="ioOutClip" title="Output clip latched (click to clear)">CLIP</button>
+            <button type="button" class="btn" id="ioOutResetBtn" style="padding:2px 8px;font-size:11px">Reset</button>
+          </div>
+        </div>
+        <div class="cal-meter-row lg">
+          <span class="cal-ch">L</span>
+          <span class="cal-track lg">
+            <span class="cal-fill" id="ioOutL"></span>
+            <span class="cal-peak" id="ioOutLPeak"></span>
+            <span class="cal-marker limiter ${out.limiter_enabled ? "active" : "dim"}" style="left:${clipGuardPct}%" title="Soft Clip Guard Knee (-0.7 dBFS)"></span>
+          </span>
+          <span class="cal-db" id="ioOutLDb">-∞</span>
+        </div>
+        <div class="cal-meter-row lg">
+          <span class="cal-ch">R</span>
+          <span class="cal-track lg">
+            <span class="cal-fill" id="ioOutR"></span>
+            <span class="cal-peak" id="ioOutRPeak"></span>
+            <span class="cal-marker limiter ${out.limiter_enabled ? "active" : "dim"}" style="left:${clipGuardPct}%" title="Soft Clip Guard Knee (-0.7 dBFS)"></span>
+          </span>
+          <span class="cal-db" id="ioOutRDb">-∞</span>
+        </div>
+        ${renderCalRulerHtml()}
       </div>
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="outKnobs"></div>
     `;
@@ -876,6 +1293,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       out.limiter_enabled = !out.limiter_enabled;
       apiPost("/api/io/output", out);
     });
+    el.querySelector("#ioOutClip")?.addEventListener("click", () => resetMeterPeaks());
+    el.querySelector("#ioOutResetBtn")?.addEventListener("click", () => resetMeterPeaks());
     return;
   }
 
@@ -1353,6 +1772,29 @@ function wireHeaderEvents(s: FullStateDto) {
     setOpenPop(openPop === name ? null : name);
     render();
   };
+
+  document.getElementById("metersPopBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePop("meters");
+  });
+  for (const ledId of ["clipInLed", "clipOutLed"]) {
+    document.getElementById(ledId)?.addEventListener("click", (e) => {
+      if (meterState.in.clipped || meterState.out.clipped) {
+        e.stopPropagation();
+        resetMeterPeaks();
+      }
+    });
+  }
+  document.getElementById("resetMeterPeaksBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    resetMeterPeaks();
+  });
+  for (const id of ["mpInLClip", "mpInRClip", "mpOutLClip", "mpOutRClip"]) {
+    document.getElementById(id)?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      resetMeterPeaks();
+    });
+  }
 
   document.getElementById("cpuStatBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
