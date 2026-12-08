@@ -43,7 +43,23 @@ const meterState = {
   inR: makeMeterChannel(),
   outL: makeMeterChannel(),
   outR: makeMeterChannel(),
+  slotIn: makeMeterChannel(),
+  slotOut: makeMeterChannel(),
 };
+let lastMeterSlotIdx = -1;
+
+function resetSlotMeterPeaks() {
+  for (const ch of [meterState.slotIn, meterState.slotOut]) {
+    ch.holdDb = -96;
+    ch.holdUntil = 0;
+    ch.maxDb = -96;
+    ch.clipped = false;
+  }
+  lastMeterTextUpdateMs = 0;
+  if (lastTelemetry) {
+    syncMetersDom(lastTelemetry, true);
+  }
+}
 
 function updateMeterChannel(ch: MeterChannelState, peakDb: number, now: number) {
   const safePeak = Number.isFinite(peakDb) ? peakDb : -96;
@@ -226,6 +242,28 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
     updateMeterChannel(meterState.outR, outRPeak, now);
   }
 
+  // Per-slot mini IN/OUT meters inside the block editor header
+  let slotMeter: { in_rms_db: number; in_peak_db: number; out_rms_db: number; out_peak_db: number } | null = null;
+  if (selected.kind === "slot") {
+    if (selected.slot !== lastMeterSlotIdx) {
+      lastMeterSlotIdx = selected.slot;
+      meterState.slotIn = makeMeterChannel();
+      meterState.slotOut = makeMeterChannel();
+    }
+    const sm = t.slot_meters?.[selected.slot];
+    if (sm) {
+      slotMeter = sm;
+      if (!forceText) {
+        updateMeterChannel(meterState.slotIn, sm.in_peak_db, now);
+        updateMeterChannel(meterState.slotOut, sm.out_peak_db, now);
+      }
+      paintBarAndPeak("slotMeterIn", "slotMeterInPeak", sm.in_rms_db, meterState.slotIn.holdDb);
+      paintBarAndPeak("slotMeterOut", "slotMeterOutPeak", sm.out_rms_db, meterState.slotOut.holdDb);
+      document.getElementById("slotClipInLed")?.classList.toggle("lit", meterState.slotIn.clipped);
+      document.getElementById("slotClipOutLed")?.classList.toggle("lit", meterState.slotOut.clipped);
+    }
+  }
+
   // Option 1: Toolbar strip + thin lines inside IN/OUT chain buttons
   paintBarAndPeak("meterIn", "meterInPeak", t.input_rms_db, meterState.in.holdDb);
   paintBarAndPeak("meterOut", "meterOutPeak", t.output_rms_db, meterState.out.holdDb);
@@ -340,6 +378,31 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
       if (hrEl) {
         hrEl.textContent = headroomDb === null ? "Headroom —" : `Headroom ${headroomDb.toFixed(1)} dB`;
         hrEl.className = `io-status-pill ${headroomClass}`;
+      }
+    } else if (selected.kind === "slot" && slotMeter) {
+      const sInEl = document.getElementById("slotMeterInDb");
+      if (sInEl) {
+        sInEl.textContent = formatDbShort(meterState.slotIn.holdDb);
+        sInEl.classList.toggle("hot", meterState.slotIn.holdDb >= -12 && !meterState.slotIn.clipped);
+        sInEl.classList.toggle("clip", meterState.slotIn.clipped);
+      }
+      const sOutEl = document.getElementById("slotMeterOutDb");
+      if (sOutEl) {
+        sOutEl.textContent = formatDbShort(meterState.slotOut.holdDb);
+        sOutEl.classList.toggle("hot", meterState.slotOut.holdDb >= -12 && !meterState.slotOut.clipped);
+        sOutEl.classList.toggle("clip", meterState.slotOut.clipped);
+      }
+      const deltaEl = document.getElementById("slotMeterDelta");
+      if (deltaEl) {
+        if (slotMeter.in_rms_db > -55 && slotMeter.out_rms_db > -55) {
+          const d = slotMeter.out_rms_db - slotMeter.in_rms_db;
+          deltaEl.textContent = `${d >= 0 ? "+" : ""}${d.toFixed(1)}`;
+          deltaEl.classList.toggle("boost", d >= 1.5);
+          deltaEl.classList.toggle("cut", d <= -1.5);
+        } else {
+          deltaEl.textContent = "→";
+          deltaEl.classList.remove("boost", "cut");
+        }
       }
     }
   }
@@ -1377,6 +1440,27 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[block.category]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
         </div>
       </div>
+      <button type="button" class="slot-meter-strip" id="slotMeterStrip" title="Slot ${slot + 1} Pre/Post Level (IN → OUT) · Click to reset peak hold &amp; clip LEDs">
+        <span class="meter-bar-wrap">
+          <span class="meter-tag">IN</span>
+          <span class="meter-track sm">
+            <span class="meter-fill" id="slotMeterIn"></span>
+            <span class="meter-peak" id="slotMeterInPeak"></span>
+          </span>
+          <span class="meter-db" id="slotMeterInDb">-∞</span>
+          <span class="clip-led" id="slotClipInLed"></span>
+        </span>
+        <span class="slot-meter-delta" id="slotMeterDelta">→</span>
+        <span class="meter-bar-wrap">
+          <span class="meter-tag">OUT</span>
+          <span class="meter-track sm">
+            <span class="meter-fill" id="slotMeterOut"></span>
+            <span class="meter-peak" id="slotMeterOutPeak"></span>
+          </span>
+          <span class="meter-db" id="slotMeterOutDb">-∞</span>
+          <span class="clip-led" id="slotClipOutLed"></span>
+        </span>
+      </button>
       <div class="ed-actions">
         ${
           inSplit
@@ -1691,6 +1775,10 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane, s.config.recent_plugins || []));
   el.querySelector("#removeBlockBtn")?.addEventListener("click", () => apiPost("/api/chain/slot/remove", { slot }));
   el.querySelector("#deleteSlotBtn")?.addEventListener("click", () => deleteSlot(slot));
+  el.querySelector("#slotMeterStrip")?.addEventListener("click", () => {
+    resetSlotMeterPeaks();
+  });
+
   el.querySelector("#toggleSlotBtn")?.addEventListener("click", () => {
     const nextEnabled = !block.enabled;
     block.enabled = nextEnabled;

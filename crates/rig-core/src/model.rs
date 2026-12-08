@@ -829,6 +829,15 @@ impl Default for AppConfig {
     }
 }
 
+/// Per-slot input/output metering snapshot in dBFS for gain-staging inside the block editor.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SlotMeterLevel {
+    pub in_rms_db: f32,
+    pub in_peak_db: f32,
+    pub out_rms_db: f32,
+    pub out_peak_db: f32,
+}
+
 /// Live audio telemetry streamed to UI clients at ~30 fps.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetryFrame {
@@ -872,6 +881,9 @@ pub struct TelemetryFrame {
     /// Optional per-slot DSP CPU utilization (% of audio buffer budget) streamed while CPU profiler is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_cpu_pct: Option<Vec<f32>>,
+    /// Per-slot pre/post RMS and peak levels in dBFS for gain-staging.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_meters: Vec<SlotMeterLevel>,
 }
 
 fn default_neg_inf_db() -> f32 {

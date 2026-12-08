@@ -149,6 +149,10 @@ pub struct SharedTelemetry {
     spectrum_ring: Box<[AtomicU32]>,
     slot_cpu_enabled: AtomicBool,
     slot_cpu_pct: Box<[AtomicU32]>,
+    slot_in_rms: Box<[AtomicU32]>,
+    slot_in_peak: Box<[AtomicU32]>,
+    slot_out_rms: Box<[AtomicU32]>,
+    slot_out_peak: Box<[AtomicU32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,8 +189,16 @@ impl Default for SharedTelemetry {
             tuner_ring.push(AtomicU32::new(0));
         }
         let mut slot_cpu = Vec::with_capacity(MAX_SLOTS);
+        let mut slot_in_rms = Vec::with_capacity(MAX_SLOTS);
+        let mut slot_in_peak = Vec::with_capacity(MAX_SLOTS);
+        let mut slot_out_rms = Vec::with_capacity(MAX_SLOTS);
+        let mut slot_out_peak = Vec::with_capacity(MAX_SLOTS);
         for _ in 0..MAX_SLOTS {
             slot_cpu.push(AtomicU32::new(0.0_f32.to_bits()));
+            slot_in_rms.push(AtomicU32::new((-96.0_f32).to_bits()));
+            slot_in_peak.push(AtomicU32::new((-96.0_f32).to_bits()));
+            slot_out_rms.push(AtomicU32::new((-96.0_f32).to_bits()));
+            slot_out_peak.push(AtomicU32::new((-96.0_f32).to_bits()));
         }
         Self {
             in_rms: AtomicU32::new((-96.0_f32).to_bits()),
@@ -216,6 +228,10 @@ impl Default for SharedTelemetry {
             spectrum_ring: ring.into_boxed_slice(),
             slot_cpu_enabled: AtomicBool::new(false),
             slot_cpu_pct: slot_cpu.into_boxed_slice(),
+            slot_in_rms: slot_in_rms.into_boxed_slice(),
+            slot_in_peak: slot_in_peak.into_boxed_slice(),
+            slot_out_rms: slot_out_rms.into_boxed_slice(),
+            slot_out_peak: slot_out_peak.into_boxed_slice(),
         }
     }
 }
@@ -284,6 +300,40 @@ impl SharedTelemetry {
         let len = count.min(self.slot_cpu_pct.len());
         (0..len)
             .map(|i| f32::from_bits(self.slot_cpu_pct[i].load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn store_slot_meters(
+        &self,
+        slot: usize,
+        in_rms: f32,
+        in_peak: f32,
+        out_rms: f32,
+        out_peak: f32,
+        attack_alpha: f32,
+        release_alpha: f32,
+        decay_db: f32,
+    ) {
+        if slot < self.slot_in_rms.len() {
+            Self::store_rms_smooth(&self.slot_in_rms[slot], in_rms, attack_alpha, release_alpha);
+            Self::store_peak_decay(&self.slot_in_peak[slot], in_peak, decay_db);
+            Self::store_rms_smooth(&self.slot_out_rms[slot], out_rms, attack_alpha, release_alpha);
+            Self::store_peak_decay(&self.slot_out_peak[slot], out_peak, decay_db);
+        }
+    }
+
+    pub fn slot_meters_snapshot(&self, count: usize) -> Vec<rig_core::SlotMeterLevel> {
+        let len = count.min(self.slot_in_rms.len());
+        let round1 = |v: f32| (v * 10.0).round() * 0.1;
+        (0..len)
+            .map(|i| rig_core::SlotMeterLevel {
+                in_rms_db: round1(f32::from_bits(self.slot_in_rms[i].load(Ordering::Relaxed))),
+                in_peak_db: round1(f32::from_bits(self.slot_in_peak[i].load(Ordering::Relaxed))),
+                out_rms_db: round1(f32::from_bits(self.slot_out_rms[i].load(Ordering::Relaxed))),
+                out_peak_db: round1(f32::from_bits(self.slot_out_peak[i].load(Ordering::Relaxed))),
+            })
             .collect()
     }
 
@@ -827,6 +877,9 @@ impl DspGraph {
         let num_slots = self.active_slots.min(self.slots.len());
         let profile_slots = self.telemetry.is_slot_cpu_enabled();
         let budget_sec_for_slots = n as f32 / self.sample_rate;
+        let slot_decay_db = (45.0 * budget_sec_for_slots).clamp(0.02, 4.0);
+        let slot_atk_alpha = (1.0 - (-budget_sec_for_slots / 0.004).exp()).clamp(0.15, 1.0);
+        let slot_rel_alpha = (1.0 - (-budget_sec_for_slots / 0.065).exp()).clamp(0.01, 0.85);
         let mut in_split = false;
 
         for slot in 0..num_slots {
@@ -834,6 +887,19 @@ impl DspGraph {
             let role = self.slots[slot].role;
             let enabled = self.slots[slot].enabled;
             let lane = self.slots[slot].lane;
+
+            let (slot_in_rms, slot_in_pk) = match role {
+                SlotRole::Split => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
+                SlotRole::Mix if in_split => {
+                    let (ar, ap) = measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]);
+                    let (br, bp) = measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n]);
+                    (ar.max(br), ap.max(bp))
+                }
+                SlotRole::Normal if in_split && lane == 1 => {
+                    measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n])
+                }
+                _ => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
+            };
 
             match role {
                 SlotRole::Split => {
@@ -921,6 +987,29 @@ impl DspGraph {
                     }
                 }
             }
+
+            let (slot_out_rms, slot_out_pk) = match role {
+                SlotRole::Split if in_split => {
+                    let (ar, ap) = measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]);
+                    let (br, bp) = measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n]);
+                    (ar.max(br), ap.max(bp))
+                }
+                SlotRole::Normal if in_split && lane == 1 => {
+                    measure_stereo_rms_peak(&self.b_l[..n], &self.b_r[..n])
+                }
+                _ => measure_stereo_rms_peak(&self.a_l[..n], &self.a_r[..n]),
+            };
+            self.telemetry.store_slot_meters(
+                slot,
+                slot_in_rms,
+                slot_in_pk,
+                slot_out_rms,
+                slot_out_pk,
+                slot_atk_alpha,
+                slot_rel_alpha,
+                slot_decay_db,
+            );
+
             if let Some(st0) = slot_t0 {
                 let pct = (st0.elapsed().as_secs_f32() / budget_sec_for_slots * 100.0).clamp(0.0, 200.0);
                 self.telemetry.store_slot_cpu(slot, pct);
@@ -1079,6 +1168,30 @@ impl DspGraph {
         self.b_l = b_l;
         self.b_r = b_r;
     }
+}
+
+#[inline]
+fn measure_stereo_rms_peak(l: &[f32], r: &[f32]) -> (f32, f32) {
+    let n = l.len().min(r.len());
+    if n == 0 {
+        return (-96.0, -96.0);
+    }
+    let mut sq_l = 0.0_f32;
+    let mut sq_r = 0.0_f32;
+    let mut pk = 0.0_f32;
+    for i in 0..n {
+        let sl = l[i];
+        let sr = r[i];
+        sq_l += sl * sl;
+        sq_r += sr * sr;
+        let m = sl.abs().max(sr.abs());
+        if m > pk {
+            pk = m;
+        }
+    }
+    let inv_n = 1.0 / n as f32;
+    let rms = ((sq_l.max(sq_r)) * inv_n).sqrt();
+    (lin_to_db(rms), lin_to_db(pk))
 }
 
 #[inline]
@@ -1458,5 +1571,53 @@ mod tests {
             snap.in_l_peak_db,
             after.in_l_peak_db
         );
+    }
+
+    #[test]
+    fn test_per_slot_in_out_meters() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(32);
+        let tel = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, tel.clone());
+        tx.push(DspCommand::SetInput(InputConfig {
+            gate_enabled: false,
+            mono_to_stereo: false,
+            gain_db: 0.0,
+            ..InputConfig::default()
+        }))
+        .unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig {
+            limiter_enabled: false,
+            level_db: 0.0,
+            pan: 0.0,
+        }))
+        .unwrap();
+        tx.push(DspCommand::SetSlotCount(1)).unwrap();
+        // Clean boost with +6 dB slot strip level trim so out > in predictably
+        let boost = Arc::new(Mutex::new(create_builtin("builtin:boost", 48000.0).unwrap()));
+        tx.push(DspCommand::SetSlotProcessor {
+            slot: 0,
+            processor: Some(boost),
+            role: SlotRole::Normal,
+            lane: 0,
+            enabled: true,
+            strip: SlotStrip { level_db: 6.0, ..SlotStrip::default() },
+            routing_params: [0.0; 5],
+        })
+        .unwrap();
+
+        let mut sig = vec![0.0_f32; 256];
+        for i in 0..256 {
+            sig[i] = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin() * 0.1;
+        }
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+        for _ in 0..20 {
+            graph.process(&sig, &sig, &mut out_l, &mut out_r);
+        }
+        let meters = tel.slot_meters_snapshot(1);
+        assert_eq!(meters.len(), 1);
+        let m = meters[0];
+        assert!((m.in_peak_db - (-20.0)).abs() < 0.5, "expected slot in peak ~ -20 dB, got {}", m.in_peak_db);
+        assert!(m.out_peak_db > m.in_peak_db + 4.0, "expected boosted slot out > in, got in={} out={}", m.in_peak_db, m.out_peak_db);
     }
 }

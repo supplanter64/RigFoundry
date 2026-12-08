@@ -207,6 +207,7 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   position: relative; width: 84px; height: 8px; border-radius: 99px;
   background: #0b0c0e; overflow: hidden; border: 1px solid var(--line);
 }
+.meter-track.sm { width: 58px; height: 7px; }
 .meter-fill {
   display: block; height: 100%; width: 100%;
   background: var(--meter-grad);
@@ -601,6 +602,19 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .ed-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .ed-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; min-width: 0; }
 .ed-actions .select-field { max-width: min(220px, 100%); min-width: 0; }
+.slot-meter-strip {
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px 8px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px;
+  color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+.slot-meter-strip:hover { border-color: var(--btn-line); background: var(--btn); }
+.slot-meter-delta {
+  display: inline-block; min-width: 30px; text-align: center; font-size: 10px; font-weight: 700;
+  color: var(--muted); font-variant-numeric: tabular-nums; opacity: .85;
+}
+.slot-meter-delta.boost { color: #facc15; opacity: 1; }
+.slot-meter-delta.cut { color: #38bdf8; opacity: 1; }
 
 .on-btn {
   min-width: 82px; justify-content: center; font-weight: 700; border-radius: 999px;

@@ -562,12 +562,13 @@ impl RigEngine {
         } else {
             None
         };
+        let slot_count = self.active_rig.lock().slots.len();
         let slot_cpu_pct = if self.cpu_profiler_active.load(Ordering::Relaxed) {
-            let n = self.active_rig.lock().slots.len();
-            Some(handle.telemetry.slot_cpu_snapshot(n))
+            Some(handle.telemetry.slot_cpu_snapshot(slot_count))
         } else {
             None
         };
+        let slot_meters = handle.telemetry.slot_meters_snapshot(slot_count);
         let tuner = if self.tuner_active.load(Ordering::Relaxed) {
             let mut raw = [0.0_f32; TUNER_WINDOW_SIZE];
             handle.telemetry.copy_latest_tuner_samples(&mut raw);
@@ -601,6 +602,7 @@ impl RigEngine {
             tuner,
             spectrum_db,
             slot_cpu_pct,
+            slot_meters,
         }
     }
 

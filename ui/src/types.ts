@@ -290,6 +290,13 @@ export interface TunerReading {
   confidence: number;
 }
 
+export interface SlotMeterLevel {
+  in_rms_db: number;
+  in_peak_db: number;
+  out_rms_db: number;
+  out_peak_db: number;
+}
+
 export interface TelemetryFrame {
   input_rms_db: number;
   input_peak_db: number;
@@ -316,6 +323,7 @@ export interface TelemetryFrame {
   tuner: TunerReading;
   spectrum_db?: number[];
   slot_cpu_pct?: number[];
+  slot_meters?: SlotMeterLevel[];
 }
 
 export type TestGuitarStyle = "rock" | "country" | "fingerstyle" | "swells" | "slide" | "custom_wav";
