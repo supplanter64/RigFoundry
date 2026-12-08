@@ -182,11 +182,16 @@ function dbToMeterPct(db: number): number {
   return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
 }
 
-function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: number) {
+function paintMeterFill(fillId: string, rmsDb: number) {
   const fill = document.getElementById(fillId);
   if (fill) {
-    fill.style.width = `${dbToMeterPct(rmsDb).toFixed(1)}%`;
+    const rightInset = (100 - dbToMeterPct(rmsDb)).toFixed(1);
+    fill.style.clipPath = `inset(0 ${rightInset}% 0 0)`;
   }
+}
+
+function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: number) {
+  paintMeterFill(fillId, rmsDb);
   const peak = document.getElementById(peakId);
   if (peak) {
     const pct = dbToMeterPct(holdDb);
@@ -195,7 +200,7 @@ function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: 
     } else {
       peak.style.opacity = "1";
       peak.style.left = `calc(${pct.toFixed(1)}% - 1.5px)`;
-      peak.classList.toggle("hot", holdDb >= -6 && holdDb < CLIP_THRESHOLD_DB);
+      peak.classList.toggle("hot", holdDb >= -12 && holdDb < CLIP_THRESHOLD_DB);
       peak.classList.toggle("clip", holdDb >= CLIP_THRESHOLD_DB);
     }
   }
@@ -221,9 +226,11 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
     updateMeterChannel(meterState.outR, outRPeak, now);
   }
 
-  // Option 1: Toolbar strip (bars + peak-hold ticks + clip LEDs at full frame rate)
+  // Option 1: Toolbar strip + thin lines inside IN/OUT chain buttons
   paintBarAndPeak("meterIn", "meterInPeak", t.input_rms_db, meterState.in.holdDb);
   paintBarAndPeak("meterOut", "meterOutPeak", t.output_rms_db, meterState.out.holdDb);
+  paintMeterFill("chainInMeter", t.input_rms_db);
+  paintMeterFill("chainOutMeter", t.output_rms_db);
   document.getElementById("clipInLed")?.classList.toggle("lit", meterState.in.clipped);
   document.getElementById("clipOutLed")?.classList.toggle("lit", meterState.out.clipped);
   const gateLed = document.getElementById("gateLed");
@@ -264,13 +271,13 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
     const inDbEl = document.getElementById("meterInDb");
     if (inDbEl) {
       inDbEl.textContent = formatDbShort(meterState.in.holdDb);
-      inDbEl.classList.toggle("hot", meterState.in.holdDb >= -6 && !meterState.in.clipped);
+      inDbEl.classList.toggle("hot", meterState.in.holdDb >= -12 && !meterState.in.clipped);
       inDbEl.classList.toggle("clip", meterState.in.clipped);
     }
     const outDbEl = document.getElementById("meterOutDb");
     if (outDbEl) {
       outDbEl.textContent = formatDbShort(meterState.out.holdDb);
-      outDbEl.classList.toggle("hot", meterState.out.holdDb >= -6 && !meterState.out.clipped);
+      outDbEl.classList.toggle("hot", meterState.out.holdDb >= -12 && !meterState.out.clipped);
       outDbEl.classList.toggle("clip", meterState.out.clipped);
     }
 

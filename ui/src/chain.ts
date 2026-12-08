@@ -216,7 +216,7 @@ export function renderSignalChain(
   stage.innerHTML = `<svg class="chain-wires" viewBox="0 0 ${totalWidth} ${height}">${wires}</svg>`;
 
   // IN node
-  stage.appendChild(makeIoNode("IN", inX, yMain, selected.kind === "in", () => cb.onSelect({ kind: "in" })));
+  stage.appendChild(makeIoNode("IN", inX, yMain, selected.kind === "in", "chainInMeter", () => cb.onSelect({ kind: "in" })));
 
   // Placed slot nodes
   for (const node of placed) {
@@ -507,7 +507,7 @@ export function renderSignalChain(
   }
 
   // OUT node
-  stage.appendChild(makeIoNode("OUT", outX, yMain, selected.kind === "out", () => cb.onSelect({ kind: "out" })));
+  stage.appendChild(makeIoNode("OUT", outX, yMain, selected.kind === "out", "chainOutMeter", () => cb.onSelect({ kind: "out" })));
 
   container.appendChild(stage);
   if (scrollParent) {
@@ -515,13 +515,20 @@ export function renderSignalChain(
   }
 }
 
-function makeIoNode(label: string, xPx: number, y: number, selected: boolean, onClick: () => void): HTMLElement {
+function makeIoNode(
+  label: string,
+  xPx: number,
+  y: number,
+  selected: boolean,
+  meterId: string,
+  onClick: () => void,
+): HTMLElement {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = `c-node c-io${selected ? " selected" : ""}`;
   btn.style.left = `${xPx}px`;
   btn.style.top = `${y}px`;
-  btn.textContent = label;
+  btn.innerHTML = `<span class="c-io-lbl">${label}</span><span class="c-io-meter"><span class="c-io-meter-fill" id="${meterId}"></span></span>`;
   btn.addEventListener("click", onClick);
   return btn;
 }
