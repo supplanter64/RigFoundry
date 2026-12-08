@@ -52,6 +52,7 @@ pub struct AudioEngineHandle {
     sample_rate: AtomicU32,
     buffer_size: AtomicU32,
     running: AtomicBool,
+    faulted: AtomicBool,
     test_tone: AtomicBool,
     test_style: AtomicU8,
     custom_wav: Mutex<Option<Arc<CustomWavClip>>>,
@@ -78,6 +79,15 @@ impl AudioEngineHandle {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn is_faulted(&self) -> bool {
+        self.faulted.load(Ordering::Acquire)
+    }
+
+    pub fn mark_faulted(&self) {
+        self.faulted.store(true, Ordering::Release);
+        self.running.store(false, Ordering::Relaxed);
     }
 
     pub fn set_test_tone(&self, enabled: bool) {
@@ -232,9 +242,22 @@ impl AudioEngine {
             .spawn(move || {
                 match start_streams_on_current_thread(cfg) {
                     Ok((handle, _in_s, _out_s)) => {
+                        let handle_watch = handle.clone();
                         let _ = init_tx.send(Ok(handle));
-                        // Hold !Send cpal::Stream instances alive on this thread until dropped.
-                        let _ = stop_rx.recv();
+                        // Hold !Send cpal::Stream instances alive until stopped or faulted
+                        // (e.g. Linux ALSA/PipeWire POLLERR after device reset/suspend).
+                        loop {
+                            match stop_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    if handle_watch.is_faulted() {
+                                        warn!("Audio host thread detected stream fault; releasing audio streams for recovery");
+                                        handle_watch.running.store(false, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         let _ = init_tx.send(Err(e));
@@ -277,6 +300,7 @@ impl AudioEngine {
             sample_rate: AtomicU32::new(sample_rate),
             buffer_size: AtomicU32::new(buffer_size),
             running: AtomicBool::new(false),
+            faulted: AtomicBool::new(false),
             test_tone: AtomicBool::new(false),
             test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
             custom_wav: Mutex::new(None),
@@ -348,6 +372,7 @@ fn start_streams_on_current_thread(
         sample_rate: AtomicU32::new(sample_rate),
         buffer_size: AtomicU32::new(buffer_size),
         running: AtomicBool::new(false),
+        faulted: AtomicBool::new(false),
         test_tone: AtomicBool::new(false),
         test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
         custom_wav: Mutex::new(None),
@@ -370,6 +395,7 @@ fn start_streams_on_current_thread(
             in_prod_l,
             in_prod_r,
             in_chunk_frames.clone(),
+            handle.clone(),
         )
     } else {
         None
@@ -625,6 +651,7 @@ fn build_typed_output_stream<T>(
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
+    let err_handle = state.h_cb.clone();
     dev.build_output_stream(
         cfg,
         move |data: &mut [T], _| {
@@ -644,9 +671,7 @@ where
                 }
             }
         },
-        move |err| {
-            error!("Audio output stream error: {}", err);
-        },
+        make_stream_error_handler("output", err_handle),
         None,
     )
 }
@@ -659,6 +684,7 @@ fn open_best_input_stream(
     prod_l: Producer<f32>,
     prod_r: Producer<f32>,
     in_chunk_frames: Arc<AtomicUsize>,
+    handle: Arc<AudioEngineHandle>,
 ) -> Option<Stream> {
     let dev_name = dev.name().unwrap_or_else(|_| "Unknown Input".into());
     let default_cfg = match dev.default_input_config() {
@@ -741,7 +767,7 @@ fn open_best_input_stream(
                         let _ = pr.push(frame[ch_r]);
                     }
                 },
-                |err| error!("Audio input stream error: {}", err),
+                make_stream_error_handler("input", handle.clone()),
                 None,
             )
         }
@@ -764,7 +790,7 @@ fn open_best_input_stream(
                         let _ = pr.push(frame[ch_r].to_sample::<f32>());
                     }
                 },
-                |err| error!("Audio input stream error: {}", err),
+                make_stream_error_handler("input", handle.clone()),
                 None,
             )
         }
@@ -787,7 +813,7 @@ fn open_best_input_stream(
                         let _ = pr.push(frame[ch_r].to_sample::<f32>());
                     }
                 },
-                |err| error!("Audio input stream error: {}", err),
+                make_stream_error_handler("input", handle.clone()),
                 None,
             )
         }
@@ -810,7 +836,7 @@ fn open_best_input_stream(
                         let _ = pr.push(frame[ch_r].to_sample::<f32>());
                     }
                 },
-                |err| error!("Audio input stream error: {}", err),
+                make_stream_error_handler("input", handle.clone()),
                 None,
             )
         }
@@ -840,6 +866,84 @@ fn open_best_input_stream(
         }
     }
 }
+
+/// Builds a rate-limited, spin-safe `cpal` stream error callback.
+/// On Linux ALSA/PipeWire, `alsa::poll()` can loop forever returning `POLLERR` every few microseconds
+/// after a graph reset or device suspend; this handler immediately drops RT priority, throttles
+/// logging, sleeps to break the busy-spin, and flags the host thread to tear down and recover.
+fn make_stream_error_handler(
+    role: &'static str,
+    handle: Arc<AudioEngineHandle>,
+) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    let mut burst_count: u32 = 0;
+    let mut window_start = std::time::Instant::now();
+    let mut last_log: Option<std::time::Instant> = None;
+    let mut demoted = false;
+
+    move |err: cpal::StreamError| {
+        let now = std::time::Instant::now();
+        if now.duration_since(window_start) > std::time::Duration::from_secs(2) {
+            burst_count = 0;
+            window_start = now;
+        }
+        burst_count = burst_count.saturating_add(1);
+
+        let should_log = last_log
+            .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(5))
+            .unwrap_or(true);
+        if should_log {
+            last_log = Some(now);
+            error!("Audio {} stream error (burst={}): {}", role, burst_count, err);
+        }
+
+        let msg = err.to_string();
+        let fatal = matches!(err, cpal::StreamError::DeviceNotAvailable)
+            || msg.contains("POLLERR")
+            || msg.contains("POLLNVAL")
+            || msg.contains("POLLHUP")
+            || burst_count >= 5;
+
+        if fatal {
+            if !demoted {
+                demoted = true;
+                demote_audio_thread_normal();
+            }
+            if !handle.is_faulted() {
+                warn!(
+                    "Audio {} stream faulted ({}); flagging host thread for automatic recovery",
+                    role, err
+                );
+                handle.mark_faulted();
+            }
+            // Break tight ALSA POLLERR spin loops while the host thread drops the stream.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn demote_audio_thread_normal() {
+    #[repr(C)]
+    struct SchedParam {
+        sched_priority: std::ffi::c_int,
+    }
+    const SCHED_OTHER: std::ffi::c_int = 0;
+    extern "C" {
+        fn pthread_self() -> std::ffi::c_ulong;
+        fn pthread_setschedparam(
+            thread: std::ffi::c_ulong,
+            policy: std::ffi::c_int,
+            param: *const SchedParam,
+        ) -> std::ffi::c_int;
+    }
+    let param = SchedParam { sched_priority: 0 };
+    unsafe {
+        let _ = pthread_setschedparam(pthread_self(), SCHED_OTHER, &param);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn demote_audio_thread_normal() {}
 
 #[cfg(target_os = "linux")]
 fn promote_audio_thread_rt(role: &str, priority: i32) {

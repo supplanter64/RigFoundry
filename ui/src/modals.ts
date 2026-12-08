@@ -8,6 +8,8 @@ import {
   getPlugins,
   getState,
   pickFolder,
+  restartAudioEngine,
+  restartRigBuilder,
   removeLibraryDir,
   renameDiFile,
   rescanPlugins,
@@ -572,7 +574,9 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" id="audRefresh">↻ Refresh Devices</button>
+            <button type="button" class="btn" id="audRestart" title="Tear down and re-open audio streams">↻ Restart Audio</button>
             <button type="button" class="btn danger" id="audStop">Stop Audio</button>
+            <button type="button" class="btn danger" id="audRestartApp" title="Restart the RigBuilder server/app process">⟳ Restart App</button>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" data-cancel>Cancel</button>
@@ -583,9 +587,23 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
 
       body.querySelector("[data-cancel]")?.addEventListener("click", close);
       body.querySelector("#audRefresh")?.addEventListener("click", () => loadDevices(true));
+      body.querySelector("#audRestart")?.addEventListener("click", async () => {
+        showToast("Restarting audio engine…", true);
+        await restartAudioEngine();
+        close();
+      });
       body.querySelector("#audStop")?.addEventListener("click", async () => {
         await apiPost("/api/audio/stop");
         close();
+      });
+      body.querySelector("#audRestartApp")?.addEventListener("click", () => {
+        close();
+        openConfirmModal(
+          "Restart RigBuilder",
+          "Restart the RigBuilder server/app cleanly? Audio will pause briefly while it reconnects.",
+          { confirmText: "Restart", danger: true },
+          () => restartRigBuilder(),
+        );
       });
       body.querySelector("#audApply")?.addEventListener("click", async () => {
         const input_device = (body.querySelector("#audIn") as HTMLSelectElement).value || null;

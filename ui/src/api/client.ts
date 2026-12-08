@@ -107,6 +107,34 @@ export const renameDiFile = (path: string, name: string) =>
 export const deleteDiFile = (path: string) =>
   apiPost<{ ok: boolean; name: string }>("/api/audio/di-files/delete", { path });
 
+export const restartAudioEngine = () =>
+  apiPost<{ ok: boolean }>("/api/audio/restart", {});
+
+export async function restartRigBuilder(): Promise<void> {
+  showToast("Restarting RigBuilder…", true);
+  try {
+    await apiPost<{ ok: boolean; restarting: boolean }>("/api/system/restart", {});
+  } catch {
+    // Process may exit right as response closes — continue polling for reconnect
+  }
+  const deadline = Date.now() + 20_000;
+  // Wait briefly for the old process to exit before polling the new instance
+  await new Promise((r) => window.setTimeout(r, 1100));
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${BASE}/api/state`, { cache: "no-store" });
+      if (res.ok) {
+        window.location.reload();
+        return;
+      }
+    } catch {
+      // Still restarting
+    }
+    await new Promise((r) => window.setTimeout(r, 600));
+  }
+  showToast("RigBuilder is still restarting — click Retry or reload", false);
+}
+
 export async function uploadTestWav(file: File, play = true): Promise<{ ok: boolean; path: string }> {
   const qs = new URLSearchParams({ name: file.name, play: play ? "true" : "false" });
   const res = await fetch(`${BASE}/api/audio/test-wav-upload?${qs.toString()}`, {

@@ -99,7 +99,9 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/history/compare", post(toggle_compare))
         .route("/api/audio/devices", get(get_audio_devices))
         .route("/api/audio/config", post(set_audio_config))
+        .route("/api/audio/restart", post(restart_audio))
         .route("/api/audio/stop", post(stop_audio))
+        .route("/api/system/restart", post(restart_system))
         .route("/api/audio/tuner", post(set_tuner))
         .route("/api/audio/spectrum", post(set_spectrum))
         .route("/api/audio/cpu-profiler", post(set_cpu_profiler))
@@ -167,6 +169,17 @@ pub async fn serve_with_listener(
             tick.tick().await;
             rec_eng.drain_di_recording();
             rec_eng.poll_expression_auto_engage();
+        }
+    });
+
+    // Watchdog: automatically recover if the OS audio backend faults (e.g. Linux PipeWire/ALSA POLLERR).
+    let watch_eng = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let eng_blocking = watch_eng.clone();
+            let _ = tokio::task::spawn_blocking(move || eng_blocking.check_and_recover_faulted_audio()).await;
         }
     });
 
@@ -749,9 +762,50 @@ async fn set_audio_config(State(eng): State<Arc<RigEngine>>, Json(cfg): Json<Aud
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn restart_audio(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || eng_clone.restart_audio()).await??;
+    eng.spawn_setlist_prewarm();
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn stop_audio(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     eng.stop_audio()?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    info!("Restarting RigBuilder process via UI request ({})", exe.display());
+    std::thread::spawn(move || {
+        // Give axum a brief moment to flush the HTTP 200 response back to the UI.
+        std::thread::sleep(Duration::from_millis(180));
+        let _ = eng.stop_audio();
+        std::thread::sleep(Duration::from_millis(120));
+        #[cfg(unix)]
+        {
+            use std::process::{Command, Stdio};
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("sleep 0.7; exec \"$@\"")
+                .arg("rigbuilder-restart")
+                .arg(&exe)
+                .args(&args)
+                .stdin(Stdio::null());
+            if let Err(e) = cmd.spawn() {
+                tracing::error!("Failed to spawn restarted RigBuilder process: {}", e);
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::process::{Command, Stdio};
+            let _ = Command::new(&exe).args(&args).stdin(Stdio::null()).spawn();
+        }
+        std::process::exit(0);
+    });
+    Ok(Json(json!({ "ok": true, "restarting": true })))
 }
 
 #[derive(Deserialize)]

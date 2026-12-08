@@ -1,4 +1,4 @@
-import { apiPost, connectWs, getIrFiles, getState, renameDiFile, showToast, type CaptureFileEntry } from "./api/client";
+import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEngine, restartRigBuilder, showToast, type CaptureFileEntry } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
@@ -463,6 +463,13 @@ function render() {
                   <button type="button" class="btn" id="lanLoadWavBtn" title="Browse &amp; manage recorded DI .wav loops" style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">📂</button>
                   <button type="button" class="btn ${s.di_recording ? "rec-active" : "rec-btn"}" id="lanRecDiBtn" title="${s.di_recording ? "Stop recording and loop your dry DI riff" : "Record a dry DI guitar loop from your audio interface"}" style="padding:5px 8px;font-size:12px;border-left:1px solid var(--btn-line)">${s.di_recording ? "■ Stop Rec" : "● Rec"}</button>
                   <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="toggleTestTone" style="font-size:12px;padding:5px 10px;border-left:1px solid var(--btn-line)">${s.test_tone ? "■ Stop" : "▶ Play"}</button>
+                </div>
+              </div>
+              <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap">
+                <span style="color:var(--muted)">Engine</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn" id="lanRestartAudioBtn" style="font-size:12px;padding:5px 9px" title="Tear down and re-open audio streams without closing RigBuilder">↻ Restart Audio</button>
+                  <button type="button" class="btn danger" id="lanRestartAppBtn" style="font-size:12px;padding:5px 9px" title="Restart the RigBuilder process cleanly">⟳ Restart RigBuilder</button>
                 </div>
               </div>
             </div>
@@ -1485,6 +1492,24 @@ function wireHeaderEvents(s: FullStateDto) {
   document.getElementById("copyLanUrl")?.addEventListener("click", () => {
     navigator.clipboard?.writeText(s.lan.perform_url);
     showToast("Copied Perform LAN URL", true);
+  });
+
+  document.getElementById("lanRestartAudioBtn")?.addEventListener("click", async () => {
+    setOpenPop(null);
+    render();
+    showToast("Restarting audio engine…", true);
+    await restartAudioEngine().catch(() => {});
+  });
+
+  document.getElementById("lanRestartAppBtn")?.addEventListener("click", () => {
+    setOpenPop(null);
+    render();
+    openConfirmModal(
+      "Restart RigBuilder",
+      "Restart the RigBuilder server/app cleanly? Audio will pause briefly while it reconnects.",
+      { confirmText: "Restart", danger: true },
+      () => restartRigBuilder(),
+    );
   });
 
   const toggleTest = () => {

@@ -3002,6 +3002,48 @@ impl RigEngine {
         Ok(())
     }
 
+    /// Cleanly tears down existing audio streams, waits briefly for the OS backend
+    /// (PipeWire/ALSA/CoreAudio) to release handles, and restarts using saved audio settings.
+    pub fn restart_audio(&self) -> Result<()> {
+        let (prev_style, prev_wav) = {
+            let a = self.audio.lock();
+            (a.handle.test_style(), a.handle.custom_wav())
+        };
+        let cfg = self.config.lock().clone();
+        let stream_cfg = AudioStreamConfig {
+            input_device: cfg.input_device.clone(),
+            output_device: cfg.output_device.clone(),
+            input_channel: cfg.input_channel,
+            sample_rate: cfg.sample_rate,
+            buffer_size: cfg.buffer_size,
+        };
+        // Drop old streams first so exclusive ALSA / PipeWire nodes release cleanly.
+        let dummy = AudioEngine::dummy_with_config(cfg.sample_rate, cfg.buffer_size);
+        dummy.handle.set_test_style(prev_style);
+        dummy.handle.set_custom_wav(prev_wav);
+        *self.audio.lock() = dummy;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        self.reconfigure_audio(stream_cfg)
+    }
+
+    /// Called periodically by the server watchdog to recover automatically if the OS audio
+    /// backend faults (e.g., Linux PipeWire/ALSA `POLLERR` after a graph reset or suspend).
+    pub fn check_and_recover_faulted_audio(&self) {
+        let is_faulted = self.audio.lock().handle.is_faulted();
+        if !is_faulted {
+            return;
+        }
+        warn!("Detected faulted audio stream; automatically restarting audio engine");
+        self.emit_toast("Audio stream interrupted — reconnecting…", false);
+        if let Err(e) = self.restart_audio() {
+            warn!("Automatic audio engine recovery failed: {}", e);
+            let cfg = self.config.lock().clone();
+            *self.audio.lock() = AudioEngine::dummy_with_config(cfg.sample_rate, cfg.buffer_size);
+            self.emit_state_changed();
+            self.emit_toast(format!("Audio reconnect failed: {}", e), false);
+        }
+    }
+
     pub fn set_tuner_active(&self, active: bool) {
         self.tuner_active.store(active, Ordering::Relaxed);
         self.audio.lock().handle.send(DspCommand::SetTunerActive(active));
