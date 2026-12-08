@@ -37,6 +37,44 @@ import type {
   SlotBlock,
 } from "./types";
 
+function beginModalRender(body: HTMLElement): () => void {
+  const prevWinX = window.scrollX;
+  const prevWinY = window.scrollY;
+  const prevBodyTop = body.scrollTop;
+  const prevBodyLeft = body.scrollLeft;
+  const innerSelectors = [
+    ".cap-tree-scroll",
+    ".cap-list-scroll",
+    ".sl-list",
+    ".knob-map-list",
+    ".picker-list",
+  ];
+  const innerScrolls: [string, number, number][] = [];
+  for (const sel of innerSelectors) {
+    body.querySelectorAll<HTMLElement>(sel).forEach((el, idx) => {
+      if (el.scrollTop > 0) {
+        innerScrolls.push([sel, idx, el.scrollTop]);
+      }
+    });
+  }
+  const prevMinH = body.style.minHeight;
+  if (body.clientHeight > 0) {
+    body.style.minHeight = `${body.clientHeight}px`;
+  }
+  return () => {
+    body.style.minHeight = prevMinH;
+    body.scrollTop = prevBodyTop;
+    body.scrollLeft = prevBodyLeft;
+    for (const [sel, idx, top] of innerScrolls) {
+      const el = body.querySelectorAll<HTMLElement>(sel)[idx];
+      if (el) el.scrollTop = top;
+    }
+    if (window.scrollX !== prevWinX || window.scrollY !== prevWinY) {
+      window.scrollTo(prevWinX, prevWinY);
+    }
+  };
+}
+
 function openModalShell(
   title: string,
   bodyBuilder: (body: HTMLElement, close: () => void) => void,
@@ -524,6 +562,7 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
     };
 
     const renderForm = () => {
+      const restoreScroll = beginModalRender(body);
       const inOpts = [
         `<option value="">None (Disabled — Won't Touch Mic/Bluetooth)</option>`,
         ...devices.inputs.map(
@@ -614,6 +653,7 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
         await apiPost("/api/audio/config", { input_device, output_device, input_channel, sample_rate, buffer_size });
         close();
       });
+      restoreScroll();
     };
 
     renderForm();
@@ -1678,6 +1718,7 @@ export function openAssignModal(initialState: FullStateDto) {
       };
 
       const render = () => {
+        const restoreScroll = beginModalRender(body);
         const slotOpts = state.rig.slots
           .map((s, i) => (s ? `<option value="${i}">Slot ${i + 1}: ${escapeHtml(s.name)}</option>` : ""))
           .join("");
@@ -2257,6 +2298,7 @@ export function openAssignModal(initialState: FullStateDto) {
             refreshMidiState();
           });
         });
+        restoreScroll();
       };
 
       render();
@@ -2602,6 +2644,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
       };
 
       const renderAll = () => {
+        const restoreScroll = beginModalRender(body);
         const treeNodes = buildTree();
         const favCount = allFiles.filter((f) => !!f.favorite).length;
         const recentCount = allFiles.filter((f) => typeof f.recent_rank === "number").length;
@@ -2802,6 +2845,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
         });
 
         renderFilesOnly();
+        restoreScroll();
       };
 
       renderAll();
@@ -2836,6 +2880,7 @@ export function openSetlistManagerModal(initialState: FullStateDto) {
     };
 
     const render = () => {
+      const restoreScroll = beginModalRender(body);
       const sel = getSelected();
       const q = libQuery.trim().toLowerCase();
       const filteredRigs = rigs.filter((r) => !q || r.name.toLowerCase().includes(q));
@@ -3021,10 +3066,11 @@ export function openSetlistManagerModal(initialState: FullStateDto) {
         render();
         const nextQ = body.querySelector<HTMLInputElement>("#slLibQ");
         if (nextQ) {
-          nextQ.focus();
+          nextQ.focus({ preventScroll: true });
           nextQ.setSelectionRange(nextQ.value.length, nextQ.value.length);
         }
       });
+      restoreScroll();
     };
 
     render();
@@ -3060,6 +3106,7 @@ export function openDiWavModal(state: FullStateDto) {
       };
 
       const render = () => {
+        const restoreScroll = beginModalRender(body);
         const q = query.trim().toLowerCase();
         const filtered = files.filter(
           (f) => !q || f.name.toLowerCase().includes(q) || f.folder.toLowerCase().includes(q),
@@ -3136,7 +3183,7 @@ export function openDiWavModal(state: FullStateDto) {
           render();
           const next = body.querySelector<HTMLInputElement>("#diSearchInput");
           if (next) {
-            next.focus();
+            next.focus({ preventScroll: true });
             next.setSelectionRange(next.value.length, next.value.length);
           }
         });
@@ -3219,6 +3266,7 @@ export function openDiWavModal(state: FullStateDto) {
             );
           });
         });
+        restoreScroll();
       };
 
       render();
@@ -3326,6 +3374,7 @@ export function openKnobMapModal(
     `Map Parameters & Types · ${block.name}`,
     (body, close) => {
       const render = () => {
+        const restoreScroll = beginModalRender(body);
         const customCount = params.filter(
           (p) => !!(draftLabels[p.index] || "").trim() || !!(draftKind[p.index] || ""),
         ).length;
@@ -3428,7 +3477,7 @@ export function openKnobMapModal(
           render();
           const next = body.querySelector<HTMLInputElement>("#kmSearch");
           if (next) {
-            next.focus();
+            next.focus({ preventScroll: true });
             next.setSelectionRange(next.value.length, next.value.length);
           }
         });
@@ -3483,7 +3532,7 @@ export function openKnobMapModal(
               ke.preventDefault();
               const nextInp = inputs[rowPos + 1];
               if (nextInp) {
-                nextInp.focus();
+                nextInp.focus({ preventScroll: true });
                 nextInp.select();
               } else {
                 body.querySelector<HTMLButtonElement>("#kmSave")?.click();
@@ -3571,6 +3620,7 @@ export function openKnobMapModal(
           close();
           onDone?.();
         });
+        restoreScroll();
       };
 
       render();

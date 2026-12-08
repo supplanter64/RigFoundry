@@ -349,6 +349,18 @@ function render() {
   const emptySlotCount = rig.slots.filter((sl) => sl === null).length;
   const trimmableEmpty = rig.slots.length > 1 ? Math.min(emptySlotCount, rig.slots.length - 1) : 0;
 
+  // Preserve viewport and inner container scroll offsets across full DOM rebuilds
+  // so adjusting knobs/toggles (e.g., Slot EQ & Mix) never snaps the page back to top.
+  const prevScrollX = window.scrollX;
+  const prevScrollY = window.scrollY;
+  const prevChainScrollLeft = document.getElementById("chainScroll")?.scrollLeft ?? 0;
+  const prevHistScrollTop = document.getElementById("histPop")?.scrollTop ?? 0;
+  const prevDrawerScrollTop = document.querySelector<HTMLElement>(".drawer-list")?.scrollTop ?? 0;
+  const prevAppHeight = app.offsetHeight;
+  if (prevAppHeight > 0) {
+    app.style.minHeight = `${prevAppHeight}px`;
+  }
+
   app.innerHTML = `
     <header class="topbar">
       <div class="rig-head">
@@ -643,6 +655,27 @@ function render() {
   renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);
 
   wireHeaderEvents(s);
+
+  // Restore scroll positions synchronously, then release temporary height lock
+  const nextChainScroll = document.getElementById("chainScroll");
+  if (nextChainScroll && prevChainScrollLeft > 0) {
+    nextChainScroll.scrollLeft = prevChainScrollLeft;
+  }
+  const nextHistPop = document.getElementById("histPop");
+  if (nextHistPop && prevHistScrollTop > 0) {
+    nextHistPop.scrollTop = prevHistScrollTop;
+  }
+  const nextDrawerList = document.querySelector<HTMLElement>(".drawer-list");
+  if (nextDrawerList && prevDrawerScrollTop > 0) {
+    nextDrawerList.scrollTop = prevDrawerScrollTop;
+  }
+  if (prevScrollX !== 0 || prevScrollY !== 0) {
+    window.scrollTo(prevScrollX, prevScrollY);
+  }
+  app.style.minHeight = "";
+  if (window.scrollX !== prevScrollX || window.scrollY !== prevScrollY) {
+    window.scrollTo(prevScrollX, prevScrollY);
+  }
 }
 
 function renderDrawerHtml(s: FullStateDto): string {
@@ -1248,15 +1281,24 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   });
 
   el.querySelector<HTMLInputElement>("#paramFilter")?.addEventListener("input", (e) => {
+    const sx = window.scrollX;
+    const sy = window.scrollY;
     paramQuery = (e.target as HTMLInputElement).value;
     renderBlockEditor(el, s);
     const inp = el.querySelector<HTMLInputElement>("#paramFilter");
-    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    if (inp) {
+      inp.focus({ preventScroll: true });
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+    if (window.scrollX !== sx || window.scrollY !== sy) window.scrollTo(sx, sy);
   });
 
   el.querySelector("#toggleAllParams")?.addEventListener("click", () => {
+    const sx = window.scrollX;
+    const sy = window.scrollY;
     showAllParams = !showAllParams;
     renderBlockEditor(el, s);
+    if (window.scrollX !== sx || window.scrollY !== sy) window.scrollTo(sx, sy);
   });
 
   el.querySelector("#mapKnobsBtn")?.addEventListener("click", () => {

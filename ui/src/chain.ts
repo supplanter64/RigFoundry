@@ -305,10 +305,58 @@ export function renderSignalChain(
             ? "DSP"
             : block.format.toUpperCase();
 
+    // NAM Quality (Lite / Full) badge
+    let qualBadgeHtml = "";
+    if (block.plugin_uid === "builtin:nam") {
+      const qVal = block.params?.["5"] ?? 1.0;
+      const isLite = qVal <= 0.5;
+      qualBadgeHtml = `<span class="qual-badge ${isLite ? "lite" : "full"}">${isLite ? "LITE" : "FULL"}</span>`;
+      el.title = `Slot ${slotIdx + 1}: ${block.name} (${isLite ? "Lite" : "Full"} NAM) — Click to edit, click LED or double-click to bypass, drag to reorder`;
+    }
+
+    // Signal Mixer A/B level & pan mini-indicator
+    let mixMiniHtml = "";
+    if (block.plugin_uid === "builtin:mix") {
+      const pA = block.params?.["0"] ?? 48 / 54;
+      const panA = block.params?.["1"] ?? 0.5;
+      const pB = block.params?.["2"] ?? 48 / 54;
+      const panB = block.params?.["3"] ?? 0.5;
+      const invB = (block.params?.["4"] ?? 0) >= 0.5;
+      const fmtPan = (v: number) => {
+        const p = Math.round((v * 2 - 1) * 100);
+        return p === 0 ? "C" : p < 0 ? `L${-p}` : `R${p}`;
+      };
+      const fmtDb = (v: number) => {
+        const db = -48 + v * 54;
+        return db <= -47.9 ? "MUTE" : `${db >= 0 ? "+" : ""}${db.toFixed(1)}dB`;
+      };
+      const wA = Math.round(Math.max(0, Math.min(1, pA)) * 100);
+      const wB = Math.round(Math.max(0, Math.min(1, pB)) * 100);
+      const panALbl = fmtPan(panA);
+      const panBLbl = fmtPan(panB);
+      el.title = `Slot ${slotIdx + 1}: Signal Mixer — Path A: ${fmtDb(pA)} (${panALbl}) · Path B: ${fmtDb(pB)} (${panBLbl}${invB ? ", Ø" : ""})`;
+      mixMiniHtml = `
+        <div class="mix-mini" aria-hidden="true">
+          <div class="mix-mini-row">
+            <span class="mix-lbl a">A</span>
+            <span class="mix-bar"><span class="mix-fill a" style="width:${wA}%"></span></span>
+            <span class="mix-pan">${panALbl}</span>
+          </div>
+          <div class="mix-mini-row">
+            <span class="mix-lbl b">B</span>
+            <span class="mix-bar"><span class="mix-fill b" style="width:${wB}%"></span></span>
+            <span class="mix-pan">${panBLbl}${invB ? "Ø" : ""}</span>
+          </div>
+        </div>
+      `;
+    }
+
     el.innerHTML = `
-      <div class="sq">
+      <div class="sq${mixMiniHtml ? " has-mix-mini" : ""}">
         ${blockGlyphSvg(block.plugin_uid, block.category)}
+        ${mixMiniHtml}
         <span class="fmt-badge ${block.format}">${fmtLabel}</span>
+        ${qualBadgeHtml}
         <button type="button" class="pwr-led ${block.enabled ? "on" : "off"}" data-pwr title="${block.enabled ? "Click to bypass" : "Click to enable"}"></button>
         ${badges ? `<span class="fs-badge">${badges.join(" ")}</span>` : ""}
       </div>
