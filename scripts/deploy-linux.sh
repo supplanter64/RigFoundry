@@ -61,7 +61,8 @@ mkdir -p "$OUT_DIR"
 BINS_CMD="cargo build --release --target $TARGET_TRIPLE --bin rig-server --bin rig-scan"
 COPY_CMD="cp /target/$TARGET_TRIPLE/release/rig-server /target/$TARGET_TRIPLE/release/rig-scan /src/dist-linux/"
 if [ "$SERVER_ONLY" -eq 0 ]; then
-  BINS_CMD="$BINS_CMD --bin rigbuilder-app"
+  # tauri-build requires the sidecar binary at src-tauri/binaries/rig-scan-<target-triple>
+  BINS_CMD="$BINS_CMD && mkdir -p /src/src-tauri/binaries && cp /target/$TARGET_TRIPLE/release/rig-scan /src/src-tauri/binaries/rig-scan-$TARGET_TRIPLE && cargo build --release --target $TARGET_TRIPLE --bin rigbuilder-app"
   COPY_CMD="cp /target/$TARGET_TRIPLE/release/rig-server /target/$TARGET_TRIPLE/release/rig-scan /target/$TARGET_TRIPLE/release/rigbuilder-app /src/dist-linux/"
 fi
 
