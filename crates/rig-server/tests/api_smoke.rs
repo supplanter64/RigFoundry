@@ -749,6 +749,74 @@ fn test_new_and_saved_rigs_join_active_setlist_and_prune_on_delete() {
 }
 
 #[test]
+fn test_signal_splitter_end_of_chain_auto_room_and_drag_insert() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder-split-dnd-{}", Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // Replicate "TJ Dual Rig Copy": 6 full slots [Comp, Split, NAM_A, NAM_B, Mix, Chorus]
+    engine.create_new_rig("Split DnD Test".into()).unwrap();
+    // Ensure exactly 6 slots
+    while engine.full_state().rig.slots.len() > 6 {
+        let last = engine.full_state().rig.slots.len() - 1;
+        engine.delete_slot(last).unwrap();
+    }
+    while engine.full_state().rig.slots.len() < 6 {
+        engine.add_slot(None, None).unwrap();
+    }
+    engine.load_plugin_into_slot(0, "builtin:compressor", Some(0)).unwrap();
+    engine.load_plugin_into_slot(1, "builtin:split", Some(0)).unwrap();
+    engine.load_plugin_into_slot(2, "builtin:nam", Some(0)).unwrap();
+    engine.load_plugin_into_slot(3, "builtin:nam", Some(1)).unwrap();
+    engine.load_plugin_into_slot(4, "builtin:mix", Some(0)).unwrap();
+    engine.load_plugin_into_slot(5, "builtin:chorus", Some(0)).unwrap();
+    // Trim any extra empty slots created if split auto-paired earlier
+    engine.compact_slots().unwrap();
+    let st0 = engine.full_state();
+    assert_eq!(st0.rig.slots.len(), 6);
+    assert_eq!(st0.rig.slots[5].as_ref().unwrap().plugin_uid, "builtin:chorus");
+
+    // 1. Add a new slot at the end and place a Signal Splitter there ->
+    //    must automatically insert 2 empty slots (Path A & Path B) + companion Signal Mixer!
+    let split2_slot = engine.add_slot(None, None).unwrap();
+    assert_eq!(split2_slot, 6);
+    engine.load_plugin_into_slot(split2_slot, "builtin:split", Some(0)).unwrap();
+
+    let st1 = engine.full_state();
+    assert_eq!(st1.rig.slots.len(), 10, "expected Split + 2 empty lanes + Mix");
+    assert_eq!(st1.rig.slots[6].as_ref().unwrap().plugin_uid, "builtin:split");
+    assert!(st1.rig.slots[7].is_none(), "Path A empty slot should exist");
+    assert!(st1.rig.slots[8].is_none(), "Path B empty slot should exist");
+    assert_eq!(st1.rig.slots[9].as_ref().unwrap().plugin_uid, "builtin:mix");
+
+    // 2. Drag Dimension Chorus (slot 5) into Path B empty slot (slot 8, lane 1)
+    engine.move_slot_ex(5, 8, Some(1), false).unwrap();
+    let st2 = engine.full_state();
+    assert_eq!(st2.rig.slots[8].as_ref().unwrap().plugin_uid, "builtin:chorus");
+    assert_eq!(st2.rig.slots[8].as_ref().unwrap().lane, 1);
+
+    // 3. Compact away empty slots so Split 1 [Split(1), NAM_A(2), NAM_B(3), Mix(4)] has ZERO empties,
+    //    then drop Chorus (now inside Split 2) directly onto Split 1's virtual "+" (insert=true, to=4, lane=1)!
+    engine.compact_slots().unwrap();
+    let st3 = engine.full_state();
+    let chorus_idx = st3.rig.slots.iter().position(|s| s.as_ref().map(|b| b.plugin_uid == "builtin:chorus").unwrap_or(false)).unwrap();
+    let mix1_idx = st3.rig.slots.iter().position(|s| s.as_ref().map(|b| b.plugin_uid == "builtin:mix").unwrap_or(false)).unwrap();
+    let dst = engine.move_slot_ex(chorus_idx, mix1_idx, Some(1), true).unwrap();
+    let st4 = engine.full_state();
+    assert_eq!(st4.rig.slots[dst].as_ref().unwrap().plugin_uid, "builtin:chorus");
+    assert_eq!(st4.rig.slots[dst].as_ref().unwrap().lane, 1);
+    assert_eq!(st4.rig.slots[dst + 1].as_ref().unwrap().plugin_uid, "builtin:mix");
+
+    // 4. Swapping NAM_A (lane 0) onto NAM_B (lane 1) swaps BOTH their lanes cleanly
+    engine.move_slot_ex(2, 3, Some(1), false).unwrap();
+    let st5 = engine.full_state();
+    assert_eq!(st5.rig.slots[2].as_ref().unwrap().lane, 0, "swapped-back block should inherit slot 2's lane (0)");
+    assert_eq!(st5.rig.slots[3].as_ref().unwrap().lane, 1, "dropped block should take target lane (1)");
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

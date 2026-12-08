@@ -11,7 +11,7 @@ export type ChainSelection =
 export interface ChainCallbacks {
   onSelect: (sel: ChainSelection) => void;
   onToggleBypass: (slot: number, nextEnabled: boolean) => void;
-  onMoveSlot: (from: number, to: number, targetLane?: number) => void;
+  onMoveSlot: (from: number, to: number, targetLane?: number, insert?: boolean) => void;
   onEmptySlotClick: (slot: number, lane: number) => void;
   onInsertInSplit?: (insertAt: number, lane: number) => void;
   onAddSlot: () => void;
@@ -261,14 +261,18 @@ export function renderSignalChain(
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `c-node c-empty${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;
-      if (slotIdx >= 0) btn.dataset.slotIndex = String(slotIdx);
+      if (slotIdx >= 0) {
+        btn.dataset.slotIndex = String(slotIdx);
+      } else if (node.insertAt !== undefined) {
+        btn.dataset.insertAt = String(node.insertAt);
+      }
       btn.dataset.lane = String(node.lane);
       btn.style.left = `${node.x}px`;
       btn.style.top = `${node.y}px`;
       btn.title =
         slotIdx >= 0
           ? `Slot ${slotIdx + 1} (${node.lane === 1 ? "Path B" : "Path A"}) — Click to add block or drop here`
-          : `Insert new slot on ${node.lane === 1 ? "Path B" : "Path A"}`;
+          : `Click to add block or drop here on ${node.lane === 1 ? "Path B" : "Path A"}`;
       btn.textContent = "+";
       btn.addEventListener("click", () => {
         if (slotIdx >= 0) {
@@ -331,12 +335,14 @@ export function renderSignalChain(
       let hoveredEl: HTMLElement | null = null;
       let hoveredSlot: number | null = null;
       let hoveredLane: number | undefined = undefined;
+      let hoveredInsert = false;
 
       const clearHover = () => {
         hoveredEl?.classList.remove("drag-over");
         hoveredEl = null;
         hoveredSlot = null;
         hoveredLane = undefined;
+        hoveredInsert = false;
       };
 
       const onMove = (moveEv: PointerEvent) => {
@@ -358,7 +364,7 @@ export function renderSignalChain(
           const hits = document.elementsFromPoint(moveEv.clientX, moveEv.clientY);
           let targetNode: HTMLElement | null = null;
           for (const h of hits) {
-            const slotEl = (h as HTMLElement).closest?.<HTMLElement>("[data-slot-index]");
+            const slotEl = (h as HTMLElement).closest?.<HTMLElement>("[data-slot-index], [data-insert-at]");
             if (slotEl) {
               targetNode = slotEl;
               break;
@@ -366,14 +372,22 @@ export function renderSignalChain(
           }
 
           if (targetNode) {
-            const targetIdx = parseInt(targetNode.dataset.slotIndex!, 10);
+            const isInsertTarget = targetNode.dataset.insertAt !== undefined;
+            const targetIdx = isInsertTarget
+              ? parseInt(targetNode.dataset.insertAt!, 10)
+              : parseInt(targetNode.dataset.slotIndex!, 10);
             const targetLane = targetNode.dataset.lane !== undefined ? parseInt(targetNode.dataset.lane, 10) : 0;
-            if (targetIdx !== slotIdx || targetLane !== node.lane) {
+            const isRoutingBlock = block.plugin_uid === "builtin:split" || block.plugin_uid === "builtin:mix";
+            const canDrop = isInsertTarget
+              ? !isRoutingBlock
+              : targetIdx !== slotIdx || targetLane !== node.lane;
+            if (canDrop) {
               if (hoveredEl !== targetNode) {
                 clearHover();
                 hoveredEl = targetNode;
                 hoveredSlot = targetIdx;
                 hoveredLane = targetLane;
+                hoveredInsert = isInsertTarget;
                 hoveredEl.classList.add("drag-over");
               }
             } else {
@@ -399,12 +413,13 @@ export function renderSignalChain(
       const onUp = () => {
         const dropTarget = hoveredSlot;
         const dropLane = hoveredLane;
+        const dropInsert = hoveredInsert;
         const wasDragging = dragging;
         cleanup();
 
         if (wasDragging) {
-          if (dropTarget !== null && (dropTarget !== slotIdx || dropLane !== node.lane)) {
-            cb.onMoveSlot(slotIdx, dropTarget, dropLane);
+          if (dropTarget !== null && (dropInsert || dropTarget !== slotIdx || dropLane !== node.lane)) {
+            cb.onMoveSlot(slotIdx, dropTarget, dropLane, dropInsert);
           }
           return;
         }

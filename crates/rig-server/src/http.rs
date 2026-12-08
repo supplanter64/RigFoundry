@@ -509,11 +509,13 @@ struct MoveSlotReq {
     to: usize,
     #[serde(default)]
     lane: Option<u8>,
+    #[serde(default)]
+    insert: bool,
 }
 
 async fn move_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<MoveSlotReq>) -> ApiResult {
-    eng.move_slot(req.from, req.to, req.lane)?;
-    Ok(Json(json!({ "ok": true })))
+    let final_slot = eng.move_slot_ex(req.from, req.to, req.lane, req.insert)?;
+    Ok(Json(json!({ "ok": true, "slot": final_slot })))
 }
 
 #[derive(Deserialize)]

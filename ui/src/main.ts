@@ -579,16 +579,40 @@ function render() {
       }
       apiPost("/api/chain/slot/bypass", { slot, enabled: nextEnabled });
     },
-    onMoveSlot: (from, to, targetLane) => {
+    onMoveSlot: (from, to, targetLane, insert = false) => {
+      if (insert) {
+        const dst = from < to ? Math.max(0, to - 1) : to;
+        selected = { kind: "slot", slot: dst };
+        if (state) {
+          const [moved] = state.rig.slots.splice(from, 1);
+          if (moved && targetLane !== undefined && moved.plugin_uid !== "builtin:split" && moved.plugin_uid !== "builtin:mix") {
+            moved.lane = targetLane;
+          }
+          state.rig.slots.splice(dst, 0, moved);
+          render();
+        }
+        apiPost("/api/chain/slot/move", { from, to, lane: targetLane, insert: true });
+        return;
+      }
       selected = { kind: "slot", slot: to };
       if (state) {
+        const prevFromLane = state.rig.slots[from]?.lane ?? 0;
         if (from !== to) {
           const tmp = state.rig.slots[from];
           state.rig.slots[from] = state.rig.slots[to];
           state.rig.slots[to] = tmp;
         }
         if (targetLane !== undefined && state.rig.slots[to]) {
-          state.rig.slots[to]!.lane = targetLane;
+          const b = state.rig.slots[to]!;
+          if (b.plugin_uid !== "builtin:split" && b.plugin_uid !== "builtin:mix") {
+            b.lane = targetLane;
+          }
+        }
+        if (from !== to && state.rig.slots[from]) {
+          const b = state.rig.slots[from]!;
+          if (b.plugin_uid !== "builtin:split" && b.plugin_uid !== "builtin:mix") {
+            b.lane = prevFromLane;
+          }
         }
         render();
       }

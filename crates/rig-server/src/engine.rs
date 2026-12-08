@@ -1740,17 +1740,61 @@ impl RigEngine {
             rig.slots[slot] = Some(block);
 
             // Convenience: when placing a Signal Splitter with no Signal Mixer after it yet,
-            // auto-pair a Signal Mixer a couple slots ahead so the parallel A/B lanes appear immediately!
+            // auto-pair a Signal Mixer ahead with 2 empty slots (Path A + Path B) so both parallel
+            // lanes are immediately ready for clicking or drag-and-drop.
             if role == SlotRole::Split {
                 let has_mix_after = rig.slots[slot + 1..]
                     .iter()
                     .any(|s| s.as_ref().map(|b| b.is_mix()).unwrap_or(false));
                 if !has_mix_after {
                     let preferred = (slot + 3).min(rig.slots.len().saturating_sub(1));
-                    let candidate = (preferred..rig.slots.len())
-                        .find(|&i| rig.slots[i].is_none())
-                        .or_else(|| (slot + 1..rig.slots.len()).rev().find(|&i| rig.slots[i].is_none()));
-                    auto_mix_slot = candidate;
+                    let existing_candidate = if slot + 2 < rig.slots.len() {
+                        (preferred..rig.slots.len())
+                            .find(|&i| rig.slots[i].is_none())
+                            .or_else(|| (slot + 2..rig.slots.len()).rev().find(|&i| rig.slots[i].is_none()))
+                    } else {
+                        None
+                    };
+
+                    if let Some(c) = existing_candidate {
+                        auto_mix_slot = Some(c);
+                    } else if rig.slots.len() + 3 <= MAX_SLOTS {
+                        // Insert 2 empty slots (Path A & Path B) + 1 slot for the companion Signal Mixer
+                        // right after the new splitter without disturbing any blocks after it.
+                        let insert_pos = slot + 1;
+                        let mut procs = self.slot_processors.lock();
+                        let mut metas = self.slot_meta.lock();
+                        for _ in 0..3 {
+                            rig.slots.insert(insert_pos, None);
+                            Self::remap_rig_slot_indices_on_insert(&mut rig, insert_pos);
+                            procs.insert(insert_pos, None);
+                            procs.truncate(MAX_SLOTS);
+                            metas.insert(insert_pos, None);
+                            metas.truncate(MAX_SLOTS);
+                        }
+                        drop(metas);
+                        drop(procs);
+                        let layout_snap = rig.clone();
+                        drop(rig);
+                        self.sync_slot_layout_to_dsp(&layout_snap);
+                        auto_mix_slot = Some(slot + 3);
+                    } else if rig.slots.len() + 1 <= MAX_SLOTS {
+                        let insert_pos = slot + 1;
+                        let mut procs = self.slot_processors.lock();
+                        let mut metas = self.slot_meta.lock();
+                        rig.slots.insert(insert_pos, None);
+                        Self::remap_rig_slot_indices_on_insert(&mut rig, insert_pos);
+                        procs.insert(insert_pos, None);
+                        procs.truncate(MAX_SLOTS);
+                        metas.insert(insert_pos, None);
+                        metas.truncate(MAX_SLOTS);
+                        drop(metas);
+                        drop(procs);
+                        let layout_snap = rig.clone();
+                        drop(rig);
+                        self.sync_slot_layout_to_dsp(&layout_snap);
+                        auto_mix_slot = Some(insert_pos);
+                    }
                 }
             }
         }
@@ -1807,10 +1851,101 @@ impl RigEngine {
     }
 
     pub fn move_slot(&self, from: usize, to: usize, target_lane: Option<u8>) -> Result<()> {
+        self.move_slot_ex(from, to, target_lane, false)?;
+        Ok(())
+    }
+
+    /// Moves a slot block either by swapping (`insert = false`) or by relocating/inserting
+    /// it into `to` (`insert = true`, used when dropping onto a virtual `+` inside a Split lane).
+    /// Returns the block's final slot index.
+    pub fn move_slot_ex(
+        &self,
+        from: usize,
+        to: usize,
+        target_lane: Option<u8>,
+        insert: bool,
+    ) -> Result<usize> {
         let slot_len = self.active_rig.lock().slots.len();
-        if from >= slot_len || to >= slot_len {
-            return Ok(());
+        if from >= slot_len {
+            return Ok(from);
         }
+
+        if insert {
+            let insert_at = to.min(slot_len);
+            let dst = if from < insert_at {
+                insert_at.saturating_sub(1)
+            } else {
+                insert_at
+            };
+            let dst = dst.min(slot_len.saturating_sub(1));
+
+            let snap = {
+                let mut rig = self.active_rig.lock();
+                if from != dst {
+                    let blk = rig.slots.remove(from);
+                    rig.slots.insert(dst, blk);
+                    Self::remap_rig_slot_indices_on_relocate(&mut rig, from, dst);
+
+                    let mut procs = self.slot_processors.lock();
+                    let mut metas = self.slot_meta.lock();
+                    let p = if from < procs.len() { procs.remove(from) } else { None };
+                    procs.insert(dst, p);
+                    procs.truncate(MAX_SLOTS);
+                    while procs.len() < MAX_SLOTS {
+                        procs.push(None);
+                    }
+                    let m = if from < metas.len() { metas.remove(from) } else { None };
+                    metas.insert(dst, m);
+                    metas.truncate(MAX_SLOTS);
+                    while metas.len() < MAX_SLOTS {
+                        metas.push(None);
+                    }
+                }
+                if let Some(lane) = target_lane {
+                    let l = lane.min(1);
+                    if let Some(Some(b)) = rig.slots.get_mut(dst) {
+                        if !b.is_split() && !b.is_mix() {
+                            b.lane = l;
+                        }
+                    }
+                }
+                rig.clone()
+            };
+
+            self.sync_slot_layout_to_dsp(&snap);
+            let moved_name = snap
+                .slots
+                .get(dst)
+                .and_then(|s| s.as_ref())
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| format!("Slot {}", dst + 1));
+            self.history.lock().push(
+                format!(
+                    "Move {} → Slot {} (Path {})",
+                    moved_name,
+                    dst + 1,
+                    if target_lane.unwrap_or(0) == 1 { "B" } else { "A" }
+                ),
+                None,
+                snap,
+            );
+            self.emit_state_changed();
+            return Ok(dst);
+        }
+
+        if to >= slot_len {
+            return Ok(from);
+        }
+
+        let prev_from_lane = self
+            .active_rig
+            .lock()
+            .slots
+            .get(from)
+            .and_then(|s| s.as_ref())
+            .map(|b| b.lane)
+            .unwrap_or(0);
+
         if from != to {
             self.slot_processors.lock().swap(from, to);
             self.slot_meta.lock().swap(from, to);
@@ -1818,13 +1953,28 @@ impl RigEngine {
             self.active_rig.lock().slots.swap(from, to);
         }
 
-        if let Some(lane) = target_lane {
-            let l = lane.min(1);
+        {
             let mut rig = self.active_rig.lock();
-            if let Some(Some(b)) = rig.slots.get_mut(to) {
-                if !b.is_split() && !b.is_mix() {
-                    b.lane = l;
-                    self.audio.lock().handle.send(DspCommand::SetSlotLane { slot: to, lane: l });
+            if let Some(lane) = target_lane {
+                let l = lane.min(1);
+                if let Some(Some(b)) = rig.slots.get_mut(to) {
+                    if !b.is_split() && !b.is_mix() {
+                        b.lane = l;
+                        self.audio.lock().handle.send(DspCommand::SetSlotLane { slot: to, lane: l });
+                    }
+                }
+            }
+            // If another block was swapped back into `from`, give it `from`'s previous lane so
+            // swapping Path A ↔ Path B or outside ↔ Path B never leaves stale lane assignments.
+            if from != to {
+                if let Some(Some(b)) = rig.slots.get_mut(from) {
+                    if !b.is_split() && !b.is_mix() && b.lane != prev_from_lane {
+                        b.lane = prev_from_lane;
+                        self.audio.lock().handle.send(DspCommand::SetSlotLane {
+                            slot: from,
+                            lane: prev_from_lane,
+                        });
+                    }
                 }
             }
         }
@@ -1840,7 +1990,7 @@ impl RigEngine {
             snap,
         );
         self.emit_state_changed();
-        Ok(())
+        Ok(to)
     }
 
     pub fn set_slot_lane(&self, slot: usize, lane: u8) -> Result<()> {
@@ -2026,6 +2176,40 @@ impl RigEngine {
         );
         self.emit_state_changed();
         Ok((removed, new_len))
+    }
+
+    fn remap_rig_slot_indices_on_relocate(rig: &mut Rig, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let remap = |s: usize| -> usize {
+            if s == from {
+                to
+            } else if from < to && s > from && s <= to {
+                s - 1
+            } else if to < from && s >= to && s < from {
+                s + 1
+            } else {
+                s
+            }
+        };
+        for fs in &mut rig.footswitches {
+            if let Some(s) = fs.target_slot.as_mut() {
+                *s = remap(*s);
+            }
+            if !fs.scene_slots.is_empty() {
+                fs.scene_slots = fs
+                    .scene_slots
+                    .drain()
+                    .map(|(k, v)| (remap(k), v))
+                    .collect();
+            }
+        }
+        for ep in &mut rig.expression_pedals {
+            if let Some(s) = ep.target_slot.as_mut() {
+                *s = remap(*s);
+            }
+        }
     }
 
     fn remap_rig_slot_indices_on_insert(rig: &mut Rig, insert_at: usize) {
