@@ -602,22 +602,45 @@ pub fn start_alsa_duplex(
                 (0, 0)
             };
 
-            // 6. Link capture & playback if supported by the ALSA driver, prime 2 silent periods
+            // 6. Link capture & playback if supported by the ALSA driver, and prime playback
+            // with `play.periods` silent periods so both streams always start together in lockstep.
             let linked = if let Some(ref cap) = cap_opt {
                 cap.pcm.link(&play.pcm).is_ok()
             } else {
                 false
             };
-            for _ in 0..play.periods {
-                let _ = silence_buf.write_to(&play.pcm, period, play.channels);
-            }
-            if !linked {
+
+            let restart_duplex = |play: &ConfiguredPcm,
+                                  cap_opt: &Option<ConfiguredPcm>,
+                                  silence_buf: &SampleBuf,
+                                  linked: bool| {
+                // Stop & re-prepare both streams cleanly so a linked recovery never starts
+                // playback with an empty buffer (which otherwise causes a perpetual EPIPE storm).
+                let _ = play.pcm.drop();
                 if let Some(ref cap) = cap_opt {
-                    if let Err(e) = cap.pcm.start() {
-                        warn!("Direct ALSA capture start warning: {}", e);
+                    let _ = cap.pcm.drop();
+                }
+                let _ = play.pcm.prepare();
+                if let Some(ref cap) = cap_opt {
+                    if cap.pcm.state() != alsa::pcm::State::Prepared {
+                        let _ = cap.pcm.prepare();
                     }
                 }
-            }
+                // Prime full playback buffer (`periods` periods of silence); hitting
+                // `start_threshold` atomically starts playback (and capture when linked).
+                for _ in 0..play.periods {
+                    let _ = silence_buf.write_to(&play.pcm, play.period_frames, play.channels);
+                }
+                if let Some(ref cap) = cap_opt {
+                    if !linked || cap.pcm.state() != alsa::pcm::State::Running {
+                        if let Err(e) = cap.pcm.start() {
+                            warn!("Direct ALSA capture start warning: {}", e);
+                        }
+                    }
+                }
+            };
+
+            restart_duplex(&play, &cap_opt, &silence_buf, linked);
 
             info!(
                 "Direct ALSA full-duplex started: '{}' ({} out / {} in ch, {:?} @ {} Hz, {}x{} frames, ~{:.1} ms RT, linked={})",
@@ -661,13 +684,11 @@ pub fn start_alsa_duplex(
                         Err(e) => {
                             let errno = e.errno();
                             if errno == 32 || errno == 86 {
-                                // EPIPE (overrun) or ESTRPIPE (suspend)
+                                // EPIPE (overrun) or ESTRPIPE (suspend): atomically restart both
+                                // streams with a full primed playback buffer.
                                 handle.telemetry.record_xrun();
-                                if cap.pcm.recover(errno, true).is_ok() {
-                                    let _ = cap.pcm.start();
-                                }
-                                in_l[..frames].fill(0.0);
-                                in_r[..frames].fill(0.0);
+                                restart_duplex(&play, &cap_opt, &silence_buf, linked);
+                                continue;
                             } else {
                                 consecutive_errors += 1;
                                 if consecutive_errors == 1 || consecutive_errors % 20 == 0 {
@@ -730,13 +751,9 @@ pub fn start_alsa_duplex(
                 if let Err(e) = out_buf.write_to(&play.pcm, frames, play.channels) {
                     let errno = e.errno();
                     if errno == 32 || errno == 86 {
-                        // EPIPE (underrun) or ESTRPIPE
+                        // EPIPE (underrun) or ESTRPIPE: atomically restart both streams cleanly
                         handle.telemetry.record_xrun();
-                        if play.pcm.recover(errno, true).is_ok() {
-                            // Re-prime 1 silent period + current period so hardware buffer stays cushioned
-                            let _ = silence_buf.write_to(&play.pcm, period, play.channels);
-                            let _ = out_buf.write_to(&play.pcm, frames, play.channels);
-                        }
+                        restart_duplex(&play, &cap_opt, &silence_buf, linked);
                     } else {
                         consecutive_errors += 1;
                         if consecutive_errors == 1 || consecutive_errors % 20 == 0 {
