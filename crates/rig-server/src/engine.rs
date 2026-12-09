@@ -255,6 +255,8 @@ pub struct RigEngine {
     exp_parked_since: Mutex<[Option<std::time::Instant>; MAX_EXPRESSION_PEDALS]>,
     slot_clipboard: Mutex<Option<SlotBlock>>,
     block_presets: Mutex<Vec<BlockPresetSummary>>,
+    pub(crate) instance_id: String,
+    pub(crate) discovered_peers: Mutex<HashMap<String, crate::sync::DiscoveredPeer>>,
 }
 
 impl RigEngine {
@@ -338,6 +340,8 @@ impl RigEngine {
             exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
             slot_clipboard: Mutex::new(None),
             block_presets: Mutex::new(block_presets),
+            instance_id: Uuid::new_v4().to_string(),
+            discovered_peers: Mutex::new(HashMap::new()),
         });
 
         // Apply initial rig, meters flag, & global EQ to DSP graph

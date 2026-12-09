@@ -1,5 +1,5 @@
 use crate::engine::{RigEngine, ServerEvent};
-use crate::sync::{SyncExportOpts, SyncImportRequest, SyncManifest};
+use crate::sync::{send_discovery_probe, spawn_lan_discovery, SyncExportOpts, SyncImportRequest, SyncManifest};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -143,6 +143,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/config/meters", post(set_meters_enabled))
         .route("/api/config/ui", post(set_ui_config))
         .route("/api/config/sync-peer", post(set_sync_peer_url))
+        .route("/api/sync/peers", get(get_sync_peers))
         .route("/api/sync/manifest", get(get_sync_manifest))
         .route("/api/sync/preview", post(preview_sync_manifest))
         .route("/api/sync/export", post(export_sync_bundle))
@@ -217,6 +218,7 @@ pub async fn serve_with_listener(
     });
 
     let addr = listener.local_addr()?;
+    spawn_lan_discovery(engine.clone(), addr.port());
     let router = build_router(engine, ui_dist_dir);
     info!("RigBuilder HTTP/WS server listening on http://{}", addr);
     axum::serve(listener, router).await?;
@@ -1215,6 +1217,13 @@ struct SyncPeerReq {
 async fn set_sync_peer_url(State(eng): State<Arc<RigEngine>>, Json(req): Json<SyncPeerReq>) -> ApiResult {
     eng.set_sync_peer_url(req.url)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_sync_peers(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    send_discovery_probe().await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let peers = eng.list_discovered_peers();
+    Ok(Json(json!({ "ok": true, "peers": peers })))
 }
 
 async fn get_sync_manifest(State(eng): State<Arc<RigEngine>>) -> ApiResult {

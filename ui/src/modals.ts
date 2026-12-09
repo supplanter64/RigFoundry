@@ -4265,6 +4265,8 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
   let pushPreview: SyncPreviewReport | null = null;
   let pullPreview: SyncPreviewReport | null = null;
   let selectedRigIds = new Set<string>();
+  let discoveredPeers: { instance_id: string; device_name: string; platform: string; version: string; url: string; ip: string; port: number; rig_count: number }[] = [];
+  let scanningPeers = false;
   let busyMsg: string | null = null;
   let errMsg: string | null = null;
 
@@ -4292,6 +4294,20 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
           if (selectedRigIds.size === 0) {
             for (const r of prev.rigs) selectedRigIds.add(r.id);
           }
+        }
+      };
+
+      const scanLanPeers = async () => {
+        scanningPeers = true;
+        render();
+        try {
+          const res = await fetchJson<{ ok: boolean; peers: typeof discoveredPeers }>("/api/sync/peers");
+          discoveredPeers = res.peers || [];
+        } catch {
+          // keep previous list on transient error
+        } finally {
+          scanningPeers = false;
+          render();
         }
       };
 
@@ -4450,6 +4466,21 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
                 <button type="button" class="btn primary" id="syncConnectBtn" ${busyMsg ? "disabled" : ""}>Connect &amp; Compare</button>
               </div>
 
+              <div class="sync-peers-bar">
+                <span class="label-xs">Nearby Devices:</span>
+                ${
+                  discoveredPeers.length > 0
+                    ? discoveredPeers
+                        .map(
+                          (p) =>
+                            `<button type="button" class="btn sync-peer-chip ${normalizePeerBaseUrl(peerUrl) === p.url ? "active-pill" : ""}" data-pick-peer="${escapeHtml(p.url)}" title="Connect to ${escapeHtml(p.device_name)} (${escapeHtml(p.url)})"><span class="sync-peer-dot"></span>${escapeHtml(p.device_name)} <span style="opacity:.7">(${escapeHtml(p.platform)} · ${p.rig_count} rigs)</span></button>`,
+                        )
+                        .join("")
+                    : `<span style="font-size:11px;color:var(--muted)">${scanningPeers ? "Scanning local network…" : "None detected yet"}</span>`
+                }
+                <button type="button" class="btn" id="syncScanPeersBtn" style="padding:3px 8px;font-size:11px;margin-left:auto" ${scanningPeers ? "disabled" : ""}>${scanningPeers ? "Scanning…" : "↻ Scan LAN"}</button>
+              </div>
+
               ${
                 peerManifest && activePreview
                   ? `
@@ -4582,6 +4613,13 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
           }
         });
         body.querySelector("#syncConnectBtn")?.addEventListener("click", connectPeer);
+        body.querySelector("#syncScanPeersBtn")?.addEventListener("click", scanLanPeers);
+        body.querySelectorAll<HTMLButtonElement>("[data-pick-peer]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            peerUrl = btn.dataset.pickPeer || "";
+            connectPeer();
+          });
+        });
 
         body.querySelectorAll<HTMLButtonElement>("#syncDirSeg [data-dir]").forEach((btn) => {
           btn.addEventListener("click", () => {
@@ -4715,7 +4753,8 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
         restoreScroll();
       };
 
-      // Load local manifest immediately and auto-connect if peer URL is already saved
+      // Load local manifest & discover nearby LAN peers immediately
+      scanLanPeers();
       fetchJson<SyncManifest>("/api/sync/manifest")
         .then((m) => {
           localManifest = m;

@@ -910,4 +910,176 @@ impl RigEngine {
             missing_plugins,
         })
     }
+
+    pub fn record_discovered_peer(&self, peer: DiscoveredPeer) {
+        if peer.instance_id == self.instance_id {
+            return;
+        }
+        self.discovered_peers
+            .lock()
+            .insert(peer.instance_id.clone(), peer);
+    }
+
+    pub fn list_discovered_peers(&self) -> Vec<DiscoveredPeer> {
+        let now = std::time::Instant::now();
+        let mut guard = self.discovered_peers.lock();
+        guard.retain(|_, p| {
+            p.last_seen
+                .map(|t| now.duration_since(t).as_secs() <= 20)
+                .unwrap_or(true)
+        });
+        let mut out: Vec<DiscoveredPeer> = guard.values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.device_name
+                .to_lowercase()
+                .cmp(&b.device_name.to_lowercase())
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        out
+    }
+
+    pub fn build_discovery_beacon_json(&self, http_port: u16) -> String {
+        let rig_count = self.rigs.lock().len();
+        let pkt = DiscoveryPacket {
+            app: "rigbuilder".into(),
+            kind: "announce".into(),
+            instance_id: self.instance_id.clone(),
+            device_name: device_name(),
+            platform: platform_name(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            port: http_port,
+            rig_count,
+        };
+        serde_json::to_string(&pkt).unwrap_or_default()
+    }
+}
+
+pub const DISCOVERY_PORT: u16 = 8788;
+pub const DISCOVERY_MCAST_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 255, 77, 87);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredPeer {
+    pub instance_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub version: String,
+    pub url: String,
+    pub ip: String,
+    pub port: u16,
+    pub rig_count: usize,
+    #[serde(skip)]
+    pub last_seen: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiscoveryPacket {
+    app: String,
+    kind: String, // "announce" | "probe"
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    rig_count: usize,
+}
+
+fn bind_discovery_socket() -> Result<tokio::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
+    let _ = sock.set_broadcast(true);
+    let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT);
+    sock.bind(&addr.into())?;
+    let _ = sock.join_multicast_v4(&DISCOVERY_MCAST_ADDR, &std::net::Ipv4Addr::UNSPECIFIED);
+    let _ = sock.set_multicast_loop_v4(true);
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(tokio::net::UdpSocket::from_std(std_sock)?)
+}
+
+/// Sends a one-shot UDP discovery probe so nearby RigBuilder instances reply immediately.
+pub async fn send_discovery_probe() {
+    let payload = br#"{"app":"rigbuilder","kind":"probe"}"#;
+    if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        let _ = sock.set_broadcast(true);
+        let mcast = std::net::SocketAddrV4::new(DISCOVERY_MCAST_ADDR, DISCOVERY_PORT);
+        let bcast = std::net::SocketAddrV4::new(std::net::Ipv4Addr::BROADCAST, DISCOVERY_PORT);
+        let _ = sock.send_to(payload, mcast).await;
+        let _ = sock.send_to(payload, bcast).await;
+    }
+}
+
+/// Spawns the background UDP multicast/broadcast LAN peer discovery task for this RigBuilder server.
+pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
+    tokio::spawn(async move {
+        let sock = match bind_discovery_socket() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("LAN peer discovery UDP bind failed: {}", e);
+                return;
+            }
+        };
+        tracing::info!(
+            "LAN peer discovery active (UDP {}:{} + broadcast)",
+            DISCOVERY_MCAST_ADDR,
+            DISCOVERY_PORT
+        );
+
+        let mcast = std::net::SocketAddrV4::new(DISCOVERY_MCAST_ADDR, DISCOVERY_PORT);
+        let bcast = std::net::SocketAddrV4::new(std::net::Ipv4Addr::BROADCAST, DISCOVERY_PORT);
+
+        // Send initial announce + probe right on startup
+        let init_msg = engine.build_discovery_beacon_json(http_port);
+        let _ = sock.send_to(init_msg.as_bytes(), mcast).await;
+        let _ = sock.send_to(init_msg.as_bytes(), bcast).await;
+        let probe = br#"{"app":"rigbuilder","kind":"probe"}"#;
+        let _ = sock.send_to(probe, mcast).await;
+        let _ = sock.send_to(probe, bcast).await;
+
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let msg = engine.build_discovery_beacon_json(http_port);
+                    let _ = sock.send_to(msg.as_bytes(), mcast).await;
+                    let _ = sock.send_to(msg.as_bytes(), bcast).await;
+                }
+                recv = sock.recv_from(&mut buf) => {
+                    let Ok((len, src)) = recv else { continue; };
+                    let Ok(pkt) = serde_json::from_slice::<DiscoveryPacket>(&buf[..len]) else { continue; };
+                    if pkt.app != "rigbuilder" {
+                        continue;
+                    }
+                    if pkt.kind == "probe" {
+                        let reply = engine.build_discovery_beacon_json(http_port);
+                        let target = std::net::SocketAddr::new(src.ip(), DISCOVERY_PORT);
+                        let _ = sock.send_to(reply.as_bytes(), target).await;
+                        let _ = sock.send_to(reply.as_bytes(), mcast).await;
+                    } else if pkt.kind == "announce" && !pkt.instance_id.is_empty() && pkt.port > 0 {
+                        let ip = src.ip().to_string();
+                        engine.record_discovered_peer(DiscoveredPeer {
+                            instance_id: pkt.instance_id,
+                            device_name: if pkt.device_name.is_empty() { ip.clone() } else { pkt.device_name },
+                            platform: pkt.platform,
+                            version: pkt.version,
+                            url: format!("http://{}:{}", ip, pkt.port),
+                            ip,
+                            port: pkt.port,
+                            rig_count: pkt.rig_count,
+                            last_seen: Some(std::time::Instant::now()),
+                        });
+                    }
+                }
+            }
+        }
+    });
 }

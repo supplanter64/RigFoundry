@@ -1643,6 +1643,31 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   font-size: 14px;
   color: var(--text);
 }
+.sync-peers-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.sync-peer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.sync-peer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  flex: none;
+}
 
 /* ---- Narrow Display Wrapping & Compactness ---- */
 @media (max-width: 760px) {
