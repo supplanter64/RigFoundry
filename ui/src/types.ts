@@ -292,6 +292,7 @@ export interface AppConfig {
   meters_enabled?: boolean;
   ui_mode?: UiMode | string;
   ui_profiles?: UiProfilesConfig;
+  sync_peer_url?: string | null;
 }
 
 export interface LanInfoDto {

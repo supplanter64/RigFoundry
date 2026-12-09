@@ -2,7 +2,7 @@ import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEng
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
-import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, openUiLayoutModal, updateGlobalEqSpectrum } from "./modals";
+import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame, UiMode, UiVisibilityConfig } from "./types";
 
@@ -1043,6 +1043,7 @@ function render() {
             <button type="button" class="btn" id="actRenameRig">Rename Rig…</button>
             <button type="button" class="btn" id="actExportRig">Export Rig (.rig.json)</button>
             <button type="button" class="btn" id="actImportRig">Import Rig (.json)…</button>
+            <button type="button" class="btn primary" id="actSyncModal">⇄ Sync &amp; Backup…</button>
             <button type="button" class="btn danger" id="actDeleteRig">Delete Rig…</button>
           </div>
           <input id="importRigFile" type="file" accept=".json,application/json" hidden />
@@ -1149,6 +1150,7 @@ function render() {
               <button type="button" class="btn menu-item ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn"><span>Audio Settings…</span><span class="app-menu-sub">${escapeHtml(s.config.output_device || "Select Device")}</span></button>
               <button type="button" class="btn menu-item ${isGlobalEqOpen() ? "active-pill" : ""}" id="eqBtn"><span>Global EQ</span><span class="app-menu-sub">${s.config.global_eq.enabled ? "On" : "Off"}</span></button>
               <button type="button" class="btn menu-item" id="assignBtn"><span>Assign / MIDI…</span><span class="app-menu-sub">Footswitches</span></button>
+              <button type="button" class="btn menu-item" id="menuSyncBtn"><span>⇄ Sync &amp; Backup…</span><span class="app-menu-sub">LAN / Bundle</span></button>
             </div>
 
             <div class="app-menu-sec">
@@ -2579,6 +2581,16 @@ function wireHeaderEvents(s: FullStateDto) {
     if (!file) return;
     const txt = await file.text();
     apiPost("/api/rigs/import", JSON.parse(txt));
+  });
+  document.getElementById("actSyncModal")?.addEventListener("click", () => {
+    setOpenPop(null);
+    render();
+    openSyncModal(s, () => refresh());
+  });
+  document.getElementById("menuSyncBtn")?.addEventListener("click", () => {
+    setOpenPop(null);
+    render();
+    openSyncModal(s, () => refresh());
   });
   document.getElementById("actDeleteRig")?.addEventListener("click", () => {
     openPop = null;

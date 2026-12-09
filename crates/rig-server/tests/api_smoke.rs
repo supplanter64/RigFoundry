@@ -1121,6 +1121,87 @@ fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
 }
 
 #[test]
+fn test_cross_platform_sync_manifest_preview_bundle_and_resource_streaming() {
+    let dir_a = std::env::temp_dir().join(format!("rigbuilder_sync_a_{}", uuid::Uuid::new_v4()));
+    let dir_b = std::env::temp_dir().join(format!("rigbuilder_sync_b_{}", uuid::Uuid::new_v4()));
+    let eng_a = RigEngine::new(Storage::new(dir_a.clone()).unwrap()).unwrap();
+    let eng_b = RigEngine::new(Storage::new(dir_b.clone()).unwrap()).unwrap();
+
+    // Persist peer URL on device A
+    eng_a.set_sync_peer_url(Some("http://192.168.4.65:8787/".into())).unwrap();
+    assert_eq!(eng_a.full_state().config.sync_peer_url.as_deref(), Some("http://192.168.4.65:8787"));
+
+    // Populate device A with a local IR, a custom rig referencing it, and a Block Preset
+    let wav = make_tiny_mono_wav_bytes();
+    let up = eng_a
+        .upload_capture_file("wav", "FloorCab.wav".into(), Some("SyncPack".into()), &wav)
+        .unwrap();
+    let rel_ir = up["path"].as_str().unwrap().to_string();
+    assert_eq!(rel_ir, "irs/SyncPack/FloorCab.wav");
+
+    let rig_a = eng_a.create_new_rig("Touring Lead Rig".into()).unwrap();
+    eng_a.load_plugin_into_slot(0, "builtin:overdrive", None).unwrap();
+    eng_a.set_slot_param(0, 0, 0.77).unwrap();
+    eng_a.load_plugin_into_slot(1, "builtin:ir_cab", None).unwrap();
+    eng_a.set_slot_file(1, rel_ir.clone()).unwrap();
+    eng_a.save_current_rig().unwrap();
+    eng_a.save_block_preset(0, "Touring OD Preset".into()).unwrap();
+
+    // Manifest & dry-run compatibility preview on device B
+    let manifest_a = eng_a.build_sync_manifest();
+    assert!(manifest_a.resources.iter().any(|r| r.path == rel_ir));
+    let preview = eng_b.preview_sync_manifest(&manifest_a);
+    let rig_prev = preview.rigs.iter().find(|r| r.id == rig_a.id).expect("rig in preview");
+    assert_eq!(rig_prev.change, "new");
+    assert_eq!(rig_prev.compatibility, "ready");
+    assert!(preview.missing_resources.contains(&rel_ir));
+
+    // Stream missing resource from A -> B
+    let bytes = eng_a.read_sync_resource(&rel_ir).unwrap();
+    assert_eq!(bytes, wav);
+    let (clean_p, _, written1) = eng_b.write_sync_resource(&rel_ir, &bytes).unwrap();
+    assert_eq!(clean_p, rel_ir);
+    assert!(written1);
+    // Second write of identical bytes is deduplicated
+    let (_, _, written2) = eng_b.write_sync_resource(&rel_ir, &bytes).unwrap();
+    assert!(!written2);
+
+    // Export bundle from A and import into B
+    let bundle = eng_a
+        .export_rig_bundle(rig_server::sync::SyncExportOpts {
+            rig_ids: Some(vec![rig_a.id.clone()]),
+            include_setlists: true,
+            include_block_presets: true,
+            include_global_eq: true,
+            include_resources: true,
+        })
+        .unwrap();
+    assert_eq!(bundle.rigs.len(), 1);
+    assert_eq!(bundle.resources.len(), 1);
+
+    let imp = eng_b
+        .import_rig_bundle(rig_server::sync::SyncImportRequest {
+            bundle,
+            auto_map_plugins: true,
+            overwrite_existing: true,
+        })
+        .unwrap();
+    assert_eq!(imp.rigs_added, 1);
+    assert_eq!(imp.block_presets_synced, 1);
+    assert!(eng_b.full_state().rigs.iter().any(|r| r.id == rig_a.id));
+    assert!(eng_b.list_block_presets().iter().any(|p| p.name == "Touring OD Preset"));
+
+    // Subsequent preview on B now reports rig as "same" and zero missing resources!
+    let preview2 = eng_b.preview_sync_manifest(&manifest_a);
+    let rig_prev2 = preview2.rigs.iter().find(|r| r.id == rig_a.id).unwrap();
+    assert_eq!(rig_prev2.change, "same");
+    assert!(preview2.missing_resources.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

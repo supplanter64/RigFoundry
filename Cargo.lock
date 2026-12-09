@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "rig-audio"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "alsa",
  "anyhow",
@@ -3212,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "rig-core"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "rig-dsp"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "anyhow",
  "hound",
@@ -3240,10 +3240,11 @@ dependencies = [
 
 [[package]]
 name = "rig-plugins"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "libc",
  "parking_lot",
  "rack",
  "rig-core",
@@ -3255,10 +3256,11 @@ dependencies = [
 
 [[package]]
 name = "rig-server"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
  "futures-util",
@@ -3280,7 +3282,7 @@ dependencies = [
 
 [[package]]
 name = "rigbuilder-app"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "anyhow",
  "rig-core",

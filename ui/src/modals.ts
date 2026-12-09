@@ -4166,3 +4166,567 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
     false,
   );
 }
+
+interface SyncPluginRef {
+  uid: string;
+  name: string;
+  manufacturer: string;
+  format: PluginFormat;
+}
+
+interface SyncResourceMeta {
+  path: string;
+  kind: string;
+  size_bytes: number;
+  hash: string;
+}
+
+interface SyncManifest {
+  format_version: number;
+  device_name: string;
+  platform: string;
+  version: string;
+  rigs: { id: string; name: string; color: string; updated_at: string; slot_count: number; plugins: SyncPluginRef[]; resources: string[] }[];
+  setlists: { id: string; name: string; rig_ids: string[] }[];
+  block_presets: { id: string; name: string; plugin_uid: string; plugin_name: string; format: PluginFormat }[];
+  global_eq_presets: string[];
+  resources: SyncResourceMeta[];
+  plugins: SyncPluginRef[];
+}
+
+interface SyncPluginCheck {
+  slot: number;
+  name: string;
+  format: PluginFormat;
+  status: "exact" | "mapped" | "missing";
+  mapped_to_uid?: string;
+  mapped_to_name?: string;
+  mapped_to_format?: PluginFormat;
+}
+
+interface SyncRigPreview {
+  id: string;
+  name: string;
+  change: "new" | "update" | "same";
+  compatibility: "ready" | "mapped" | "partial";
+  plugin_checks: SyncPluginCheck[];
+  missing_resources: string[];
+}
+
+interface SyncPreviewReport {
+  target_device: string;
+  target_platform: string;
+  rigs: SyncRigPreview[];
+  block_presets: { id: string; name: string; change: string; compatibility: string; mapped_to_name?: string }[];
+  setlists_count: number;
+  eq_presets_count: number;
+  missing_resources: string[];
+  missing_bytes: number;
+}
+
+interface SyncImportResult {
+  ok: boolean;
+  rigs_added: number;
+  rigs_updated: number;
+  rigs_skipped: number;
+  setlists_synced: number;
+  block_presets_synced: number;
+  eq_presets_synced: number;
+  resources_written: number;
+  plugins_mapped: number;
+  missing_plugins: string[];
+}
+
+function normalizePeerBaseUrl(raw: string): string {
+  let u = raw.trim().replace(/\/+$/, "");
+  if (u && !/^https?:\/\//i.test(u)) {
+    u = `http://${u}`;
+  }
+  return u;
+}
+
+function formatBytesShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
+  let tab: "lan" | "bundle" = "lan";
+  let peerUrl = s.config.sync_peer_url || "";
+  let direction: "push" | "pull" = "push";
+  let autoMapPlugins = true;
+  let overwriteExisting = true;
+  let includeExtras = true;
+  let includeResources = true;
+
+  let localManifest: SyncManifest | null = null;
+  let peerManifest: SyncManifest | null = null;
+  let pushPreview: SyncPreviewReport | null = null;
+  let pullPreview: SyncPreviewReport | null = null;
+  let selectedRigIds = new Set<string>();
+  let busyMsg: string | null = null;
+  let errMsg: string | null = null;
+
+  const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
+    const res = await fetch(url, init);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    return data as T;
+  };
+
+  openModalShell(
+    "Cross-Platform Sync & Backup",
+    (body, close) => {
+      const resetRigSelectionForDirection = () => {
+        const prev = direction === "push" ? pushPreview : pullPreview;
+        selectedRigIds = new Set<string>();
+        if (prev) {
+          for (const r of prev.rigs) {
+            if (r.change !== "same") {
+              selectedRigIds.add(r.id);
+            }
+          }
+          if (selectedRigIds.size === 0) {
+            for (const r of prev.rigs) selectedRigIds.add(r.id);
+          }
+        }
+      };
+
+      const connectPeer = async () => {
+        const cleanUrl = normalizePeerBaseUrl(peerUrl);
+        if (!cleanUrl) {
+          errMsg = "Enter a peer RigBuilder URL (e.g. http://192.168.4.65:8787)";
+          render();
+          return;
+        }
+        peerUrl = cleanUrl;
+        errMsg = null;
+        busyMsg = `Connecting to ${cleanUrl}…`;
+        render();
+        try {
+          await apiPost("/api/config/sync-peer", { url: cleanUrl }).catch(() => {});
+          const [loc, rem] = await Promise.all([
+            fetchJson<SyncManifest>("/api/sync/manifest"),
+            fetchJson<SyncManifest>(`${cleanUrl}/api/sync/manifest`),
+          ]);
+          localManifest = loc;
+          peerManifest = rem;
+          busyMsg = "Comparing rigs, plugins, and local captures…";
+          render();
+          const [pushP, pullP] = await Promise.all([
+            fetchJson<SyncPreviewReport>(`${cleanUrl}/api/sync/preview`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(loc),
+            }),
+            fetchJson<SyncPreviewReport>("/api/sync/preview", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(rem),
+            }),
+          ]);
+          pushPreview = pushP;
+          pullPreview = pullP;
+          resetRigSelectionForDirection();
+          busyMsg = null;
+          render();
+        } catch (e) {
+          busyMsg = null;
+          errMsg = `Could not reach ${cleanUrl}: ${e instanceof Error ? e.message : String(e)}`;
+          render();
+        }
+      };
+
+      const runLanSync = async () => {
+        const cleanUrl = normalizePeerBaseUrl(peerUrl);
+        const preview = direction === "push" ? pushPreview : pullPreview;
+        if (!preview || !localManifest || !peerManifest) return;
+        const srcBase = direction === "push" ? "" : cleanUrl;
+        const dstBase = direction === "push" ? cleanUrl : "";
+        const rigIds = Array.from(selectedRigIds);
+
+        errMsg = null;
+        busyMsg = "Preparing sync…";
+        render();
+
+        try {
+          // 1. Stream missing .nam / .wav resources directly one-by-one so large libraries never hit body limits
+          let streamedCount = 0;
+          if (includeResources && preview.missing_resources.length > 0) {
+            const total = preview.missing_resources.length;
+            for (let i = 0; i < total; i++) {
+              const relPath = preview.missing_resources[i];
+              busyMsg = `Transferring capture ${i + 1}/${total}: ${relPath}`;
+              render();
+              const dl = await fetch(`${srcBase}/api/sync/resource?path=${encodeURIComponent(relPath)}`);
+              if (!dl.ok) continue;
+              const blob = await dl.arrayBuffer();
+              const up = await fetch(`${dstBase}/api/sync/resource?path=${encodeURIComponent(relPath)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/octet-stream" },
+                body: blob,
+              });
+              if (up.ok) streamedCount += 1;
+            }
+          }
+
+          // 2. Export selected rigs/setlists/presets (without re-embedding resources already streamed)
+          busyMsg = direction === "push" ? `Pushing rigs to ${peerManifest.device_name}…` : `Pulling rigs from ${peerManifest.device_name}…`;
+          render();
+          const bundle = await fetchJson<Record<string, unknown>>(`${srcBase}/api/sync/export`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rig_ids: rigIds,
+              include_setlists: includeExtras,
+              include_block_presets: includeExtras,
+              include_global_eq: includeExtras,
+              include_resources: false,
+            }),
+          });
+
+          const res = await fetchJson<SyncImportResult>(`${dstBase}/api/sync/import`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              bundle,
+              auto_map_plugins: autoMapPlugins,
+              overwrite_existing: overwriteExisting,
+            }),
+          });
+
+          busyMsg = null;
+          const parts: string[] = [];
+          if (res.rigs_added > 0) parts.push(`${res.rigs_added} added`);
+          if (res.rigs_updated > 0) parts.push(`${res.rigs_updated} updated`);
+          if (streamedCount > 0) parts.push(`${streamedCount} captures transferred`);
+          if (res.block_presets_synced > 0) parts.push(`${res.block_presets_synced} presets`);
+          if (res.plugins_mapped > 0) parts.push(`${res.plugins_mapped} plugins auto-mapped`);
+          showToast(
+            `${direction === "push" ? "Pushed to" : "Pulled from"} ${peerManifest.device_name}: ${parts.join(", ") || "up to date"}`,
+            true,
+          );
+          onSynced?.();
+          await connectPeer();
+        } catch (e) {
+          busyMsg = null;
+          errMsg = `Sync failed: ${e instanceof Error ? e.message : String(e)}`;
+          render();
+        }
+      };
+
+      const render = () => {
+        const restoreScroll = beginModalRender(body);
+        const activePreview = direction === "push" ? pushPreview : pullPreview;
+        const lv2Count = peerManifest ? peerManifest.plugins.filter((p) => p.format === "lv2").length : 0;
+        const vstCount = peerManifest ? peerManifest.plugins.filter((p) => p.format === "vst3").length : 0;
+        const auCount = peerManifest ? peerManifest.plugins.filter((p) => p.format === "au").length : 0;
+
+        body.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <div class="seg" id="syncTabSeg">
+                <button type="button" data-tab="lan" class="${tab === "lan" ? "active" : ""}">⇄ LAN Device Sync</button>
+                <button type="button" data-tab="bundle" class="${tab === "bundle" ? "active" : ""}">📦 Offline .rigbundle</button>
+              </div>
+              ${
+                localManifest
+                  ? `<span class="label-xs">This Device: ${escapeHtml(localManifest.device_name)} (${escapeHtml(localManifest.platform)})</span>`
+                  : ""
+              }
+            </div>
+
+            ${errMsg ? `<div class="sync-alert err">${escapeHtml(errMsg)}</div>` : ""}
+            ${busyMsg ? `<div class="sync-alert busy">⏳ ${escapeHtml(busyMsg)}</div>` : ""}
+
+            ${
+              tab === "lan"
+                ? `
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                <input type="text" class="input-field" id="syncPeerInput" value="${escapeHtml(peerUrl)}" placeholder="Peer RigBuilder URL, e.g. http://192.168.4.65:8787" style="flex:1;min-width:220px" />
+                <button type="button" class="btn primary" id="syncConnectBtn" ${busyMsg ? "disabled" : ""}>Connect &amp; Compare</button>
+              </div>
+
+              ${
+                peerManifest && activePreview
+                  ? `
+                <div class="sync-peer-card">
+                  <div>
+                    <div style="font-weight:600;font-size:13px">${escapeHtml(peerManifest.device_name)} <span class="pill">${escapeHtml(peerManifest.platform)}</span> <span class="pill">v${escapeHtml(peerManifest.version)}</span></div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:2px">${peerManifest.rigs.length} rigs · ${peerManifest.resources.length} local captures · ${auCount ? `${auCount} AU · ` : ""}${vstCount} VST3 · ${lv2Count} LV2</div>
+                  </div>
+                  <div class="seg" id="syncDirSeg">
+                    <button type="button" data-dir="push" class="${direction === "push" ? "active" : ""}">Push → ${escapeHtml(peerManifest.device_name)}</button>
+                    <button type="button" data-dir="pull" class="${direction === "pull" ? "active" : ""}">Pull ← ${escapeHtml(peerManifest.device_name)}</button>
+                  </div>
+                </div>
+
+                <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
+                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptMap" ${autoMapPlugins ? "checked" : ""} /> Auto-map plugins (AU ↔ VST3 ↔ LV2)</label>
+                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptOver" ${overwriteExisting ? "checked" : ""} /> Overwrite existing rigs</label>
+                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptExtras" ${includeExtras ? "checked" : ""} /> Setlists, Block Presets &amp; EQ</label>
+                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptRes" ${includeResources ? "checked" : ""} /> Missing .nam/.wav (${activePreview.missing_resources.length} · ${formatBytesShort(activePreview.missing_bytes)})</label>
+                </div>
+
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <span class="label-xs">Rigs (${selectedRigIds.size} of ${activePreview.rigs.length} selected)</span>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="btn" id="syncSelAll" style="padding:3px 8px;font-size:11px">Select All</button>
+                    <button type="button" class="btn" id="syncSelCompat" style="padding:3px 8px;font-size:11px">Compatible Only</button>
+                    <button type="button" class="btn" id="syncSelNone" style="padding:3px 8px;font-size:11px">None</button>
+                  </div>
+                </div>
+
+                <div class="sync-list">
+                  ${
+                    activePreview.rigs.length === 0
+                      ? `<div class="bp-empty">No rigs on source device.</div>`
+                      : activePreview.rigs
+                          .map((r) => {
+                            const checked = selectedRigIds.has(r.id);
+                            const mapped = r.plugin_checks.filter((c) => c.status === "mapped");
+                            const missing = r.plugin_checks.filter((c) => c.status === "missing");
+                            const compatPill =
+                              r.compatibility === "ready"
+                                ? `<span class="pill builtin">✓ Ready</span>`
+                                : r.compatibility === "mapped"
+                                  ? `<span class="pill lv2">⇄ Mapped (${mapped.length})</span>`
+                                  : `<span class="pill warn">⚠ Missing (${missing.length})</span>`;
+                            const changePill =
+                              r.change === "new"
+                                ? `<span class="pill au">New</span>`
+                                : r.change === "update"
+                                  ? `<span class="pill vst3">Update</span>`
+                                  : `<span class="pill">Same</span>`;
+                            const detailLines: string[] = [];
+                            if (mapped.length > 0) {
+                              detailLines.push(
+                                `Maps: ${mapped.map((m) => `${m.name} (${m.format.toUpperCase()} → ${(m.mapped_to_format || "").toUpperCase()})`).join(", ")}`,
+                              );
+                            }
+                            if (missing.length > 0) {
+                              detailLines.push(
+                                `Not on ${activePreview.target_device}: ${missing.map((m) => `${m.name} (${m.format.toUpperCase()})`).join(", ")}`,
+                              );
+                            }
+                            if (r.missing_resources.length > 0) {
+                              detailLines.push(`Will copy ${r.missing_resources.length} capture file${r.missing_resources.length === 1 ? "" : "s"}`);
+                            }
+                            return `
+                              <label class="sync-row">
+                                <input type="checkbox" data-rig-chk="${escapeHtml(r.id)}" ${checked ? "checked" : ""} />
+                                <div class="sync-meta">
+                                  <div class="sync-title">${escapeHtml(r.name)}</div>
+                                  ${detailLines.length > 0 ? `<div class="sync-sub">${escapeHtml(detailLines.join(" · "))}</div>` : `<div class="sync-sub">100% compatible on ${escapeHtml(activePreview.target_device)}</div>`}
+                                </div>
+                                <div class="sync-pills">${changePill}${compatPill}</div>
+                              </label>
+                            `;
+                          })
+                          .join("")
+                  }
+                </div>
+
+                <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--line)">
+                  <button type="button" class="btn" data-close-sync>Close</button>
+                  <button type="button" class="btn primary" id="syncRunBtn" ${busyMsg || (selectedRigIds.size === 0 && !includeExtras && !includeResources) ? "disabled" : ""}>
+                    ${direction === "push" ? `Push ${selectedRigIds.size} Rig${selectedRigIds.size === 1 ? "" : "s"} → ${escapeHtml(peerManifest.device_name)}` : `Pull ${selectedRigIds.size} Rig${selectedRigIds.size === 1 ? "" : "s"} ← ${escapeHtml(peerManifest.device_name)}`}
+                  </button>
+                </div>
+              `
+                  : `<div class="bp-empty">Enter another RigBuilder machine's LAN URL (such as your Linux floor unit <code>http://192.168.4.65:8787</code>) and click <strong>Connect &amp; Compare</strong> to preview cross-platform compatibility before syncing.</div>`
+              }
+            `
+                : `
+              <div class="sync-bundle-grid">
+                <div class="sync-bundle-card">
+                  <h4>Export Portable Backup (.rigbundle.json)</h4>
+                  <p style="font-size:12px;color:var(--muted);margin:0">Packages all your Rigs, Setlists, Global Block Presets, Global EQ Presets, and referenced local <code>.nam</code> / <code>.wav</code> files into a single self-contained file for backup or USB transfer.</p>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="bndIncRes" ${includeResources ? "checked" : ""} /> Embed local .nam &amp; .wav captures</label>
+                  <button type="button" class="btn primary" id="bndExportBtn" ${busyMsg ? "disabled" : ""}>⬇ Export .rigbundle.json</button>
+                </div>
+
+                <div class="sync-bundle-card">
+                  <h4>Import Backup Bundle (.rigbundle.json)</h4>
+                  <p style="font-size:12px;color:var(--muted);margin:0">Restores rigs, presets, and embedded captures into this device's local library, automatically mapping AU ↔ VST3 ↔ LV2 plugins where available.</p>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="bndAutoMap" ${autoMapPlugins ? "checked" : ""} /> Auto-map cross-platform plugins</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="bndOver" ${overwriteExisting ? "checked" : ""} /> Overwrite existing rigs with same ID</label>
+                  <button type="button" class="btn primary" id="bndImportBtn" ${busyMsg ? "disabled" : ""}>⬆ Choose .rigbundle.json to Import…</button>
+                  <input type="file" id="bndImportFile" accept=".json,.rigbundle,application/json" hidden />
+                </div>
+              </div>
+            `
+            }
+          </div>
+        `;
+
+        body.querySelectorAll<HTMLButtonElement>("#syncTabSeg [data-tab]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            tab = btn.dataset.tab === "bundle" ? "bundle" : "lan";
+            errMsg = null;
+            render();
+          });
+        });
+
+        const peerInput = body.querySelector<HTMLInputElement>("#syncPeerInput");
+        peerInput?.addEventListener("input", () => {
+          peerUrl = peerInput.value;
+        });
+        peerInput?.addEventListener("keydown", (ke) => {
+          if (ke.key === "Enter") {
+            ke.preventDefault();
+            connectPeer();
+          }
+        });
+        body.querySelector("#syncConnectBtn")?.addEventListener("click", connectPeer);
+
+        body.querySelectorAll<HTMLButtonElement>("#syncDirSeg [data-dir]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            direction = btn.dataset.dir === "pull" ? "pull" : "push";
+            resetRigSelectionForDirection();
+            render();
+          });
+        });
+
+        body.querySelector<HTMLInputElement>("#syncOptMap")?.addEventListener("change", (e) => {
+          autoMapPlugins = (e.target as HTMLInputElement).checked;
+        });
+        body.querySelector<HTMLInputElement>("#syncOptOver")?.addEventListener("change", (e) => {
+          overwriteExisting = (e.target as HTMLInputElement).checked;
+        });
+        body.querySelector<HTMLInputElement>("#syncOptExtras")?.addEventListener("change", (e) => {
+          includeExtras = (e.target as HTMLInputElement).checked;
+          render();
+        });
+        body.querySelector<HTMLInputElement>("#syncOptRes")?.addEventListener("change", (e) => {
+          includeResources = (e.target as HTMLInputElement).checked;
+          render();
+        });
+
+        body.querySelector("#syncSelAll")?.addEventListener("click", () => {
+          if (!activePreview) return;
+          selectedRigIds = new Set(activePreview.rigs.map((r) => r.id));
+          render();
+        });
+        body.querySelector("#syncSelCompat")?.addEventListener("click", () => {
+          if (!activePreview) return;
+          selectedRigIds = new Set(
+            activePreview.rigs.filter((r) => r.compatibility !== "partial").map((r) => r.id),
+          );
+          render();
+        });
+        body.querySelector("#syncSelNone")?.addEventListener("click", () => {
+          selectedRigIds = new Set();
+          render();
+        });
+
+        body.querySelectorAll<HTMLInputElement>("[data-rig-chk]").forEach((cb) => {
+          cb.addEventListener("change", () => {
+            const id = cb.dataset.rigChk!;
+            if (cb.checked) selectedRigIds.add(id);
+            else selectedRigIds.delete(id);
+            render();
+          });
+        });
+
+        body.querySelector("#syncRunBtn")?.addEventListener("click", runLanSync);
+        body.querySelector("[data-close-sync]")?.addEventListener("click", close);
+
+        // Offline Bundle tab handlers
+        body.querySelector<HTMLInputElement>("#bndIncRes")?.addEventListener("change", (e) => {
+          includeResources = (e.target as HTMLInputElement).checked;
+        });
+        body.querySelector<HTMLInputElement>("#bndAutoMap")?.addEventListener("change", (e) => {
+          autoMapPlugins = (e.target as HTMLInputElement).checked;
+        });
+        body.querySelector<HTMLInputElement>("#bndOver")?.addEventListener("change", (e) => {
+          overwriteExisting = (e.target as HTMLInputElement).checked;
+        });
+
+        body.querySelector("#bndExportBtn")?.addEventListener("click", async () => {
+          busyMsg = "Exporting portable .rigbundle.json…";
+          errMsg = null;
+          render();
+          try {
+            const bundle = await fetchJson<Record<string, unknown>>("/api/sync/export", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                include_setlists: true,
+                include_block_presets: true,
+                include_global_eq: true,
+                include_resources: includeResources,
+              }),
+            });
+            const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            const stamp = new Date().toISOString().slice(0, 10);
+            a.download = `RigBuilder_Backup_${stamp}.rigbundle.json`;
+            a.click();
+            busyMsg = null;
+            showToast("Exported portable .rigbundle.json backup", true);
+            render();
+          } catch (e) {
+            busyMsg = null;
+            errMsg = `Export failed: ${e instanceof Error ? e.message : String(e)}`;
+            render();
+          }
+        });
+
+        const fileInp = body.querySelector<HTMLInputElement>("#bndImportFile");
+        body.querySelector("#bndImportBtn")?.addEventListener("click", () => fileInp?.click());
+        fileInp?.addEventListener("change", async () => {
+          const f = fileInp.files?.[0];
+          if (!f) return;
+          busyMsg = `Importing ${f.name}…`;
+          errMsg = null;
+          render();
+          try {
+            const txt = await f.text();
+            const bundle = JSON.parse(txt);
+            const res = await fetchJson<SyncImportResult>("/api/sync/import", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                bundle,
+                auto_map_plugins: autoMapPlugins,
+                overwrite_existing: overwriteExisting,
+              }),
+            });
+            busyMsg = null;
+            fileInp.value = "";
+            showToast(
+              `Imported ${res.rigs_added} new & ${res.rigs_updated} updated rigs, ${res.resources_written} captures${res.plugins_mapped > 0 ? `, ${res.plugins_mapped} mapped` : ""}`,
+              true,
+            );
+            onSynced?.();
+            render();
+          } catch (e) {
+            busyMsg = null;
+            errMsg = `Import failed: ${e instanceof Error ? e.message : String(e)}`;
+            render();
+          }
+        });
+
+        restoreScroll();
+      };
+
+      // Load local manifest immediately and auto-connect if peer URL is already saved
+      fetchJson<SyncManifest>("/api/sync/manifest")
+        .then((m) => {
+          localManifest = m;
+          render();
+          if (peerUrl) {
+            connectPeer();
+          }
+        })
+        .catch(() => render());
+    },
+    true,
+    "rigbuilder.modalSize.sync",
+  );
+}

@@ -948,6 +948,9 @@ pub struct AppConfig {
     /// Independent visibility configurations for the Advanced and Simple UI modes.
     #[serde(default)]
     pub ui_profiles: UiProfilesConfig,
+    /// Last connected LAN sync peer URL (e.g. "http://192.168.4.65:8787").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_peer_url: Option<String>,
 }
 
 impl AppConfig {
@@ -1000,6 +1003,7 @@ impl Default for AppConfig {
             meters_enabled: true,
             ui_mode: default_ui_mode(),
             ui_profiles: UiProfilesConfig::default(),
+            sync_peer_url: None,
         }
     }
 }

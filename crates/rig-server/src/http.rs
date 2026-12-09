@@ -1,8 +1,9 @@
 use crate::engine::{RigEngine, ServerEvent};
+use crate::sync::{SyncExportOpts, SyncImportRequest, SyncManifest};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -141,6 +142,20 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/config/theme", post(set_theme))
         .route("/api/config/meters", post(set_meters_enabled))
         .route("/api/config/ui", post(set_ui_config))
+        .route("/api/config/sync-peer", post(set_sync_peer_url))
+        .route("/api/sync/manifest", get(get_sync_manifest))
+        .route("/api/sync/preview", post(preview_sync_manifest))
+        .route("/api/sync/export", post(export_sync_bundle))
+        .route(
+            "/api/sync/import",
+            post(import_sync_bundle).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sync/resource",
+            get(download_sync_resource)
+                .post(upload_sync_resource)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/ws", get(ws_handler))
         .with_state(engine);
 
@@ -1189,6 +1204,80 @@ struct UiConfigReq {
 async fn set_ui_config(State(eng): State<Arc<RigEngine>>, Json(req): Json<UiConfigReq>) -> ApiResult {
     eng.set_ui_config(req.ui_mode, req.ui_profiles)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SyncPeerReq {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn set_sync_peer_url(State(eng): State<Arc<RigEngine>>, Json(req): Json<SyncPeerReq>) -> ApiResult {
+    eng.set_sync_peer_url(req.url)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_sync_manifest(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let manifest = tokio::task::spawn_blocking(move || eng.build_sync_manifest()).await?;
+    Ok(Json(serde_json::to_value(manifest)?))
+}
+
+async fn preview_sync_manifest(
+    State(eng): State<Arc<RigEngine>>,
+    Json(incoming): Json<SyncManifest>,
+) -> ApiResult {
+    let report = tokio::task::spawn_blocking(move || eng.preview_sync_manifest(&incoming)).await?;
+    Ok(Json(serde_json::to_value(report)?))
+}
+
+async fn export_sync_bundle(
+    State(eng): State<Arc<RigEngine>>,
+    Json(opts): Json<SyncExportOpts>,
+) -> ApiResult {
+    let bundle = tokio::task::spawn_blocking(move || eng.export_rig_bundle(opts)).await??;
+    Ok(Json(serde_json::to_value(bundle)?))
+}
+
+async fn import_sync_bundle(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<SyncImportRequest>,
+) -> ApiResult {
+    let res = tokio::task::spawn_blocking(move || eng.import_rig_bundle(req)).await??;
+    Ok(Json(serde_json::to_value(res)?))
+}
+
+#[derive(Deserialize)]
+struct SyncResourceQuery {
+    path: String,
+}
+
+async fn download_sync_resource(
+    State(eng): State<Arc<RigEngine>>,
+    Query(q): Query<SyncResourceQuery>,
+) -> Result<Response, ApiError> {
+    let path = q.path;
+    let bytes = tokio::task::spawn_blocking(move || eng.read_sync_resource(&path)).await??;
+    Ok((
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn upload_sync_resource(
+    State(eng): State<Arc<RigEngine>>,
+    Query(q): Query<SyncResourceQuery>,
+    body: Bytes,
+) -> ApiResult {
+    let path = q.path;
+    let (clean_path, hash, written) =
+        tokio::task::spawn_blocking(move || eng.write_sync_resource(&path, &body)).await??;
+    Ok(Json(json!({
+        "ok": true,
+        "path": clean_path,
+        "hash": hash,
+        "written": written,
+    })))
 }
 
 // ---- WebSocket Live Stream ----

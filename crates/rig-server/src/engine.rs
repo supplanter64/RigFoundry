@@ -227,9 +227,9 @@ pub struct RigEngine {
     pub plugin_host: Arc<PluginHost>,
     audio: Mutex<AudioEngine>,
     midi: Mutex<MidiManager>,
-    rigs: Mutex<Vec<Rig>>,
-    setlists: Mutex<Vec<Setlist>>,
-    active_rig: Mutex<Rig>,
+    pub(crate) rigs: Mutex<Vec<Rig>>,
+    pub(crate) setlists: Mutex<Vec<Setlist>>,
+    pub(crate) active_rig: Mutex<Rig>,
     active_setlist_id: Mutex<Option<String>>,
     history: Mutex<RigHistory>,
     slot_processors: Mutex<Vec<Option<SharedProcessor>>>,
@@ -2262,7 +2262,7 @@ impl RigEngine {
         self.block_presets.lock().clone()
     }
 
-    fn refresh_block_presets_cache(&self) {
+    pub(crate) fn refresh_block_presets_cache(&self) {
         if let Ok(list) = self.storage.list_block_presets() {
             let summaries: Vec<BlockPresetSummary> = list.into_iter().map(|p| p.summary()).collect();
             *self.block_presets.lock() = summaries;
