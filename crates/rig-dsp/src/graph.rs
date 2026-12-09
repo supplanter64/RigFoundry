@@ -872,6 +872,18 @@ impl DspGraph {
 
     /// Process a stereo block in-place (planar slices of length `n <= max_block`).
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
+        // Prevent Intel/AMD x86_64 subnormal/denormal float microcode traps (which can spike
+        // silent IIR reverb/delay/EQ filters from ~1% CPU to >100% CPU after ~10s of silence).
+        #[cfg(target_arch = "x86_64")]
+        #[allow(deprecated)]
+        unsafe {
+            const FTZ_DAZ: u32 = 0x8040; // MXCSR FTZ (bit 15) | DAZ (bit 6)
+            let csr = std::arch::x86_64::_mm_getcsr();
+            if (csr & FTZ_DAZ) != FTZ_DAZ {
+                std::arch::x86_64::_mm_setcsr(csr | FTZ_DAZ);
+            }
+        }
+
         let t0 = Instant::now();
         self.drain_commands();
 
