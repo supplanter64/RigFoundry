@@ -19,6 +19,34 @@ fn test_load_and_process_builtin_blocks() {
 }
 
 #[test]
+fn test_lv2_scan_and_process_if_available() {
+    let found = rig_plugins::scan_lv2_plugins();
+    if !rig_plugins::lv2::is_available() || found.is_empty() {
+        // Graceful fallback when liblilv-0 or LV2 bundles are not installed on this machine
+        let host = PluginHost::new(Vec::new());
+        assert!(host.load_processor("lv2:http://example.invalid/nonexistent", 48000.0, 128).is_err());
+        return;
+    }
+    let host = PluginHost::new(found.clone());
+    let first = &found[0];
+    let (desc, mut proc) = host
+        .load_processor(&first.uid, 48000.0, 128)
+        .expect("load first discovered LV2 plugin");
+    assert_eq!(desc.format, PluginFormat::Lv2);
+    let in_l = vec![0.2_f32; 128];
+    let in_r = vec![0.2_f32; 128];
+    let mut out_l = vec![0.0_f32; 128];
+    let mut out_r = vec![0.0_f32; 128];
+    proc.process(&in_l, &in_r, &mut out_l, &mut out_r);
+    assert!(out_l.iter().all(|s| s.is_finite()));
+    assert!(out_r.iter().all(|s| s.is_finite()));
+    if let Some(b64) = proc.get_state_b64().unwrap() {
+        proc.set_state_b64(&b64).unwrap();
+    }
+    proc.reset();
+}
+
+#[test]
 #[ignore = "Scans host OS AudioUnit plugins; run with -- --ignored --nocapture"]
 fn test_host_real_au_plugin() {
     let scanner = rack::au::AudioUnitScanner::new().expect("AU scanner");

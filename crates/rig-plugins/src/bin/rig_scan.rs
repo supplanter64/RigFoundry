@@ -124,6 +124,12 @@ fn scan_linux_isolated() -> Vec<rig_core::PluginDescriptor> {
         }
     }
 
+    for desc in rig_plugins::scan_lv2_plugins() {
+        if seen_uids.insert(desc.uid.clone()) {
+            out.push(desc);
+        }
+    }
+
     out.sort_by(|a, b| {
         a.name
             .to_lowercase()

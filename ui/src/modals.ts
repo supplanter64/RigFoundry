@@ -373,10 +373,11 @@ export async function openPluginPicker(
           <button type="button" data-v="recent">Recent</button>
           <button type="button" data-v="au">AU</button>
           <button type="button" data-v="vst3">VST3</button>
+          <button type="button" data-v="lv2">LV2</button>
           <button type="button" data-v="builtin">Built-in</button>
         </div>
         <input type="search" class="input-field" data-q placeholder="Search plugins, amps, delays, manufacturers…" style="flex:1;min-width:min(180px,100%)" />
-        <button type="button" class="btn" data-rescan>↻ Rescan AU / VST3</button>
+        <button type="button" class="btn" data-rescan>↻ Rescan Plugins</button>
         ${opts?.onDeleteSlot ? `<button type="button" class="btn danger" data-del-slot title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap" data-cats></div>
@@ -436,8 +437,10 @@ export async function openPluginPicker(
 
       const auN = catalog.filter((p) => p.format === "au").length;
       const vstN = catalog.filter((p) => p.format === "vst3").length;
+      const lv2N = catalog.filter((p) => p.format === "lv2").length;
+      const builtinN = catalog.length - auN - vstN - lv2N;
       const favN = catalog.filter((p) => p.favorite).length;
-      countEl.textContent = `Showing ${filtered.length} of ${catalog.length} blocks (${favN} ★ · ${auN} AU · ${vstN} VST3 · ${catalog.length - auN - vstN} Built-in)`;
+      countEl.textContent = `Showing ${filtered.length} of ${catalog.length} blocks (${favN} ★ · ${auN} AU · ${vstN} VST3 · ${lv2N} LV2 · ${builtinN} Built-in)`;
 
       if (filtered.length === 0) {
         const emptyHint =
@@ -445,8 +448,8 @@ export async function openPluginPicker(
             ? `<div style="font-size:12px">Click the ☆ star on any plugin card to pin your go-to amps, pedals, and reverbs here.</div>`
             : fmtFilter === "recent"
               ? `<div style="font-size:12px">Plugins you load into slots will automatically appear here.</div>`
-              : auN + vstN === 0
-                ? `<div style="font-size:12px">Click <strong>Rescan AU / VST3</strong> to discover installed macOS AudioUnits and VST3 plugins.</div>`
+              : auN + vstN + lv2N === 0
+                ? `<div style="font-size:12px">Click <strong>Rescan Plugins</strong> to discover installed AU, VST3, and LV2 plugins.</div>`
                 : "";
         listEl.innerHTML = `<div class="empty-cta" style="grid-column:1/-1">
           <div>No plugins match your filter.</div>

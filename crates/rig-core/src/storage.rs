@@ -30,6 +30,7 @@ impl Storage {
         fs::create_dir_all(root.join("nam"))?;
         fs::create_dir_all(root.join("di"))?;
         fs::create_dir_all(root.join("plugins").join("vst3"))?;
+        fs::create_dir_all(root.join("plugins").join("lv2"))?;
         Ok(Self { root })
     }
 
@@ -55,6 +56,10 @@ impl Storage {
 
     pub fn vst3_plugins_dir(&self) -> PathBuf {
         self.root.join("plugins").join("vst3")
+    }
+
+    pub fn lv2_plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins").join("lv2")
     }
 
     fn rigs_dir(&self) -> PathBuf {

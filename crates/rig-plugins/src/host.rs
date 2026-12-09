@@ -86,6 +86,9 @@ pub fn scan_in_process() -> Vec<PluginDescriptor> {
         scan_vst3_into(&mut out);
     }
 
+    // Scan LV2 plugins (via dynamic liblilv-0 on Linux and macOS when installed)
+    out.extend(crate::lv2::scan_lv2_plugins());
+
     out.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -838,8 +841,8 @@ impl PluginHost {
                     .map_err(|e| anyhow!("Failed to initialize VST3 '{}': {}", desc.name, e))?;
                 HostedInner::Vst3(plugin)
             }
-            PluginFormat::Builtin => {
-                return Err(anyhow!("Use load_processor for built-in DSP blocks"));
+            PluginFormat::Builtin | PluginFormat::Lv2 => {
+                return Err(anyhow!("Use load_processor for built-in DSP and LV2 blocks"));
             }
         };
 
@@ -889,7 +892,31 @@ impl PluginHost {
             return Ok((desc, proc));
         }
 
-        // 2. External AU / VST3 from catalog
+        // 2. LV2 plugin?
+        if let Some(lv2_uri) = uid.strip_prefix("lv2:") {
+            let desc = self
+                .catalog
+                .lock()
+                .iter()
+                .find(|d| d.uid == uid)
+                .cloned()
+                .unwrap_or_else(|| PluginDescriptor {
+                    uid: uid.to_string(),
+                    name: lv2_uri.to_string(),
+                    manufacturer: "LV2".into(),
+                    format: PluginFormat::Lv2,
+                    category: PluginCategory::Other,
+                    path: String::new(),
+                    version: "LV2".into(),
+                    is_instrument: false,
+                    has_gui: false,
+                    favorite: false,
+                });
+            let proc = crate::lv2::Lv2Processor::load(lv2_uri, sample_rate, max_block_size)?;
+            return Ok((desc, Box::new(proc)));
+        }
+
+        // 3. External AU / VST3 from catalog
         let (desc, hosted) = self.load_hosted_plugin(uid, sample_rate, max_block_size)?;
         Ok((desc, Box::new(hosted)))
     }

@@ -1826,7 +1826,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       <div class="empty-cta">
         <div class="label-xs">Slot ${slot + 1} is empty</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
-          <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
+          <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, LV2, or Built-in DSP Block</button>
           ${vis.show_editor_presets && presetCount > 0 ? `<button type="button" class="btn" id="emptyBlockPresetsBtn" title="Load a saved global block preset into Slot ${slot + 1}">★ Block Presets (${presetCount})</button>` : ""}
           ${vis.show_editor_slot_nav && canAddSlot ? `<button type="button" class="btn" id="emptyInsBeforeBtn" title="Insert a new empty slot before Slot ${slot + 1}">+ Before</button>` : ""}
           ${vis.show_editor_slot_nav && canAddSlot ? `<button type="button" class="btn" id="emptyInsAfterBtn" title="Append a new empty slot after Slot ${slot + 1}">+ After</button>` : ""}

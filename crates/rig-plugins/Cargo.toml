@@ -17,6 +17,7 @@ rig-core = { path = "../rig-core" }
 rig-dsp = { path = "../rig-dsp" }
 anyhow.workspace = true
 base64.workspace = true
+libc = "0.2"
 parking_lot.workspace = true
 rack = "0.4.8"
 serde.workspace = true

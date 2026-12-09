@@ -14,6 +14,7 @@ pub enum PluginFormat {
     Builtin,
     Au,
     Vst3,
+    Lv2,
 }
 
 impl PluginFormat {
@@ -22,6 +23,7 @@ impl PluginFormat {
             PluginFormat::Builtin => "DSP",
             PluginFormat::Au => "AU",
             PluginFormat::Vst3 => "VST3",
+            PluginFormat::Lv2 => "LV2",
         }
     }
 }

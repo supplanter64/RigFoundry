@@ -1,4 +1,4 @@
-export type PluginFormat = "builtin" | "au" | "vst3";
+export type PluginFormat = "builtin" | "au" | "vst3" | "lv2";
 export type PluginCategory =
   | "dynamics"
   | "distortion"
