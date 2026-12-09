@@ -18,6 +18,7 @@ TARGET_HOST="james@192.168.4.65"
 REMOTE_DIR="RigBuilder"
 SERVER_ONLY=0
 NO_DEPLOY=0
+REBUILD_IMAGE=0
 TARGET_TRIPLE="x86_64-unknown-linux-gnu"
 CPU_FLAGS="${RIGBUILDER_LINUX_RUSTFLAGS:--C target-cpu=x86-64-v3}"
 
@@ -25,6 +26,7 @@ for arg in "$@"; do
   case "$arg" in
     --server-only) SERVER_ONLY=1 ;;
     --no-deploy) NO_DEPLOY=1 ;;
+    --rebuild-image) REBUILD_IMAGE=1 ;;
     --help|-h)
       sed -n '2,13p' "$0"
       exit 0
@@ -49,11 +51,15 @@ echo "==> 1/4 Building Web UI locally (ui/dist)..."
 npm --prefix "$ROOT_DIR/ui" run build
 
 echo "==> 2/4 Ensuring Ubuntu 26.04 builder image ($IMAGE_NAME, target=$DOCKER_TARGET)..."
-docker build \
-  --target "$DOCKER_TARGET" \
-  -t "$IMAGE_NAME" \
-  -f "$ROOT_DIR/docker/Dockerfile.ubuntu26" \
-  "$ROOT_DIR/docker"
+if [ "$REBUILD_IMAGE" -eq 1 ] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+  docker build \
+    --target "$DOCKER_TARGET" \
+    -t "$IMAGE_NAME" \
+    -f "$ROOT_DIR/docker/Dockerfile.ubuntu26" \
+    "$ROOT_DIR/docker"
+else
+  echo "    Using existing $IMAGE_NAME image (pass --rebuild-image to rebuild)"
+fi
 
 OUT_DIR="$ROOT_DIR/dist-linux"
 mkdir -p "$OUT_DIR"
