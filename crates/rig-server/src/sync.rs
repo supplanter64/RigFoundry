@@ -1005,15 +1005,62 @@ fn bind_discovery_socket() -> Result<tokio::net::UdpSocket> {
     Ok(tokio::net::UdpSocket::from_std(std_sock)?)
 }
 
+/// Enumerates the exact directed IPv4 broadcast addresses of all active non-loopback
+/// network interfaces (e.g. `192.168.7.255` on a `/22` Wi-Fi subnet, `192.168.1.255` on `/24`),
+/// which reliably traverse macOS & Linux Wi-Fi even when `255.255.255.255` or multicast fail.
+fn discovery_targets() -> Vec<std::net::SocketAddrV4> {
+    let mut addrs: Vec<std::net::Ipv4Addr> = Vec::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let up = (flags & libc::IFF_UP) != 0;
+                let loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                if up && !loopback && !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() {
+                    if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                        && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                    {
+                        let addr_in = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let mask_in = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        let ip = u32::from_be(addr_in.sin_addr.s_addr);
+                        let mask = u32::from_be(mask_in.sin_addr.s_addr);
+                        if mask != 0 && mask != u32::MAX {
+                            let brd = std::net::Ipv4Addr::from(ip | !mask);
+                            if !addrs.contains(&brd) {
+                                addrs.push(brd);
+                            }
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+    if !addrs.contains(&DISCOVERY_MCAST_ADDR) {
+        addrs.push(DISCOVERY_MCAST_ADDR);
+    }
+    if !addrs.contains(&std::net::Ipv4Addr::BROADCAST) {
+        addrs.push(std::net::Ipv4Addr::BROADCAST);
+    }
+    addrs
+        .into_iter()
+        .map(|ip| std::net::SocketAddrV4::new(ip, DISCOVERY_PORT))
+        .collect()
+}
+
 /// Sends a one-shot UDP discovery probe so nearby RigBuilder instances reply immediately.
 pub async fn send_discovery_probe() {
     let payload = br#"{"app":"rigbuilder","kind":"probe"}"#;
     if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
         let _ = sock.set_broadcast(true);
-        let mcast = std::net::SocketAddrV4::new(DISCOVERY_MCAST_ADDR, DISCOVERY_PORT);
-        let bcast = std::net::SocketAddrV4::new(std::net::Ipv4Addr::BROADCAST, DISCOVERY_PORT);
-        let _ = sock.send_to(payload, mcast).await;
-        let _ = sock.send_to(payload, bcast).await;
+        for dst in discovery_targets() {
+            let _ = sock.send_to(payload, dst).await;
+        }
     }
 }
 
@@ -1027,22 +1074,20 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
                 return;
             }
         };
+        let init_targets = discovery_targets();
         tracing::info!(
-            "LAN peer discovery active (UDP {}:{} + broadcast)",
-            DISCOVERY_MCAST_ADDR,
-            DISCOVERY_PORT
+            "LAN peer discovery active on UDP :{} (targets: {:?})",
+            DISCOVERY_PORT,
+            init_targets
         );
-
-        let mcast = std::net::SocketAddrV4::new(DISCOVERY_MCAST_ADDR, DISCOVERY_PORT);
-        let bcast = std::net::SocketAddrV4::new(std::net::Ipv4Addr::BROADCAST, DISCOVERY_PORT);
 
         // Send initial announce + probe right on startup
         let init_msg = engine.build_discovery_beacon_json(http_port);
-        let _ = sock.send_to(init_msg.as_bytes(), mcast).await;
-        let _ = sock.send_to(init_msg.as_bytes(), bcast).await;
         let probe = br#"{"app":"rigbuilder","kind":"probe"}"#;
-        let _ = sock.send_to(probe, mcast).await;
-        let _ = sock.send_to(probe, bcast).await;
+        for dst in &init_targets {
+            let _ = sock.send_to(init_msg.as_bytes(), dst).await;
+            let _ = sock.send_to(probe, dst).await;
+        }
 
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
         let mut buf = [0u8; 2048];
@@ -1050,8 +1095,9 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
             tokio::select! {
                 _ = tick.tick() => {
                     let msg = engine.build_discovery_beacon_json(http_port);
-                    let _ = sock.send_to(msg.as_bytes(), mcast).await;
-                    let _ = sock.send_to(msg.as_bytes(), bcast).await;
+                    for dst in discovery_targets() {
+                        let _ = sock.send_to(msg.as_bytes(), dst).await;
+                    }
                 }
                 recv = sock.recv_from(&mut buf) => {
                     let Ok((len, src)) = recv else { continue; };
@@ -1063,7 +1109,6 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
                         let reply = engine.build_discovery_beacon_json(http_port);
                         let target = std::net::SocketAddr::new(src.ip(), DISCOVERY_PORT);
                         let _ = sock.send_to(reply.as_bytes(), target).await;
-                        let _ = sock.send_to(reply.as_bytes(), mcast).await;
                     } else if pkt.kind == "announce" && !pkt.instance_id.is_empty() && pkt.port > 0 {
                         let ip = src.ip().to_string();
                         engine.record_discovered_peer(DiscoveredPeer {
