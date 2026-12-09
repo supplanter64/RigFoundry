@@ -698,6 +698,13 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
             </button>`
           : ""
       }
+      ${
+        !isRouting
+          ? `<button type="button" class="slot-ctx-item" data-act="duplicate" ${canAddSlot ? "" : "disabled"} title="Clone this plugin and its settings into the next slot">
+              <span class="slot-ctx-ic">⧉</span>Duplicate Plugin
+            </button>`
+          : ""
+      }
       <button type="button" class="slot-ctx-item" data-act="change">
         <span class="slot-ctx-ic">↻</span>Change Plugin…
       </button>
@@ -761,6 +768,13 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       apiPost("/api/chain/slot/move", { from: slot, to: slot + 2, insert: true });
     } else if (act === "switch-lane" && block) {
       apiPost("/api/chain/slot/move", { from: slot, to: slot, lane: block.lane === 0 ? 1 : 0 });
+    } else if (act === "duplicate" && block) {
+      apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/duplicate", { slot })
+        .then((res) => {
+          selected = { kind: "slot", slot: res.slot };
+          showToast(`Duplicated ${block.name} to Slot ${res.slot + 1}`, true);
+        })
+        .catch(() => {});
     } else if (act === "open-gui") {
       apiPost("/api/chain/slot/gui", { slot });
     } else if (act === "change" || act === "add-plugin") {

@@ -73,6 +73,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/move", post(move_slot))
         .route("/api/chain/slot/lane", post(set_slot_lane))
         .route("/api/chain/slot/add", post(add_slot))
+        .route("/api/chain/slot/duplicate", post(duplicate_slot))
         .route("/api/chain/slot/delete", post(delete_slot))
         .route("/api/chain/compact", post(compact_slots))
         .route("/api/chain/slot/bypass", post(set_slot_bypass))
@@ -538,6 +539,11 @@ struct AddSlotReq {
 async fn add_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<AddSlotReq>) -> ApiResult {
     let idx = eng.add_slot(req.lane, req.insert_at)?;
     Ok(Json(json!({ "ok": true, "slot": idx })))
+}
+
+async fn duplicate_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {
+    let dst = tokio::task::spawn_blocking(move || eng.duplicate_slot(req.slot)).await??;
+    Ok(Json(json!({ "ok": true, "slot": dst })))
 }
 
 async fn delete_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {

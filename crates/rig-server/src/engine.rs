@@ -2076,6 +2076,112 @@ impl RigEngine {
         Ok(idx)
     }
 
+    /// Clones an occupied plugin block (parameters, strip, file path, custom labels, and live
+    /// AU/VST3 native state) into a new independent instance inserted right after `slot`.
+    pub fn duplicate_slot(&self, slot: usize) -> Result<usize> {
+        let mut orig = {
+            let rig = self.active_rig.lock();
+            if rig.slots.len() >= MAX_SLOTS {
+                return Err(anyhow!("Maximum of {} slots reached", MAX_SLOTS));
+            }
+            if slot >= rig.slots.len() {
+                return Err(anyhow!("Slot out of range"));
+            }
+            rig.slots[slot]
+                .clone()
+                .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?
+        };
+        if orig.is_split() || orig.is_mix() {
+            return Err(anyhow!("Signal Splitter and Signal Mixer blocks cannot be duplicated"));
+        }
+
+        // Capture freshest live native AU/VST3 state from the source processor if running
+        let src_proc = self.slot_processors.lock().get(slot).cloned().flatten();
+        if let Some(sp) = src_proc {
+            if let Ok(Some(live_b64)) = sp.lock().get_state_b64() {
+                orig.state_b64 = Some(live_b64);
+            }
+        }
+
+        let handle = self.audio.lock().handle.clone();
+        let sr_u32 = handle.sample_rate();
+        let sr = sr_u32 as f64;
+        let max_bs = handle.buffer_size() as usize;
+
+        // Always load a fresh independent instance (or take from warm pool)
+        let (shared, mut meta) = if let Some((mut pooled_meta, pooled_proc)) =
+            self.take_warm_plugin(&orig.plugin_uid, sr_u32, max_bs, orig.file_path.as_deref(), None)
+        {
+            pooled_proc.lock().reset();
+            pooled_meta.file_path = None;
+            pooled_meta.state_hash = None;
+            (pooled_proc, pooled_meta)
+        } else {
+            let (_, proc) = self.plugin_host.load_processor(&orig.plugin_uid, sr, max_bs)?;
+            (
+                Arc::new(Mutex::new(proc)),
+                SlotMeta {
+                    uid: orig.plugin_uid.clone(),
+                    sample_rate: sr_u32,
+                    max_block_size: max_bs,
+                    file_path: None,
+                    state_hash: None,
+                    runtime: None,
+                },
+            )
+        };
+
+        // Hydrate the new instance with exact file, native state, and parameter values
+        {
+            let mut g = shared.lock();
+            if let Some(ref fp) = orig.file_path {
+                if let Err(e) = g.set_file(fp) {
+                    warn!("Duplicate slot failed to load file '{}': {}", fp, e);
+                } else {
+                    meta.file_path = Some(fp.clone());
+                }
+            }
+            if let Some(ref b64) = orig.state_b64 {
+                if let Err(e) = g.set_state_b64(b64) {
+                    warn!("Duplicate slot failed to restore native state: {}", e);
+                }
+            }
+            for (&idx, &val) in &orig.params {
+                g.set_param(idx, val);
+            }
+            meta.runtime = Some(Arc::new(CachedSlotRuntime::from_processor(&**g)));
+            meta.state_hash = Some(compute_slot_state_hash(&orig));
+        }
+
+        let dst = slot + 1;
+        let dup_name = orig.name.clone();
+        let snap = {
+            let mut rig = self.active_rig.lock();
+            if rig.slots.len() >= MAX_SLOTS {
+                return Err(anyhow!("Maximum of {} slots reached", MAX_SLOTS));
+            }
+            let p = dst.min(rig.slots.len());
+            rig.slots.insert(p, Some(orig));
+            Self::remap_rig_slot_indices_on_insert(&mut rig, p);
+
+            let mut procs = self.slot_processors.lock();
+            let mut metas = self.slot_meta.lock();
+            procs.insert(p, Some(shared));
+            procs.truncate(MAX_SLOTS);
+            metas.insert(p, Some(meta));
+            metas.truncate(MAX_SLOTS);
+
+            rig.clone()
+        };
+
+        self.sync_slot_layout_to_dsp(&snap);
+        self.history
+            .lock()
+            .push(format!("Duplicate {} to Slot {}", dup_name, dst + 1), None, snap);
+        self.emit_state_changed();
+        Ok(dst)
+    }
+
     pub fn delete_slot(&self, slot: usize) -> Result<usize> {
         let (snap, removed_block, removed_entry) = {
             let mut rig = self.active_rig.lock();

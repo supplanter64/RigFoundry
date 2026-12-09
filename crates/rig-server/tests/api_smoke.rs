@@ -817,6 +817,39 @@ fn test_signal_splitter_end_of_chain_auto_room_and_drag_insert() {
 }
 
 #[test]
+fn test_duplicate_slot_clones_params_and_shifts_right() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder_dup_test_{}", uuid::Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    engine.load_plugin_into_slot(0, "builtin:overdrive", None).unwrap();
+    engine.load_plugin_into_slot(1, "builtin:delay", None).unwrap();
+    engine.set_slot_param(0, 0, 0.87).unwrap();
+
+    let count_before = engine.full_state().rig.slots.len();
+    let dst = engine.duplicate_slot(0).unwrap();
+    assert_eq!(dst, 1);
+
+    let st = engine.full_state();
+    assert_eq!(st.rig.slots.len(), count_before + 1);
+    let orig = st.rig.slots[0].as_ref().unwrap();
+    let dup = st.rig.slots[1].as_ref().unwrap();
+    let shifted = st.rig.slots[2].as_ref().unwrap();
+    assert_eq!(orig.plugin_uid, "builtin:overdrive");
+    assert_eq!(dup.plugin_uid, "builtin:overdrive");
+    assert!((dup.params.get(&0).copied().unwrap_or(0.0) - 0.87).abs() < 1e-4);
+    assert_eq!(shifted.plugin_uid, "builtin:delay");
+
+    // Mutating the duplicate does not mutate the original
+    engine.set_slot_param(1, 0, 0.25).unwrap();
+    let st2 = engine.full_state();
+    assert!((st2.rig.slots[0].as_ref().unwrap().params.get(&0).copied().unwrap_or(0.0) - 0.87).abs() < 1e-4);
+    assert!((st2.rig.slots[1].as_ref().unwrap().params.get(&0).copied().unwrap_or(0.0) - 0.25).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();
