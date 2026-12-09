@@ -576,6 +576,13 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
         ),
       ].join("");
 
+      const curPeriods = Math.max(2, Math.min(4, cfg.periods ?? 2));
+      const isDirectAlsaName = (name: string | null | undefined) =>
+        !!name && (name.startsWith("Direct ALSA:") || name.startsWith("hw:"));
+      const showPeriodsInitially =
+        isDirectAlsaName(cfg.output_device) ||
+        devices.outputs.some((d) => isDirectAlsaName(d.name));
+
       body.innerHTML = `
         <div style="font-size:12px;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:9px 11px;line-height:1.45">
           RigBuilder only opens the specific interfaces you choose here — it will never silently grab your system default microphone or Bluetooth headset.
@@ -589,7 +596,7 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
             <span class="label-xs">Audio Output (Monitors / Headphones)</span>
             <select class="select-field" id="audOut" style="width:100%">${outOpts}</select>
           </label>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(160px, 1fr));gap:12px;min-width:0">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(150px, 1fr));gap:12px;min-width:0">
             <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
               <span class="label-xs">Input Channel (Hi-Z Guitar)</span>
               <select class="select-field" id="audCh" style="width:100%">
@@ -605,9 +612,21 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
             <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
               <span class="label-xs">Buffer Size (Lower = Less Latency)</span>
               <select class="select-field" id="audBs" style="width:100%">
-                ${[32, 64, 128, 256, 512].map((b) => `<option value="${b}" ${cfg.buffer_size === b ? "selected" : ""}>${b} samples (~${((b * 2 / cfg.sample_rate) * 1000).toFixed(1)} ms)</option>`).join("")}
+                ${[32, 64, 128, 256, 512].map((b) => `<option value="${b}" ${cfg.buffer_size === b ? "selected" : ""}>${b} samples (~${(((b * curPeriods) / cfg.sample_rate) * 1000).toFixed(1)} ms)</option>`).join("")}
               </select>
             </label>
+            ${
+              showPeriodsInitially
+                ? `<label id="audPeriodsWrap" style="display:flex;flex-direction:column;gap:5px;min-width:0">
+                    <span class="label-xs">ALSA Periods (Direct ALSA)</span>
+                    <select class="select-field" id="audPeriods" style="width:100%" title="Number of hardware periods per buffer for Linux Direct ALSA (2 = lowest latency, 3 = balanced for 64 smp)">
+                      <option value="2" ${curPeriods === 2 ? "selected" : ""}>2 periods (Lowest Latency)</option>
+                      <option value="3" ${curPeriods === 3 ? "selected" : ""}>3 periods (Balanced)</option>
+                      <option value="4" ${curPeriods === 4 ? "selected" : ""}>4 periods (Extra Margin)</option>
+                    </select>
+                  </label>`
+                : ""
+            }
           </div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">
@@ -644,13 +663,35 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
           () => restartRigBuilder(),
         );
       });
+      const updateLatencyLabels = () => {
+        const srVal = parseInt((body.querySelector("#audSr") as HTMLSelectElement).value, 10) || 48000;
+        const outVal = (body.querySelector("#audOut") as HTMLSelectElement).value;
+        const perSel = body.querySelector("#audPeriods") as HTMLSelectElement | null;
+        const perWrap = body.querySelector("#audPeriodsWrap") as HTMLElement | null;
+        const direct = isDirectAlsaName(outVal);
+        if (perWrap) perWrap.style.opacity = direct ? "1" : "0.45";
+        if (perSel) perSel.disabled = !direct;
+        const pVal = direct && perSel ? parseInt(perSel.value, 10) || 2 : 2;
+        const bsSel = body.querySelector("#audBs") as HTMLSelectElement;
+        for (const opt of Array.from(bsSel.options)) {
+          const b = parseInt(opt.value, 10);
+          opt.textContent = `${b} samples (~${(((b * pVal) / srVal) * 1000).toFixed(1)} ms)`;
+        }
+      };
+      body.querySelector("#audOut")?.addEventListener("change", updateLatencyLabels);
+      body.querySelector("#audSr")?.addEventListener("change", updateLatencyLabels);
+      body.querySelector("#audPeriods")?.addEventListener("change", updateLatencyLabels);
+      updateLatencyLabels();
+
       body.querySelector("#audApply")?.addEventListener("click", async () => {
         const input_device = (body.querySelector("#audIn") as HTMLSelectElement).value || null;
         const output_device = (body.querySelector("#audOut") as HTMLSelectElement).value || null;
         const input_channel = parseInt((body.querySelector("#audCh") as HTMLSelectElement).value, 10);
         const sample_rate = parseInt((body.querySelector("#audSr") as HTMLSelectElement).value, 10);
         const buffer_size = parseInt((body.querySelector("#audBs") as HTMLSelectElement).value, 10);
-        await apiPost("/api/audio/config", { input_device, output_device, input_channel, sample_rate, buffer_size });
+        const perSel = body.querySelector("#audPeriods") as HTMLSelectElement | null;
+        const periods = perSel ? parseInt(perSel.value, 10) || 2 : curPeriods;
+        await apiPost("/api/audio/config", { input_device, output_device, input_channel, sample_rate, buffer_size, periods });
         close();
       });
       restoreScroll();

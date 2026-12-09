@@ -24,6 +24,10 @@ pub struct AudioDevices {
     pub outputs: Vec<AudioDeviceInfo>,
 }
 
+fn default_periods() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioStreamConfig {
     pub input_device: Option<String>,
@@ -31,6 +35,8 @@ pub struct AudioStreamConfig {
     pub input_channel: usize,
     pub sample_rate: u32,
     pub buffer_size: u32,
+    #[serde(default = "default_periods")]
+    pub periods: u32,
 }
 
 impl Default for AudioStreamConfig {
@@ -41,6 +47,7 @@ impl Default for AudioStreamConfig {
             input_channel: 0,
             sample_rate: 48000,
             buffer_size: 128,
+            periods: 2,
         }
     }
 }
@@ -51,6 +58,7 @@ pub struct AudioEngineHandle {
     pub telemetry: Arc<SharedTelemetry>,
     sample_rate: AtomicU32,
     buffer_size: AtomicU32,
+    periods: AtomicU32,
     running: AtomicBool,
     faulted: AtomicBool,
     test_tone: AtomicBool,
@@ -68,6 +76,7 @@ impl AudioEngineHandle {
         telemetry: Arc<SharedTelemetry>,
         sample_rate: u32,
         buffer_size: u32,
+        periods: u32,
         running: bool,
         di_rec_cons: (Consumer<f32>, Consumer<f32>),
     ) -> Self {
@@ -76,6 +85,7 @@ impl AudioEngineHandle {
             telemetry,
             sample_rate: AtomicU32::new(sample_rate),
             buffer_size: AtomicU32::new(buffer_size),
+            periods: AtomicU32::new(periods.max(2)),
             running: AtomicBool::new(running),
             faulted: AtomicBool::new(false),
             test_tone: AtomicBool::new(false),
@@ -105,6 +115,10 @@ impl AudioEngineHandle {
 
     pub fn buffer_size(&self) -> u32 {
         self.buffer_size.load(Ordering::Relaxed)
+    }
+
+    pub fn periods(&self) -> u32 {
+        self.periods.load(Ordering::Relaxed).max(2)
     }
 
     pub fn is_running(&self) -> bool {
@@ -183,9 +197,10 @@ impl AudioEngineHandle {
     pub fn latency_ms(&self) -> f32 {
         let sr = self.sample_rate() as f32;
         let bs = self.buffer_size() as f32;
+        let p = self.periods() as f32;
         if sr > 0.0 {
-            // Round-trip estimate: input buffer + output buffer
-            (bs * 2.0 / sr) * 1000.0
+            // Round-trip estimate: buffer_size * periods
+            (bs * p / sr) * 1000.0
         } else {
             0.0
         }
@@ -399,6 +414,7 @@ impl AudioEngine {
             telemetry: Arc::new(SharedTelemetry::default()),
             sample_rate: AtomicU32::new(sample_rate),
             buffer_size: AtomicU32::new(buffer_size),
+            periods: AtomicU32::new(2),
             running: AtomicBool::new(false),
             faulted: AtomicBool::new(false),
             test_tone: AtomicBool::new(false),
@@ -473,6 +489,7 @@ fn start_streams_on_current_thread(
         telemetry: telemetry.clone(),
         sample_rate: AtomicU32::new(sample_rate),
         buffer_size: AtomicU32::new(buffer_size),
+        periods: AtomicU32::new(2),
         running: AtomicBool::new(false),
         faulted: AtomicBool::new(false),
         test_tone: AtomicBool::new(false),

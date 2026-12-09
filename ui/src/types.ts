@@ -249,6 +249,7 @@ export interface AppConfig {
   input_channel: number;
   sample_rate: number;
   buffer_size: number;
+  periods?: number;
   midi_input_port: string | null;
   lan_enabled: boolean;
   lan_port: number;

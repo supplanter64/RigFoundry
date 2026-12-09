@@ -500,6 +500,7 @@ pub fn start_alsa_duplex(
             }
 
             let desired_period = cfg.buffer_size.clamp(32, 1024);
+            let desired_periods = cfg.periods.clamp(2, 4);
             let desired_sr = cfg.sample_rate;
 
             // 2. Open & configure playback PCM
@@ -510,7 +511,14 @@ pub fn start_alsa_duplex(
                     return;
                 }
             };
-            let play = match configure_pcm(play_raw, Direction::Playback, desired_sr, desired_period, 2, 2) {
+            let play = match configure_pcm(
+                play_raw,
+                Direction::Playback,
+                desired_sr,
+                desired_period,
+                desired_periods,
+                2,
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = init_tx.send(Err(anyhow!("Direct ALSA playback config failed: {}", e)));
@@ -558,6 +566,7 @@ pub fn start_alsa_duplex(
                 telemetry.clone(),
                 sample_rate,
                 period as u32,
+                play.periods,
                 true,
                 (di_rec_cons_l, di_rec_cons_r),
             ));

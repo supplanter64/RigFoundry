@@ -753,6 +753,9 @@ pub struct AppConfig {
     pub input_channel: usize,
     pub sample_rate: u32,
     pub buffer_size: u32,
+    /// ALSA hardware periods per buffer (2, 3, or 4) for Direct ALSA on Linux (default 2).
+    #[serde(default = "default_periods")]
+    pub periods: u32,
     pub midi_input_port: Option<String>,
     pub lan_enabled: bool,
     pub lan_port: u16,
@@ -805,6 +808,10 @@ fn default_meters_enabled() -> bool {
     true
 }
 
+fn default_periods() -> u32 {
+    2
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -813,6 +820,7 @@ impl Default for AppConfig {
             input_channel: 0,
             sample_rate: 48000,
             buffer_size: 128,
+            periods: 2,
             midi_input_port: None,
             lan_enabled: true,
             lan_port: 8787,

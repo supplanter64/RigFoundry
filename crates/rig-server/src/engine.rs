@@ -278,6 +278,7 @@ impl RigEngine {
             input_channel: cfg.input_channel,
             sample_rate: cfg.sample_rate,
             buffer_size: cfg.buffer_size,
+            periods: cfg.periods.clamp(2, 4),
         };
         let audio = match AudioEngine::start(audio_cfg) {
             Ok(a) => a,
@@ -3197,11 +3198,25 @@ impl RigEngine {
 
     // ---- Audio / Tuner / Theme ----
 
-    pub fn reconfigure_audio(&self, stream_cfg: AudioStreamConfig) -> Result<()> {
-        let (prev_style, prev_wav) = {
+    pub fn reconfigure_audio(&self, mut stream_cfg: AudioStreamConfig) -> Result<()> {
+        stream_cfg.periods = stream_cfg.periods.clamp(2, 4);
+        let (prev_style, prev_wav, prev_sr, prev_bs) = {
             let a = self.audio.lock();
-            (a.handle.test_style(), a.handle.custom_wav())
+            (
+                a.handle.test_style(),
+                a.handle.custom_wav(),
+                a.handle.sample_rate(),
+                a.handle.buffer_size(),
+            )
         };
+        // Release existing exclusive audio handles (e.g. Direct ALSA hw:CARD,0) BEFORE reopening
+        // with new buffer size or period count so the hardware card never returns EBUSY.
+        {
+            let dummy = AudioEngine::dummy_with_config(prev_sr, prev_bs);
+            dummy.handle.set_test_style(prev_style);
+            dummy.handle.set_custom_wav(prev_wav.clone());
+            *self.audio.lock() = dummy;
+        }
         let new_audio = AudioEngine::start(stream_cfg.clone())?;
         new_audio.handle.set_test_style(prev_style);
         new_audio.handle.set_custom_wav(prev_wav);
@@ -3234,6 +3249,7 @@ impl RigEngine {
         cfg.input_channel = stream_cfg.input_channel;
         cfg.sample_rate = stream_cfg.sample_rate;
         cfg.buffer_size = stream_cfg.buffer_size;
+        cfg.periods = stream_cfg.periods;
         self.storage.save_config(&cfg)?;
         drop(cfg);
 
@@ -3267,6 +3283,7 @@ impl RigEngine {
             input_channel: cfg.input_channel,
             sample_rate: cfg.sample_rate,
             buffer_size: cfg.buffer_size,
+            periods: cfg.periods.clamp(2, 4),
         };
         // Drop old streams first so exclusive ALSA / PipeWire nodes release cleanly.
         let dummy = AudioEngine::dummy_with_config(cfg.sample_rate, cfg.buffer_size);
