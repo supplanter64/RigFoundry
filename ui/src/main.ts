@@ -667,6 +667,10 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
   menu.id = "slotCtxMenu";
   menu.setAttribute("role", "menu");
 
+  const clipUid = s.clipboard_plugin_uid || null;
+  const clipName = s.clipboard_plugin_name || null;
+  const sameAsClip = !!block && !!clipUid && block.plugin_uid === clipUid;
+
   if (block) {
     menu.innerHTML = `
       <div class="slot-ctx-head">
@@ -700,8 +704,19 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       }
       ${
         !isRouting
-          ? `<button type="button" class="slot-ctx-item" data-act="duplicate" ${canAddSlot ? "" : "disabled"} title="Clone this plugin and its settings into the next slot">
-              <span class="slot-ctx-ic">⧉</span>Duplicate Plugin
+          ? `<div class="slot-ctx-row">
+              <button type="button" class="slot-ctx-item compact" data-act="copy" title="Copy plugin and live settings (paste into any slot or another rig)">⎘ Copy</button>
+              <button type="button" class="slot-ctx-item compact" data-act="duplicate" ${canAddSlot ? "" : "disabled"} title="Clone this plugin and its settings into the next slot">⧉ Duplicate</button>
+            </div>`
+          : ""
+      }
+      ${
+        clipName && !isRouting
+          ? `<button type="button" class="slot-ctx-item primary" data-act="paste" title="${sameAsClip ? `Apply copied ${escapeHtml(clipName)} settings in-place` : `Replace this slot with copied ${escapeHtml(clipName)}`}">
+              <span class="slot-ctx-ic">⎗</span><span class="slot-ctx-trunc">${sameAsClip ? `Paste Settings (${escapeHtml(clipName)})` : `Paste ${escapeHtml(clipName)}`}</span>
+            </button>
+            <button type="button" class="slot-ctx-item" data-act="paste-after" ${canAddSlot ? "" : "disabled"} title="Insert copied ${escapeHtml(clipName)} after Slot ${slot + 1}">
+              <span class="slot-ctx-ic">↳</span><span class="slot-ctx-trunc">Paste After (${escapeHtml(clipName)})</span>
             </button>`
           : ""
       }
@@ -729,6 +744,13 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       <button type="button" class="slot-ctx-item primary" data-act="add-plugin">
         <span class="slot-ctx-ic">+</span>Add Plugin…
       </button>
+      ${
+        clipName
+          ? `<button type="button" class="slot-ctx-item" data-act="paste" title="Paste copied ${escapeHtml(clipName)} and its settings into Slot ${slot + 1}">
+              <span class="slot-ctx-ic">⎗</span><span class="slot-ctx-trunc">Paste ${escapeHtml(clipName)}</span>
+            </button>`
+          : ""
+      }
       <div class="slot-ctx-row">
         <button type="button" class="slot-ctx-item compact" data-act="ins-before" ${canAddSlot ? "" : "disabled"}>+ Before</button>
         <button type="button" class="slot-ctx-item compact" data-act="ins-after" ${canAddSlot ? "" : "disabled"}>+ After</button>
@@ -768,6 +790,27 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       apiPost("/api/chain/slot/move", { from: slot, to: slot + 2, insert: true });
     } else if (act === "switch-lane" && block) {
       apiPost("/api/chain/slot/move", { from: slot, to: slot, lane: block.lane === 0 ? 1 : 0 });
+    } else if (act === "copy" && block) {
+      apiPost<{ ok: boolean; name: string }>("/api/chain/slot/copy", { slot })
+        .then((res) => showToast(`Copied ${res.name} (paste into any slot or rig)`, true))
+        .catch(() => {});
+    } else if (act === "paste" || act === "paste-after") {
+      const insertAfter = act === "paste-after";
+      apiPost<{ ok: boolean; slot: number; name: string; mode: string }>("/api/chain/slot/paste", {
+        slot,
+        insert_after: insertAfter,
+      })
+        .then((res) => {
+          selected = { kind: "slot", slot: res.slot };
+          const verb =
+            res.mode === "settings"
+              ? `Pasted settings to ${res.name}`
+              : res.mode === "insert"
+                ? `Pasted ${res.name} to Slot ${res.slot + 1}`
+                : `Pasted ${res.name} into Slot ${res.slot + 1}`;
+          showToast(verb, true);
+        })
+        .catch(() => {});
     } else if (act === "duplicate" && block) {
       apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/duplicate", { slot })
         .then((res) => {
@@ -1659,27 +1702,34 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       </div>
       ${
         isMetersEnabled()
-          ? `<button type="button" class="slot-meter-strip" id="slotMeterStrip" title="Slot ${slot + 1} Pre/Post Level (IN → OUT) · Click to reset peak hold &amp; clip LEDs">
-        <span class="meter-bar-wrap">
-          <span class="meter-tag">IN</span>
-          <span class="meter-track sm">
-            <span class="meter-fill" id="slotMeterIn"></span>
-            <span class="meter-peak" id="slotMeterInPeak"></span>
+          ? `<div class="slot-meter-group">
+        <button type="button" class="slot-meter-strip" id="slotMeterStrip" title="Slot ${slot + 1} Pre/Post Level (IN → OUT) · Click to reset peak hold &amp; clip LEDs">
+          <span class="meter-bar-wrap">
+            <span class="meter-tag">IN</span>
+            <span class="meter-track sm">
+              <span class="meter-fill" id="slotMeterIn"></span>
+              <span class="meter-peak" id="slotMeterInPeak"></span>
+            </span>
+            <span class="meter-db" id="slotMeterInDb">-∞</span>
+            <span class="clip-led" id="slotClipInLed"></span>
           </span>
-          <span class="meter-db" id="slotMeterInDb">-∞</span>
-          <span class="clip-led" id="slotClipInLed"></span>
-        </span>
-        <span class="slot-meter-delta" id="slotMeterDelta">→</span>
-        <span class="meter-bar-wrap">
-          <span class="meter-tag">OUT</span>
-          <span class="meter-track sm">
-            <span class="meter-fill" id="slotMeterOut"></span>
-            <span class="meter-peak" id="slotMeterOutPeak"></span>
+          <span class="slot-meter-delta" id="slotMeterDelta">→</span>
+          <span class="meter-bar-wrap">
+            <span class="meter-tag">OUT</span>
+            <span class="meter-track sm">
+              <span class="meter-fill" id="slotMeterOut"></span>
+              <span class="meter-peak" id="slotMeterOutPeak"></span>
+            </span>
+            <span class="meter-db" id="slotMeterOutDb">-∞</span>
+            <span class="clip-led" id="slotClipOutLed"></span>
           </span>
-          <span class="meter-db" id="slotMeterOutDb">-∞</span>
-          <span class="clip-led" id="slotClipOutLed"></span>
-        </span>
-      </button>`
+        </button>
+        ${
+          !isSplitBlock && !isMixBlock
+            ? `<button type="button" class="btn slot-unity-btn" id="slotUnityBtn" title="Auto-adjust this slot's output trim so OUT RMS matches IN RMS (play audio or DI loop first)">⚖ Unity</button>`
+            : ""
+        }
+      </div>`
           : ""
       }
       <div class="ed-actions">
@@ -1998,6 +2048,26 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   el.querySelector("#deleteSlotBtn")?.addEventListener("click", () => deleteSlot(slot));
   el.querySelector("#slotMeterStrip")?.addEventListener("click", () => {
     resetSlotMeterPeaks();
+  });
+  el.querySelector("#slotUnityBtn")?.addEventListener("click", () => {
+    const sm = lastTelemetry?.slot_meters?.[slot];
+    if (!sm || sm.in_rms_db <= -55 || sm.out_rms_db <= -55) {
+      showToast("Play your guitar or a DI loop while clicking Unity Match", false);
+      return;
+    }
+    const delta = sm.in_rms_db - sm.out_rms_db;
+    const rawNext = strip.level_db + delta;
+    const clamped = Math.max(-24, Math.min(12, Math.round(rawNext * 10) / 10));
+    const wasClamped = rawNext > 12.05 || rawNext < -24.05;
+    strip.level_db = clamped;
+    apiPost("/api/chain/slot/strip", { slot, strip }).then(() => {
+      const sign = clamped >= 0 ? "+" : "";
+      const dSign = delta >= 0 ? "+" : "";
+      showToast(
+        `Unity matched: Trim ${sign}${clamped.toFixed(1)} dB (${dSign}${delta.toFixed(1)} dB${wasClamped ? ", clamped" : ""})`,
+        true,
+      );
+    });
   });
 
   el.querySelector("#toggleSlotBtn")?.addEventListener("click", () => {

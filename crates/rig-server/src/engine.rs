@@ -192,6 +192,10 @@ pub struct FullStateDto {
     pub active_scene: Option<usize>,
     pub lan: LanInfoDto,
     pub eq_curve: Vec<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_plugin_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_plugin_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +250,7 @@ pub struct RigEngine {
     recent_host_param_writes: Mutex<HashMap<(usize, usize), std::time::Instant>>,
     di_recording_buf: Mutex<Option<(u32, Vec<f32>, Vec<f32>)>>,
     exp_parked_since: Mutex<[Option<std::time::Instant>; MAX_EXPRESSION_PEDALS]>,
+    slot_clipboard: Mutex<Option<SlotBlock>>,
 }
 
 impl RigEngine {
@@ -321,6 +326,7 @@ impl RigEngine {
             recent_host_param_writes: Mutex::new(HashMap::new()),
             di_recording_buf: Mutex::new(None),
             exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
+            slot_clipboard: Mutex::new(None),
         });
 
         // Apply initial rig, meters flag, & global EQ to DSP graph
@@ -713,6 +719,13 @@ impl RigEngine {
 
         let active_wav_path = handle.custom_wav().map(|c| c.path.clone());
         let recent_di_wavs = self.build_recent_di_dtos(&cfg, active_wav_path.as_deref());
+        let (clipboard_plugin_uid, clipboard_plugin_name) = {
+            let cb = self.slot_clipboard.lock();
+            (
+                cb.as_ref().map(|b| b.plugin_uid.clone()),
+                cb.as_ref().map(|b| b.name.clone()),
+            )
+        };
 
         FullStateDto {
             rig,
@@ -743,6 +756,8 @@ impl RigEngine {
             active_scene: *self.active_scene.lock(),
             lan,
             eq_curve,
+            clipboard_plugin_uid,
+            clipboard_plugin_name,
         }
     }
 
@@ -2180,6 +2195,227 @@ impl RigEngine {
             .push(format!("Duplicate {} to Slot {}", dup_name, dst + 1), None, snap);
         self.emit_state_changed();
         Ok(dst)
+    }
+
+    /// Snapshots an occupied plugin block (including freshest live AU/VST3 native state) into
+    /// the server-side clipboard so it can be pasted across slots, across rigs, or from any device.
+    pub fn copy_slot(&self, slot: usize) -> Result<String> {
+        let mut orig = {
+            let rig = self.active_rig.lock();
+            if slot >= rig.slots.len() {
+                return Err(anyhow!("Slot out of range"));
+            }
+            rig.slots[slot]
+                .clone()
+                .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?
+        };
+        if orig.is_split() || orig.is_mix() {
+            return Err(anyhow!("Signal Splitter and Signal Mixer blocks cannot be copied"));
+        }
+        let src_proc = self.slot_processors.lock().get(slot).cloned().flatten();
+        if let Some(sp) = src_proc {
+            if let Ok(Some(live_b64)) = sp.lock().get_state_b64() {
+                orig.state_b64 = Some(live_b64);
+            }
+        }
+        let name = orig.name.clone();
+        *self.slot_clipboard.lock() = Some(orig);
+        self.emit_state_changed();
+        Ok(name)
+    }
+
+    /// Pastes the clipboard plugin/settings onto `slot` (or inserts after `slot` when `insert_after` is true).
+    /// When pasting onto a slot that already holds the exact same plugin UID, updates parameters, strip,
+    /// file path, and native state in-place with zero plugin reload!
+    pub fn paste_slot(&self, slot: usize, insert_after: bool) -> Result<(usize, String, &'static str)> {
+        let mut copied = self
+            .slot_clipboard
+            .lock()
+            .clone()
+            .ok_or_else(|| anyhow!("Clipboard is empty — copy a plugin first"))?;
+        if copied.is_split() || copied.is_mix() {
+            return Err(anyhow!("Signal Splitter and Signal Mixer blocks cannot be pasted"));
+        }
+
+        let (rig_len, target_existing, target_lane) = {
+            let rig = self.active_rig.lock();
+            if slot >= rig.slots.len() {
+                return Err(anyhow!("Slot out of range"));
+            }
+            let existing = rig.slots[slot].clone();
+            let lane = existing
+                .as_ref()
+                .filter(|b| !b.is_split() && !b.is_mix())
+                .map(|b| b.lane)
+                .unwrap_or(0);
+            (rig.slots.len(), existing, lane)
+        };
+
+        if insert_after && rig_len >= MAX_SLOTS {
+            return Err(anyhow!("Maximum of {} slots reached", MAX_SLOTS));
+        }
+
+        let name = copied.name.clone();
+
+        // Fast path: in-place settings paste onto the exact same plugin (zero reload!)
+        if !insert_after {
+            if let Some(ref existing) = target_existing {
+                if existing.plugin_uid == copied.plugin_uid {
+                    let proc_opt = self.slot_processors.lock().get(slot).cloned().flatten();
+                    if let Some(proc_arc) = proc_opt {
+                        let mut g = proc_arc.lock();
+                        let mut loaded_file: Option<String> = None;
+                        if let Some(ref fp) = copied.file_path {
+                            if let Err(e) = g.set_file(fp) {
+                                warn!("Paste settings failed to load file '{}': {}", fp, e);
+                            } else {
+                                loaded_file = Some(fp.clone());
+                            }
+                        }
+                        if let Some(ref b64) = copied.state_b64 {
+                            if let Err(e) = g.set_state_b64(b64) {
+                                warn!("Paste settings failed to restore native state: {}", e);
+                            }
+                        }
+                        for (&idx, &val) in &copied.params {
+                            g.set_param(idx, val);
+                        }
+                        let rt = Arc::new(CachedSlotRuntime::from_processor(&**g));
+                        drop(g);
+
+                        let snap = {
+                            let mut rig = self.active_rig.lock();
+                            if let Some(Some(dst_blk)) = rig.slots.get_mut(slot) {
+                                dst_blk.params = copied.params.clone();
+                                dst_blk.strip = copied.strip.clone();
+                                dst_blk.pinned_params = copied.pinned_params.clone();
+                                dst_blk.param_labels = copied.param_labels.clone();
+                                dst_blk.param_overrides = copied.param_overrides.clone();
+                                dst_blk.state_b64 = copied.state_b64.clone();
+                                dst_blk.file_path = copied.file_path.clone();
+                                dst_blk.preset_name = copied.preset_name.clone();
+                                let hash = compute_slot_state_hash(dst_blk);
+                                if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
+                                    m.runtime = Some(rt);
+                                    m.file_path = loaded_file.or_else(|| dst_blk.file_path.clone());
+                                    m.state_hash = Some(hash);
+                                }
+                            }
+                            rig.clone()
+                        };
+                        self.audio.lock().handle.send(DspCommand::SetSlotStrip {
+                            slot,
+                            strip: copied.strip,
+                        });
+                        self.history
+                            .lock()
+                            .push(format!("Paste Settings to {}", name), None, snap);
+                        self.emit_state_changed();
+                        return Ok((slot, name, "settings"));
+                    }
+                }
+            }
+        }
+
+        // Otherwise instantiate a fresh independent plugin instance and hydrate its state
+        copied.lane = target_lane;
+        let handle = self.audio.lock().handle.clone();
+        let sr_u32 = handle.sample_rate();
+        let sr = sr_u32 as f64;
+        let max_bs = handle.buffer_size() as usize;
+
+        let (shared, mut meta) = if let Some((mut pooled_meta, pooled_proc)) =
+            self.take_warm_plugin(&copied.plugin_uid, sr_u32, max_bs, copied.file_path.as_deref(), None)
+        {
+            pooled_proc.lock().reset();
+            pooled_meta.file_path = None;
+            pooled_meta.state_hash = None;
+            (pooled_proc, pooled_meta)
+        } else {
+            let (_, proc) = self.plugin_host.load_processor(&copied.plugin_uid, sr, max_bs)?;
+            (
+                Arc::new(Mutex::new(proc)),
+                SlotMeta {
+                    uid: copied.plugin_uid.clone(),
+                    sample_rate: sr_u32,
+                    max_block_size: max_bs,
+                    file_path: None,
+                    state_hash: None,
+                    runtime: None,
+                },
+            )
+        };
+
+        {
+            let mut g = shared.lock();
+            if let Some(ref fp) = copied.file_path {
+                if let Err(e) = g.set_file(fp) {
+                    warn!("Paste slot failed to load file '{}': {}", fp, e);
+                } else {
+                    meta.file_path = Some(fp.clone());
+                }
+            }
+            if let Some(ref b64) = copied.state_b64 {
+                if let Err(e) = g.set_state_b64(b64) {
+                    warn!("Paste slot failed to restore native state: {}", e);
+                }
+            }
+            for (&idx, &val) in &copied.params {
+                g.set_param(idx, val);
+            }
+            meta.runtime = Some(Arc::new(CachedSlotRuntime::from_processor(&**g)));
+            meta.state_hash = Some(compute_slot_state_hash(&copied));
+        }
+
+        if insert_after {
+            let dst = slot + 1;
+            let snap = {
+                let mut rig = self.active_rig.lock();
+                if rig.slots.len() >= MAX_SLOTS {
+                    return Err(anyhow!("Maximum of {} slots reached", MAX_SLOTS));
+                }
+                let p = dst.min(rig.slots.len());
+                rig.slots.insert(p, Some(copied));
+                Self::remap_rig_slot_indices_on_insert(&mut rig, p);
+
+                let mut procs = self.slot_processors.lock();
+                let mut metas = self.slot_meta.lock();
+                procs.insert(p, Some(shared));
+                procs.truncate(MAX_SLOTS);
+                metas.insert(p, Some(meta));
+                metas.truncate(MAX_SLOTS);
+
+                rig.clone()
+            };
+            self.sync_slot_layout_to_dsp(&snap);
+            self.history
+                .lock()
+                .push(format!("Paste {} after Slot {}", name, slot + 1), None, snap);
+            self.emit_state_changed();
+            Ok((dst, name, "insert"))
+        } else {
+            let (snap, prev_entry) = {
+                let mut rig = self.active_rig.lock();
+                rig.slots[slot] = Some(copied);
+                let mut procs = self.slot_processors.lock();
+                let mut metas = self.slot_meta.lock();
+                let old_p = procs[slot].replace(shared);
+                let old_m = metas[slot].replace(meta);
+                (rig.clone(), (old_p, old_m))
+            };
+            self.sync_slot_layout_to_dsp(&snap);
+            if let Some(prev) = prev_entry.0 {
+                self.close_gui_if_open(&prev);
+                if let Some(old_m) = prev_entry.1 {
+                    self.park_warm_plugin(old_m, prev);
+                }
+            }
+            self.history
+                .lock()
+                .push(format!("Paste {} into Slot {}", name, slot + 1), None, snap);
+            self.emit_state_changed();
+            Ok((slot, name, "replace"))
+        }
     }
 
     pub fn delete_slot(&self, slot: usize) -> Result<usize> {

@@ -850,6 +850,58 @@ fn test_duplicate_slot_clones_params_and_shifts_right() {
 }
 
 #[test]
+fn test_copy_and_paste_plugin_across_slots_and_rigs() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder_copypaste_test_{}", uuid::Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // Load overdrive in slot 0 with custom param + strip level, and another overdrive in slot 1
+    engine.load_plugin_into_slot(0, "builtin:overdrive", None).unwrap();
+    engine.load_plugin_into_slot(1, "builtin:overdrive", None).unwrap();
+    engine.set_slot_param(0, 0, 0.91).unwrap();
+    let mut strip = rig_core::SlotStrip::default();
+    strip.level_db = -4.5;
+    engine.set_slot_strip(0, strip).unwrap();
+
+    // Copy slot 0 -> clipboard metadata exposed in full_state
+    let copied_name = engine.copy_slot(0).unwrap();
+    assert!(!copied_name.is_empty());
+    let st_cp = engine.full_state();
+    assert_eq!(st_cp.clipboard_plugin_uid.as_deref(), Some("builtin:overdrive"));
+    assert_eq!(st_cp.clipboard_plugin_name.as_deref(), Some(copied_name.as_str()));
+
+    // 1. Paste onto same-plugin slot 1 -> fast in-place "settings" mode
+    let (dst1, _, mode1) = engine.paste_slot(1, false).unwrap();
+    assert_eq!(dst1, 1);
+    assert_eq!(mode1, "settings");
+    let st1 = engine.full_state();
+    let b1 = st1.rig.slots[1].as_ref().unwrap();
+    assert!((b1.params.get(&0).copied().unwrap_or(0.0) - 0.91).abs() < 1e-4);
+    assert!((b1.strip.level_db - (-4.5)).abs() < 1e-4);
+
+    // 2. Switch to a brand-new rig -> clipboard persists across rigs -> paste into empty slot 0
+    let rig2 = engine.create_new_rig("Paste Target Rig".into()).unwrap();
+    assert_eq!(engine.full_state().rig.id, rig2.id);
+    let (dst2, _, mode2) = engine.paste_slot(0, false).unwrap();
+    assert_eq!(dst2, 0);
+    assert_eq!(mode2, "replace");
+    let st2 = engine.full_state();
+    let pasted = st2.rig.slots[0].as_ref().unwrap();
+    assert_eq!(pasted.plugin_uid, "builtin:overdrive");
+    assert!((pasted.params.get(&0).copied().unwrap_or(0.0) - 0.91).abs() < 1e-4);
+    assert!((pasted.strip.level_db - (-4.5)).abs() < 1e-4);
+
+    // 3. Paste After inserts a new slot cleanly
+    let len_before = st2.rig.slots.len();
+    let (dst3, _, mode3) = engine.paste_slot(0, true).unwrap();
+    assert_eq!(dst3, 1);
+    assert_eq!(mode3, "insert");
+    assert_eq!(engine.full_state().rig.slots.len(), len_before + 1);
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

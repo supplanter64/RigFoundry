@@ -359,4 +359,6 @@ export interface FullStateDto {
   active_scene: number | null;
   lan: LanInfoDto;
   eq_curve: [number, number][];
+  clipboard_plugin_uid?: string | null;
+  clipboard_plugin_name?: string | null;
 }
