@@ -1211,11 +1211,11 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
     let eng_a = RigEngine::new(storage_a).unwrap();
     let eng_b = RigEngine::new(storage_b).unwrap();
 
-    // Create a rig on device A containing a macOS-only AU plugin ("ValhallaSupermassive")
+    // Create a rig on device A containing a macOS-only AU plugin (with macOS "Vendor: Name" prefix!)
     let mut rig = eng_a.create_new_rig("Mac AU Rig".to_string()).unwrap();
     let mut au_block = rig_core::SlotBlock {
         plugin_uid: "au:ValhallaSupermassive".into(),
-        name: "ValhallaSupermassive".into(),
+        name: "Valhalla DSP, LLC: ValhallaSupermassive".into(),
         manufacturer: "Valhalla DSP".into(),
         format: rig_core::PluginFormat::Au,
         category: rig_core::PluginCategory::Reverb,
