@@ -43,6 +43,7 @@ fn scan_linux_isolated() -> Vec<rig_core::PluginDescriptor> {
     };
 
     let mut roots: Vec<PathBuf> = Vec::new();
+    roots.push(rig_core::Storage::default_root().join("plugins").join("vst3"));
     if let Ok(home) = std::env::var("HOME") {
         roots.push(PathBuf::from(home).join(".vst3"));
     }

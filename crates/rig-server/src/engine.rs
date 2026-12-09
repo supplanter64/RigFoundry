@@ -1069,7 +1069,8 @@ impl RigEngine {
                             }
                             if let Some(ref fp) = block.file_path {
                                 if meta.file_path.as_deref() != Some(fp.as_str()) {
-                                    if proc.set_file(fp).is_ok() {
+                                    let resolved = self.resolve_slot_file_path(fp);
+                                    if proc.set_file(&resolved).is_ok() {
                                         meta.file_path = Some(fp.clone());
                                     }
                                 }
@@ -1311,7 +1312,8 @@ impl RigEngine {
                     }
                     let mut loaded_fp = None;
                     if let Some(ref fp) = blk.file_path {
-                        if proc.set_file(fp).is_ok() {
+                        let resolved = self.resolve_slot_file_path(fp);
+                        if proc.set_file(&resolved).is_ok() {
                             loaded_fp = Some(fp.clone());
                         }
                     }
@@ -2164,7 +2166,8 @@ impl RigEngine {
         {
             let mut g = shared.lock();
             if let Some(ref fp) = orig.file_path {
-                if let Err(e) = g.set_file(fp) {
+                let resolved = self.resolve_slot_file_path(fp);
+                if let Err(e) = g.set_file(&resolved) {
                     warn!("Duplicate slot failed to load file '{}': {}", fp, e);
                 } else {
                     meta.file_path = Some(fp.clone());
@@ -2360,7 +2363,8 @@ impl RigEngine {
                         let mut g = proc_arc.lock();
                         let mut loaded_file: Option<String> = None;
                         if let Some(ref fp) = copied.file_path {
-                            if let Err(e) = g.set_file(fp) {
+                            let resolved = self.resolve_slot_file_path(fp);
+                            if let Err(e) = g.set_file(&resolved) {
                                 warn!("{} failed to load file '{}': {}", history_verb, fp, e);
                             } else {
                                 loaded_file = Some(fp.clone());
@@ -2443,7 +2447,8 @@ impl RigEngine {
         {
             let mut g = shared.lock();
             if let Some(ref fp) = copied.file_path {
-                if let Err(e) = g.set_file(fp) {
+                let resolved = self.resolve_slot_file_path(fp);
+                if let Err(e) = g.set_file(&resolved) {
                     warn!("{} failed to load file '{}': {}", history_verb, fp, e);
                 } else {
                     meta.file_path = Some(fp.clone());
@@ -3085,38 +3090,113 @@ impl RigEngine {
         Ok(())
     }
 
-    pub fn set_slot_file(&self, slot: usize, path: String) -> Result<()> {
+    fn resolve_slot_file_path(&self, stored: &str) -> String {
+        let trimmed = stored.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        self.storage
+            .resolve_resource_path(trimmed)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    pub fn set_slot_file(&self, slot: usize, path: String) -> Result<String> {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
         }
         let proc_arc = self.slot_processors.lock()[slot]
             .clone()
             .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
-        proc_arc.lock().set_file(&path)?;
+
+        let slot_uid = self
+            .active_rig
+            .lock()
+            .slots
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|b| b.plugin_uid.clone())
+            .unwrap_or_default();
+
+        let trimmed = path.trim();
+        let (stored_path, resolved_path) = if trimmed.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let resolved = self.storage.resolve_resource_path(trimmed);
+            if let Some(portable) = self.storage.to_portable_resource_path(&resolved) {
+                (portable, resolved.to_string_lossy().to_string())
+            } else if resolved.is_file() {
+                // Automatically import external .nam / .wav captures into RigBuilder's local library
+                // so rigs never depend on transient iCloud or external folders.
+                let ext_kind = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let kind = if slot_uid == "builtin:nam" || ext_kind == "nam" {
+                    Some("nam")
+                } else if slot_uid == "builtin:ir_cab" || ext_kind == "wav" {
+                    Some("wav")
+                } else {
+                    None
+                };
+                if let Some(k) = kind {
+                    let parent_sub = resolved
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("nam") && !n.eq_ignore_ascii_case("irs"))
+                        .unwrap_or("Imported");
+                    match self.storage.import_resource_file(k, &resolved, Some(parent_sub)) {
+                        Ok((rel, _)) => {
+                            let local_abs = self.storage.resolve_resource_path(&rel);
+                            (rel, local_abs.to_string_lossy().to_string())
+                        }
+                        Err(e) => {
+                            warn!("Auto-import into local library failed for '{}': {}", resolved.display(), e);
+                            (trimmed.to_string(), resolved.to_string_lossy().to_string())
+                        }
+                    }
+                } else {
+                    (trimmed.to_string(), resolved.to_string_lossy().to_string())
+                }
+            } else {
+                (trimmed.to_string(), resolved.to_string_lossy().to_string())
+            }
+        };
+
+        proc_arc.lock().set_file(&resolved_path)?;
         if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
-            m.file_path = if path.trim().is_empty() { None } else { Some(path.clone()) };
+            m.file_path = if stored_path.is_empty() {
+                None
+            } else {
+                Some(stored_path.clone())
+            };
             m.state_hash = None;
         }
 
         let mut rig = self.active_rig.lock();
         if let Some(b) = rig.slots[slot].as_mut() {
-            b.file_path = Some(path.clone());
+            b.file_path = if stored_path.is_empty() {
+                None
+            } else {
+                Some(stored_path.clone())
+            };
         }
         let snap = rig.clone();
         drop(rig);
 
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
+        if !stored_path.is_empty() {
             let mut cfg = self.config.lock();
-            cfg.recent_captures.retain(|p| p != trimmed);
-            cfg.recent_captures.insert(0, trimmed.to_string());
+            cfg.recent_captures.retain(|p| p != &stored_path);
+            cfg.recent_captures.insert(0, stored_path.clone());
             cfg.recent_captures.truncate(30);
             let _ = self.storage.save_config(&cfg);
         }
 
         self.history.lock().push(format!("Load file (Slot {})", slot + 1), None, snap);
         self.emit_state_changed();
-        Ok(())
+        Ok(stored_path)
     }
 
     pub fn open_slot_gui(&self, slot: usize) -> Result<()> {
@@ -4556,11 +4636,344 @@ impl RigEngine {
         Ok(is_fav)
     }
 
+    /// Recursively copies all `.nam` or `.wav` files from `source_path` into RigBuilder's local
+    /// `nam/` or `irs/` library, preserving subfolder hierarchy and skipping byte-identical duplicates.
+    pub fn import_capture_folder(
+        &self,
+        kind: &str,
+        source_path: String,
+        subfolder: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let src_dir = Self::expand_user_path(&source_path);
+        if !src_dir.exists() || !src_dir.is_dir() {
+            return Err(anyhow!("Folder not found: {}", src_dir.display()));
+        }
+        let want_ext = match kind.to_ascii_lowercase().as_str() {
+            "nam" => "nam",
+            "wav" | "ir" => "wav",
+            other => return Err(anyhow!("Unsupported capture kind '{}'", other)),
+        };
+
+        let base_sub = subfolder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                src_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("nam") && !s.eq_ignore_ascii_case("irs"))
+                    .unwrap_or("Imported")
+                    .to_string()
+            });
+
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut total_seen = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_import(
+            storage: &Storage,
+            kind: &str,
+            want_ext: &str,
+            src_root: &std::path::Path,
+            dir: &std::path::Path,
+            base_sub: &str,
+            depth: usize,
+            imported: &mut usize,
+            skipped: &mut usize,
+            total_seen: &mut usize,
+        ) {
+            if depth > 8 || *total_seen >= 5_000 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else { return; };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let fname = entry.file_name();
+                if fname.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk_import(
+                        storage, kind, want_ext, src_root, &p, base_sub, depth + 1, imported,
+                        skipped, total_seen,
+                    );
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case(want_ext))
+                    .unwrap_or(false)
+                {
+                    *total_seen += 1;
+                    let rel_parent = p
+                        .parent()
+                        .and_then(|par| par.strip_prefix(src_root).ok())
+                        .map(|r| {
+                            r.components()
+                                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        })
+                        .unwrap_or_default();
+                    let target_sub = if rel_parent.is_empty() {
+                        base_sub.to_string()
+                    } else {
+                        format!("{}/{}", base_sub, rel_parent)
+                    };
+                    match storage.import_resource_file(kind, &p, Some(&target_sub)) {
+                        Ok((_, true)) => *imported += 1,
+                        Ok((_, false)) => *skipped += 1,
+                        Err(e) => warn!("Skipping import of '{}': {}", p.display(), e),
+                    }
+                }
+            }
+        }
+
+        walk_import(
+            &self.storage,
+            kind,
+            want_ext,
+            &src_dir,
+            &src_dir,
+            &base_sub,
+            0,
+            &mut imported,
+            &mut skipped,
+            &mut total_seen,
+        );
+
+        self.emit_state_changed();
+        Ok(serde_json::json!({
+            "ok": true,
+            "imported": imported,
+            "skipped": skipped,
+            "target_folder": base_sub,
+        }))
+    }
+
+    /// Saves an uploaded `.nam` or `.wav` file directly into RigBuilder's local library.
+    pub fn upload_capture_file(
+        &self,
+        kind: &str,
+        filename: String,
+        subfolder: Option<String>,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value> {
+        let (rel_path, copied) =
+            self.storage
+                .save_uploaded_resource(kind, &filename, subfolder.as_deref(), bytes)?;
+        let name = std::path::Path::new(&rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&filename)
+            .to_string();
+        self.emit_state_changed();
+        Ok(serde_json::json!({
+            "ok": true,
+            "path": rel_path,
+            "name": name,
+            "created": copied,
+        }))
+    }
+
+    /// Deletes a `.nam` or `.wav` file strictly inside RigBuilder's local library.
+    pub fn delete_capture_file(&self, path: String) -> Result<String> {
+        let resolved = self.storage.resolve_resource_path(&path);
+        let portable = self
+            .storage
+            .to_portable_resource_path(&resolved)
+            .unwrap_or_else(|| path.clone());
+        let deleted_name = self.storage.delete_local_resource(&path)?;
+        {
+            let mut cfg = self.config.lock();
+            cfg.favorite_captures.retain(|p| p != &path && p != &portable);
+            cfg.recent_captures.retain(|p| p != &path && p != &portable);
+            let _ = self.storage.save_config(&cfg);
+        }
+        self.emit_state_changed();
+        Ok(deleted_name)
+    }
+
+    /// Consolidates all external `.nam` / `.wav` references across saved rigs, the active rig,
+    /// saved block presets, favorites, recents, and (optionally) legacy external library folders
+    /// into RigBuilder's single local `nam/` and `irs/` library, rewriting paths to portable relative form.
+    pub fn consolidate_capture_library(&self, import_legacy_dirs: bool) -> Result<serde_json::Value> {
+        let mut files_copied = 0usize;
+        let mut files_relinked = 0usize;
+        let mut rigs_updated = 0usize;
+        let mut presets_updated = 0usize;
+        let mut missing_files: Vec<String> = Vec::new();
+
+        let mut consolidate_one = |raw: &str, uid_hint: Option<&str>| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            // Already clean portable relative path?
+            let norm = trimmed.replace('\\', "/");
+            if (norm.starts_with("nam/") || norm.starts_with("irs/")) && !norm.contains("..") {
+                return if norm != raw { Some(norm) } else { None };
+            }
+            let resolved = self.storage.resolve_resource_path(trimmed);
+            if let Some(portable) = self.storage.to_portable_resource_path(&resolved) {
+                files_relinked += 1;
+                return Some(portable);
+            }
+            if !resolved.is_file() {
+                if !missing_files.contains(&trimmed.to_string()) {
+                    missing_files.push(trimmed.to_string());
+                }
+                return None;
+            }
+            let ext = resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let kind = if uid_hint == Some("builtin:nam") || ext == "nam" {
+                "nam"
+            } else if uid_hint == Some("builtin:ir_cab") || ext == "wav" {
+                "wav"
+            } else {
+                return None;
+            };
+            let parent_sub = resolved
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("nam") && !n.eq_ignore_ascii_case("irs"))
+                .unwrap_or("Imported");
+            match self.storage.import_resource_file(kind, &resolved, Some(parent_sub)) {
+                Ok((rel, copied)) => {
+                    if copied {
+                        files_copied += 1;
+                    } else {
+                        files_relinked += 1;
+                    }
+                    Some(rel)
+                }
+                Err(e) => {
+                    warn!("Consolidate failed for '{}': {}", trimmed, e);
+                    None
+                }
+            }
+        };
+
+        // 1. Saved rigs on disk + in-memory rigs list
+        let mut disk_rigs = self.storage.list_rigs().unwrap_or_default();
+        for rig in &mut disk_rigs {
+            let mut dirty = false;
+            for slot in &mut rig.slots {
+                if let Some(b) = slot.as_mut() {
+                    if let Some(ref fp) = b.file_path.clone() {
+                        if let Some(new_rel) = consolidate_one(fp, Some(b.plugin_uid.as_str())) {
+                            b.file_path = Some(new_rel);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if dirty {
+                let _ = self.storage.save_rig(rig);
+                rigs_updated += 1;
+            }
+        }
+        *self.rigs.lock() = disk_rigs;
+
+        // 2. Active rig (in memory)
+        {
+            let mut active = self.active_rig.lock();
+            for slot in &mut active.slots {
+                if let Some(b) = slot.as_mut() {
+                    if let Some(ref fp) = b.file_path.clone() {
+                        if let Some(new_rel) = consolidate_one(fp, Some(b.plugin_uid.as_str())) {
+                            b.file_path = Some(new_rel);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Saved global Block Presets
+        if let Ok(mut presets) = self.storage.list_block_presets() {
+            for p in &mut presets {
+                if let Some(ref fp) = p.block.file_path.clone() {
+                    if let Some(new_rel) = consolidate_one(fp, Some(p.block.plugin_uid.as_str())) {
+                        p.block.file_path = Some(new_rel);
+                        let _ = self.storage.save_block_preset(p);
+                        presets_updated += 1;
+                    }
+                }
+            }
+        }
+
+        // 4. Optional legacy external library folders
+        let (legacy_nam_dirs, legacy_ir_dirs) = {
+            let cfg = self.config.lock();
+            (cfg.nam_library_dirs.clone(), cfg.ir_library_dirs.clone())
+        };
+        let legacy_dirs_cleared = legacy_nam_dirs.len() + legacy_ir_dirs.len();
+        let mut legacy_copied = 0usize;
+        if import_legacy_dirs {
+            for dir in &legacy_nam_dirs {
+                if let Ok(v) = self.import_capture_folder("nam", dir.clone(), None) {
+                    legacy_copied += v["imported"].as_u64().unwrap_or(0) as usize;
+                }
+            }
+            for dir in &legacy_ir_dirs {
+                if let Ok(v) = self.import_capture_folder("wav", dir.clone(), None) {
+                    legacy_copied += v["imported"].as_u64().unwrap_or(0) as usize;
+                }
+            }
+        }
+
+        // 5. Rewrite favorites & recents to portable relative paths, and clear legacy external dirs
+        {
+            let mut cfg = self.config.lock();
+            let mut next_favs: Vec<String> = Vec::new();
+            for f in &cfg.favorite_captures {
+                let mapped = consolidate_one(f, None).unwrap_or_else(|| f.clone());
+                if !next_favs.contains(&mapped) {
+                    next_favs.push(mapped);
+                }
+            }
+            cfg.favorite_captures = next_favs;
+
+            let mut next_recents: Vec<String> = Vec::new();
+            for r in &cfg.recent_captures {
+                let mapped = consolidate_one(r, None).unwrap_or_else(|| r.clone());
+                if !next_recents.contains(&mapped) {
+                    next_recents.push(mapped);
+                }
+            }
+            cfg.recent_captures = next_recents;
+            cfg.nam_library_dirs.clear();
+            cfg.ir_library_dirs.clear();
+            let _ = self.storage.save_config(&cfg);
+        }
+
+        drop(consolidate_one);
+        files_copied += legacy_copied;
+
+        self.emit_state_changed();
+        Ok(serde_json::json!({
+            "ok": true,
+            "files_copied": files_copied,
+            "files_relinked": files_relinked,
+            "rigs_updated": rigs_updated,
+            "presets_updated": presets_updated,
+            "legacy_dirs_cleared": legacy_dirs_cleared,
+            "missing_files": missing_files,
+        }))
+    }
+
     pub fn list_capture_library(&self, kind_filter: Option<&str>) -> serde_json::Value {
         let want_nam = kind_filter.map(|k| k == "nam").unwrap_or(true);
         let want_wav = kind_filter.map(|k| k == "wav" || k == "ir").unwrap_or(true);
 
-        let (custom_nam_dirs, custom_ir_dirs, fav_set, recent_map) = {
+        let (legacy_dir_count, fav_set, recent_map) = {
             let cfg = self.config.lock();
             let favs: std::collections::HashSet<String> = cfg.favorite_captures.iter().cloned().collect();
             let recents: HashMap<String, usize> = cfg
@@ -4570,87 +4983,55 @@ impl RigEngine {
                 .map(|(i, p)| (p.clone(), i))
                 .collect();
             (
-                cfg.nam_library_dirs.clone(),
-                cfg.ir_library_dirs.clone(),
+                cfg.nam_library_dirs.len() + cfg.ir_library_dirs.len(),
                 favs,
                 recents,
             )
         };
 
-        // Deduplicated library roots: (path, label, removable, exists)
-        let mut seen_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        let mut root_specs: Vec<(PathBuf, String, bool)> = Vec::new();
-
-        let mut push_root = |p: PathBuf, label: String, removable: bool, require_exists: bool| {
-            if require_exists && (!p.exists() || !p.is_dir()) {
-                return;
-            }
-            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if seen_roots.insert(key) {
-                root_specs.push((p, label, removable));
-            }
-        };
-
-        // 1. Built-in RigBuilder library folders
-        if want_nam {
-            push_root(self.storage.nam_dir(), "RigBuilder NAMs".into(), false, false);
-        }
-        if want_wav {
-            push_root(self.storage.irs_dir(), "RigBuilder IRs".into(), false, false);
-        }
-
-        // 2. User-configured custom library folders
-        if want_nam {
-            for raw in custom_nam_dirs {
-                let p = Self::expand_user_path(&raw);
-                let lbl = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&raw)
-                    .to_string();
-                push_root(p, lbl, true, false);
-            }
-        }
-        if want_wav {
-            for raw in custom_ir_dirs {
-                let p = Self::expand_user_path(&raw);
-                let lbl = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&raw)
-                    .to_string();
-                push_root(p, lbl, true, false);
-            }
-        }
-
-        // 3. Common auto-discovered macOS / HeadRush folders (only if present)
-        if let Some(home) = dirs::home_dir() {
-            if want_nam {
-                for (rel, lbl) in [
-                    ("Documents/NAM", "Documents / NAM"),
-                    ("Music/NAM", "Music / NAM"),
-                    ("Code/HeadRush/HeadRushFlexPrime/Neural Amp Modeler", "HeadRush Flex Prime NAM"),
-                    ("Code/HeadRush/HeadRushCore/Neural Amp Modeler", "HeadRush Core NAM"),
-                ] {
-                    push_root(home.join(rel), lbl.into(), false, true);
+        // Count any legacy non-portable external file references across rigs & presets
+        let mut external_ref_count = 0usize;
+        {
+            let rigs = self.rigs.lock();
+            for r in rigs.iter() {
+                for slot in &r.slots {
+                    if let Some(b) = slot {
+                        if let Some(ref fp) = b.file_path {
+                            let norm = fp.trim().replace('\\', "/");
+                            if !norm.is_empty() && !(norm.starts_with("nam/") || norm.starts_with("irs/")) {
+                                external_ref_count += 1;
+                            }
+                        }
+                    }
                 }
             }
-            if want_wav {
-                for (rel, lbl) in [
-                    ("Documents/IRs", "Documents / IRs"),
-                    ("Music/IRs", "Music / IRs"),
-                    ("Code/HeadRush/HeadRushFlexPrime/Impulse Responses", "HeadRush Flex Prime IRs"),
-                    ("Code/HeadRush/HeadRushCore/Impulse Responses", "HeadRush Core IRs"),
-                ] {
-                    push_root(home.join(rel), lbl.into(), false, true);
+        }
+        {
+            let active = self.active_rig.lock();
+            for slot in &active.slots {
+                if let Some(b) = slot {
+                    if let Some(ref fp) = b.file_path {
+                        let norm = fp.trim().replace('\\', "/");
+                        if !norm.is_empty() && !(norm.starts_with("nam/") || norm.starts_with("irs/")) {
+                            external_ref_count += 1;
+                        }
+                    }
                 }
             }
+        }
+
+        // Single consolidated local library roots under RigBuilder's data directory
+        let mut root_specs: Vec<(PathBuf, String)> = Vec::new();
+        if want_nam {
+            root_specs.push((self.storage.nam_dir(), "Local NAM Library".into()));
+        }
+        if want_wav {
+            root_specs.push((self.storage.irs_dir(), "Local IR Library".into()));
         }
 
         #[allow(clippy::too_many_arguments)]
         fn walk(
+            storage: &Storage,
             root: &PathBuf,
             dir: &PathBuf,
             root_id: &str,
@@ -4675,6 +5056,7 @@ impl RigEngine {
                 }
                 if p.is_dir() {
                     walk(
+                        storage,
                         root,
                         &p,
                         root_id,
@@ -4713,6 +5095,11 @@ impl RigEngine {
                                 .join("/")
                         })
                         .unwrap_or_default();
+                    let portable = storage
+                        .to_portable_resource_path(&p)
+                        .unwrap_or_else(|| p.to_string_lossy().to_string());
+                    let abs_str = p.to_string_lossy().to_string();
+                    let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     *root_count += 1;
                     out.push(serde_json::json!({
                         "name": name,
@@ -4721,7 +5108,9 @@ impl RigEngine {
                         "root_id": root_id,
                         "root_label": root_label,
                         "kind": low,
-                        "path": p.to_string_lossy().to_string(),
+                        "path": portable,
+                        "abs_path": abs_str,
+                        "size_bytes": size_bytes,
                     }));
                 }
             }
@@ -4731,12 +5120,13 @@ impl RigEngine {
         let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut roots_json: Vec<serde_json::Value> = Vec::new();
 
-        for (dir, label, removable) in root_specs {
+        for (dir, label) in root_specs {
             let root_id = dir.to_string_lossy().to_string();
             let exists = dir.exists() && dir.is_dir();
             let mut root_count = 0usize;
             if exists {
                 walk(
+                    &self.storage,
                     &dir,
                     &dir,
                     &root_id,
@@ -4754,19 +5144,20 @@ impl RigEngine {
                 "label": label,
                 "path": dir.to_string_lossy().to_string(),
                 "exists": exists,
-                "removable": removable,
+                "removable": false,
                 "file_count": root_count,
             }));
         }
 
         for item in &mut files {
-            if let Some(p_str) = item["path"].as_str().map(|s| s.to_string()) {
-                let is_fav = fav_set.contains(&p_str);
-                let rank = recent_map.get(&p_str).copied();
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("favorite".into(), serde_json::json!(is_fav));
-                    obj.insert("recent_rank".into(), serde_json::json!(rank));
-                }
+            let p_str = item["path"].as_str().map(|s| s.to_string()).unwrap_or_default();
+            let abs_str = item["abs_path"].as_str().map(|s| s.to_string()).unwrap_or_default();
+            let is_fav = fav_set.contains(&p_str) || fav_set.contains(&abs_str);
+            let rank = recent_map.get(&p_str).or_else(|| recent_map.get(&abs_str)).copied();
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("abs_path");
+                obj.insert("favorite".into(), serde_json::json!(is_fav));
+                obj.insert("recent_rank".into(), serde_json::json!(rank));
             }
         }
 
@@ -4786,6 +5177,9 @@ impl RigEngine {
             "files": files,
             "roots": roots_json,
             "dir": default_dir,
+            "external_ref_count": external_ref_count,
+            "legacy_dir_count": legacy_dir_count,
+            "local_plugins_dir": self.storage.vst3_plugins_dir(),
         })
     }
 

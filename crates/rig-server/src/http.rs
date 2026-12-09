@@ -52,6 +52,13 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/ir-files", get(get_ir_files))
         .route("/api/files/library/add", post(add_library_dir))
         .route("/api/files/library/remove", post(remove_library_dir))
+        .route("/api/files/import-folder", post(import_capture_folder))
+        .route(
+            "/api/files/upload",
+            post(upload_capture_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/files/consolidate", post(consolidate_capture_library))
+        .route("/api/files/delete", post(delete_capture_file))
         .route("/api/files/favorite", post(toggle_capture_favorite))
         .route("/api/files/pick-folder", post(pick_folder))
         .route("/api/rigs/load", post(load_rig))
@@ -264,6 +271,75 @@ async fn remove_library_dir(
 ) -> ApiResult {
     eng.remove_capture_library_dir(&req.kind, &req.path)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ImportFolderReq {
+    kind: String,
+    source_path: String,
+    #[serde(default)]
+    subfolder: Option<String>,
+}
+
+async fn import_capture_folder(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<ImportFolderReq>,
+) -> ApiResult {
+    let payload = tokio::task::spawn_blocking(move || {
+        eng.import_capture_folder(&req.kind, req.source_path, req.subfolder)
+    })
+    .await??;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+struct UploadCaptureQuery {
+    kind: String,
+    name: String,
+    #[serde(default)]
+    subfolder: Option<String>,
+}
+
+async fn upload_capture_file(
+    State(eng): State<Arc<RigEngine>>,
+    Query(q): Query<UploadCaptureQuery>,
+    body: Bytes,
+) -> ApiResult {
+    let payload = tokio::task::spawn_blocking(move || {
+        eng.upload_capture_file(&q.kind, q.name, q.subfolder, &body)
+    })
+    .await??;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize, Default)]
+struct ConsolidateReq {
+    #[serde(default)]
+    import_legacy_dirs: bool,
+}
+
+async fn consolidate_capture_library(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<ConsolidateReq>,
+) -> ApiResult {
+    let payload = tokio::task::spawn_blocking(move || {
+        eng.consolidate_capture_library(req.import_legacy_dirs)
+    })
+    .await??;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+struct DeleteCaptureReq {
+    path: String,
+}
+
+async fn delete_capture_file(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<DeleteCaptureReq>,
+) -> ApiResult {
+    let name = eng.delete_capture_file(req.path)?;
+    Ok(Json(json!({ "ok": true, "name": name })))
 }
 
 #[derive(Deserialize)]
@@ -732,8 +808,8 @@ async fn load_slot_preset(State(eng): State<Arc<RigEngine>>, Json(req): Json<Pre
 struct FileReq { slot: usize, path: String }
 
 async fn set_slot_file(State(eng): State<Arc<RigEngine>>, Json(req): Json<FileReq>) -> ApiResult {
-    eng.set_slot_file(req.slot, req.path)?;
-    Ok(Json(json!({ "ok": true })))
+    let stored = eng.set_slot_file(req.slot, req.path)?;
+    Ok(Json(json!({ "ok": true, "path": stored })))
 }
 
 async fn open_slot_gui(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {

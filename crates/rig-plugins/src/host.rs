@@ -98,15 +98,38 @@ pub fn scan_in_process() -> Vec<PluginDescriptor> {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn scan_vst3_into(out: &mut Vec<PluginDescriptor>) {
     match rack::vst3::Vst3Scanner::new() {
-        Ok(scanner) => match scanner.scan() {
-            Ok(list) => {
-                info!("Scanned {} VST3 plugins", list.len());
-                for p in &list {
-                    out.push(to_descriptor(p, PluginFormat::Vst3));
+        Ok(scanner) => {
+            match scanner.scan() {
+                Ok(list) => {
+                    info!("Scanned {} system VST3 plugins", list.len());
+                    for p in &list {
+                        out.push(to_descriptor(p, PluginFormat::Vst3));
+                    }
+                }
+                Err(e) => warn!("VST3 scan failed: {}", e),
+            }
+            // Also scan RigBuilder's local plugins/vst3 folder if present
+            let local_vst3 = rig_core::Storage::default_root().join("plugins").join("vst3");
+            if local_vst3.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&local_vst3) {
+                    let mut seen: std::collections::HashSet<String> =
+                        out.iter().map(|d| d.uid.clone()).collect();
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("vst3")).unwrap_or(false) {
+                            if let Ok(list) = scanner.scan_path(&p) {
+                                for info in &list {
+                                    let desc = to_descriptor(info, PluginFormat::Vst3);
+                                    if seen.insert(desc.uid.clone()) {
+                                        out.push(desc);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Err(e) => warn!("VST3 scan failed: {}", e),
-        },
+        }
         Err(e) => warn!("Vst3Scanner::new failed: {}", e),
     }
 }

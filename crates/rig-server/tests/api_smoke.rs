@@ -265,7 +265,7 @@ fn test_engine_rig_lifecycle_and_scenes() {
     });
     assert_eq!(engine.full_state().active_setlist_id, None);
 
-    // Configurable NAM & IR library folders with nested rel_dir folder-tree metadata
+    // Consolidated local NAM & IR library folders with nested rel_dir folder-tree metadata
     let custom_nam_root = tmp.join("my_nam_lib");
     let custom_nam_nested = custom_nam_root.join("Tone Junkie").join("Deluxe");
     std::fs::create_dir_all(&custom_nam_nested).unwrap();
@@ -276,23 +276,23 @@ fn test_engine_rig_lifecycle_and_scenes() {
     std::fs::create_dir_all(&custom_ir_nested).unwrap();
     std::fs::write(custom_ir_nested.join("Mix01.wav"), b"RIFF").unwrap();
 
-    let added_nam = engine
-        .add_capture_library_dir("nam", custom_nam_root.to_string_lossy().to_string())
+    let imp_nam = engine
+        .import_capture_folder("nam", custom_nam_root.to_string_lossy().to_string(), None)
         .unwrap();
-    let added_ir = engine
-        .add_capture_library_dir("wav", custom_ir_root.to_string_lossy().to_string())
+    let imp_ir = engine
+        .import_capture_folder("wav", custom_ir_root.to_string_lossy().to_string(), None)
         .unwrap();
-    assert!(engine.full_state().config.nam_library_dirs.contains(&added_nam));
-    assert!(engine.full_state().config.ir_library_dirs.contains(&added_ir));
+    assert_eq!(imp_nam["imported"].as_u64(), Some(1));
+    assert_eq!(imp_ir["imported"].as_u64(), Some(1));
 
     let nam_lib = engine.list_capture_library(Some("nam"));
     let nam_files = nam_lib["files"].as_array().unwrap();
     let found_nam = nam_files
         .iter()
         .find(|f| f["name"].as_str() == Some("TwinClean"))
-        .expect("TwinClean.nam should be discovered");
-    assert_eq!(found_nam["rel_dir"].as_str(), Some("Tone Junkie/Deluxe"));
-    assert_eq!(found_nam["root_id"].as_str(), Some(added_nam.as_str()));
+        .expect("TwinClean.nam should be discovered in local library");
+    assert_eq!(found_nam["rel_dir"].as_str(), Some("my_nam_lib/Tone Junkie/Deluxe"));
+    assert_eq!(found_nam["path"].as_str(), Some("nam/my_nam_lib/Tone Junkie/Deluxe/TwinClean.nam"));
     assert_eq!(found_nam["favorite"].as_bool(), Some(false));
 
     // Toggle favorite on TwinClean.nam and verify it appears in library metadata
@@ -313,15 +313,9 @@ fn test_engine_rig_lifecycle_and_scenes() {
     let found_ir = ir_files
         .iter()
         .find(|f| f["name"].as_str() == Some("Mix01"))
-        .expect("Mix01.wav should be discovered");
-    assert_eq!(found_ir["rel_dir"].as_str(), Some("York Audio/MES 412"));
-    let ir_roots = ir_lib["roots"].as_array().unwrap();
-    assert!(ir_roots.iter().any(|r| r["id"].as_str() == Some(added_ir.as_str()) && r["removable"].as_bool() == Some(true)));
-
-    engine.remove_capture_library_dir("nam", &added_nam).unwrap();
-    engine.remove_capture_library_dir("wav", &added_ir).unwrap();
-    assert!(!engine.full_state().config.nam_library_dirs.contains(&added_nam));
-    assert!(!engine.full_state().config.ir_library_dirs.contains(&added_ir));
+        .expect("Mix01.wav should be discovered in local library");
+    assert_eq!(found_ir["rel_dir"].as_str(), Some("my_ir_lib/York Audio/MES 412"));
+    assert_eq!(found_ir["path"].as_str(), Some("irs/my_ir_lib/York Audio/MES 412/Mix01.wav"));
 
     // Per-rig clear_spillover toggles & persists via set_rig_clear_spillover and rename_rig
     assert!(!engine.full_state().rig.clear_spillover);
@@ -1008,6 +1002,122 @@ fn test_ui_mode_and_profiles_persist_and_sync_meters() {
     assert!(engine2.is_fast_telemetry_needed());
 
     let _ = std::fs::remove_dir_all(tmp);
+}
+
+fn make_tiny_mono_wav_bytes() -> Vec<u8> {
+    // Valid 16-bit PCM mono 48kHz WAV with 16 samples (impulse at sample 0)
+    let samples: [i16; 16] = [16000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let data_len = (samples.len() * 2) as u32;
+    let riff_len = 36 + data_len;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&48000u32.to_le_bytes());
+    out.extend_from_slice(&(48000u32 * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder_localcap_{}", uuid::Uuid::new_v4()));
+    let ext_dir = std::env::temp_dir().join(format!("rigbuilder_extcap_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(ext_dir.join("TonePack")).unwrap();
+
+    let wav_bytes = make_tiny_mono_wav_bytes();
+    let ext_wav1 = ext_dir.join("TonePack").join("Greenback412.wav");
+    let ext_wav2 = ext_dir.join("TonePack").join("Vintage30.wav");
+    std::fs::write(&ext_wav1, &wav_bytes).unwrap();
+    let mut wav_bytes_2 = wav_bytes.clone();
+    wav_bytes_2[44] = 0x11; // slightly different bytes
+    std::fs::write(&ext_wav2, &wav_bytes_2).unwrap();
+
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // 1. Direct browser upload into subfolder returns portable relative path
+    let up = engine
+        .upload_capture_file("wav", "UploadedCab.wav".into(), Some("MyCabs".into()), &wav_bytes)
+        .unwrap();
+    assert_eq!(up["path"].as_str(), Some("irs/MyCabs/UploadedCab.wav"));
+    assert!(tmp.join("irs/MyCabs/UploadedCab.wav").is_file());
+
+    // 2. Loading an external file into an IR Cab slot auto-imports it locally with a portable path
+    engine.load_plugin_into_slot(0, "builtin:ir_cab", None).unwrap();
+    let stored = engine
+        .set_slot_file(0, ext_wav1.to_string_lossy().to_string())
+        .unwrap();
+    assert!(
+        stored.starts_with("irs/"),
+        "expected portable relative path starting with irs/, got '{}'",
+        stored
+    );
+    assert_eq!(
+        engine.full_state().rig.slots[0].as_ref().unwrap().file_path.as_deref(),
+        Some(stored.as_str())
+    );
+
+    // 3. Import external folder recursively (idempotent deduplication on 2nd run)
+    let imp1 = engine
+        .import_capture_folder("wav", ext_dir.to_string_lossy().to_string(), Some("ImportedPack".into()))
+        .unwrap();
+    assert_eq!(imp1["imported"].as_u64(), Some(2));
+    let imp2 = engine
+        .import_capture_folder("wav", ext_dir.to_string_lossy().to_string(), Some("ImportedPack".into()))
+        .unwrap();
+    assert_eq!(imp2["imported"].as_u64(), Some(0));
+    assert_eq!(imp2["skipped"].as_u64(), Some(2));
+
+    // 4. Simulate a legacy rig on disk holding an external absolute path -> Consolidate rewrites it to portable!
+    let mut legacy_rig = rig_core::Rig::new_empty("Legacy iCloud Rig");
+    legacy_rig.slots[0] = Some(rig_core::SlotBlock {
+        plugin_uid: "builtin:ir_cab".into(),
+        name: "Cabinet IR Loader".into(),
+        manufacturer: "RigBuilder".into(),
+        format: rig_core::PluginFormat::Builtin,
+        category: rig_core::PluginCategory::Cab,
+        enabled: true,
+        lane: 0,
+        strip: rig_core::SlotStrip::default(),
+        params: std::collections::HashMap::new(),
+        pinned_params: Vec::new(),
+        param_labels: std::collections::HashMap::new(),
+        param_overrides: std::collections::HashMap::new(),
+        state_b64: None,
+        file_path: Some(ext_wav2.to_string_lossy().to_string()),
+        preset_name: None,
+    });
+    engine.storage.save_rig(&mut legacy_rig).unwrap();
+
+    let cons = engine.consolidate_capture_library(true).unwrap();
+    assert!(cons["rigs_updated"].as_u64().unwrap_or(0) >= 1);
+    let reloaded = engine.storage.load_rig(&legacy_rig.id).unwrap();
+    let rel_path = reloaded.slots[0].as_ref().unwrap().file_path.as_deref().unwrap();
+    assert!(
+        rel_path.starts_with("irs/"),
+        "expected consolidated rig path under irs/, got '{}'",
+        rel_path
+    );
+    assert!(engine.storage.resolve_resource_path(rel_path).is_file());
+
+    // 5. Delete local file succeeds, and traversal outside nam/irs is rejected
+    engine.delete_capture_file("irs/MyCabs/UploadedCab.wav".into()).unwrap();
+    assert!(!tmp.join("irs/MyCabs/UploadedCab.wav").exists());
+    assert!(engine.delete_capture_file("../config.json".into()).is_err());
+
+    let _ = std::fs::remove_dir_all(tmp);
+    let _ = std::fs::remove_dir_all(ext_dir);
 }
 
 #[test]

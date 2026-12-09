@@ -1,20 +1,22 @@
 import {
-  addLibraryDir,
   apiPost,
+  consolidateCaptureLibrary,
+  deleteCaptureFile,
   deleteDiFile,
   getAudioDevices,
   getDiFiles,
   getIrFiles,
   getPlugins,
   getState,
+  importCaptureFolder,
   pickFolder,
   restartAudioEngine,
   restartRigBuilder,
-  removeLibraryDir,
   renameDiFile,
   rescanPlugins,
   showToast,
   toggleCaptureFavorite,
+  uploadCaptureFile,
   uploadTestWav,
   type CaptureFileEntry,
   type CaptureLibraryRoot,
@@ -2371,12 +2373,14 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
   let allFiles: CaptureFileEntry[] = [];
   let roots: CaptureLibraryRoot[] = [];
   let defaultDir = "";
+  let externalRefCount = 0;
+  let legacyDirCount = 0;
   let activePath = currentPath || null;
   let selectedKey = "__all__";
   let filterTab: "all" | "favorites" | "recent" = "all";
   let query = "";
   let auditionMode = true;
-  let showPathAdd = false;
+  let showPathImport = false;
   let maxShown = 250;
   const expandedKeys = new Set<string>();
 
@@ -2450,29 +2454,37 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
     return rootNodes;
   };
 
-  const loadLibrary = async (selectRootPath?: string) => {
+  const loadLibrary = async (selectSubfolder?: string) => {
     try {
       const res = await getIrFiles(kind);
       allFiles = (res.files || []).filter((f) => f.kind === kind);
       roots = res.roots || [];
       defaultDir = res.dir || "";
+      externalRefCount = res.external_ref_count || 0;
+      legacyDirCount = res.legacy_dir_count || 0;
     } catch {
       allFiles = [];
       roots = [];
+      externalRefCount = 0;
+      legacyDirCount = 0;
     }
 
-    // Auto-expand roots that contain files (and any newly added root)
+    // Auto-expand the local library root
     for (const r of roots) {
-      if (r.file_count > 0 || (selectRootPath && r.path === selectRootPath)) {
-        expandedKeys.add(`${r.id}::`);
-      }
+      expandedKeys.add(`${r.id}::`);
     }
 
-    if (selectRootPath) {
-      const matchedRoot = roots.find((r) => r.path === selectRootPath);
-      if (matchedRoot) {
-        selectedKey = `${matchedRoot.id}::`;
-        expandedKeys.add(selectedKey);
+    if (selectSubfolder && roots.length > 0) {
+      const rId = roots[0].id;
+      const cleanSub = selectSubfolder.replace(/^\/+|\/+$/g, "");
+      if (cleanSub) {
+        const parts = cleanSub.split("/").filter(Boolean);
+        let acc = "";
+        for (const part of parts) {
+          acc = acc ? `${acc}/${part}` : part;
+          expandedKeys.add(`${rId}::${acc}`);
+        }
+        selectedKey = `${rId}::${cleanSub}`;
       }
     } else if (activePath) {
       // Auto-expand the folder path containing the currently loaded file
@@ -2608,7 +2620,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
               : filterTab === "recent"
                 ? `No recently loaded .${kind} files yet.`
                 : allFiles.length === 0
-                  ? `No .${kind} files found yet. Click "+ Add Folder…" to point RigBuilder at your ${kind.toUpperCase()} folder (or drop files into ${defaultDir}).`
+                  ? `No local .${kind} files yet. Click "⬆ Upload" or "📂 Import Folder…" to copy captures into ${defaultDir}.`
                   : `No matching .${kind} files in this folder.`;
           listEl.innerHTML = `<div class="empty-cta" style="padding:28px 12px">
             <div class="label-xs">${escapeHtml(countEl.textContent)}</div>
@@ -2645,6 +2657,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
                 <span class="cap-file-acts">
                   ${isLoaded ? `<span class="pill builtin">Loaded</span>` : isRecent && filterTab === "recent" ? `<span class="pill recent">Recent</span>` : `<span class="pill">${kind.toUpperCase()}</span>`}
                   <button type="button" class="fav-star ${isFav ? "on" : ""}" data-cap-fav="${idx}" title="${isFav ? "Remove from Favorites" : "Add to Favorites"}">${isFav ? "★" : "☆"}</button>
+                  <button type="button" class="btn danger" data-cap-del="${idx}" style="padding:2px 6px;font-size:11px" title="Delete from RigBuilder local library">🗑</button>
                 </span>
               </div>`;
             })
@@ -2683,10 +2696,38 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
           });
         });
 
+        listEl.querySelectorAll<HTMLButtonElement>("[data-cap-del]").forEach((delBtn) => {
+          delBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const idx = parseInt(delBtn.dataset.capDel!, 10);
+            const entry = currentFiltered[idx];
+            if (!entry) return;
+            openConfirmModal(
+              `Delete Local ${kind.toUpperCase()} File`,
+              `Remove "${entry.name}.${kind}" from RigBuilder's local library?`,
+              { confirmText: "Delete", danger: true },
+              async () => {
+                await deleteCaptureFile(entry.path);
+                if (activePath === entry.path) activePath = null;
+                showToast(`Deleted ${entry.name}.${kind}`, true);
+                await loadLibrary();
+                renderAll();
+              },
+            );
+          });
+        });
+
         listEl.querySelector("#capShowMore")?.addEventListener("click", () => {
           maxShown += 300;
           renderFilesOnly();
         });
+      };
+
+      const selectedSubfolder = (): string | undefined => {
+        if (selectedKey === "__all__") return undefined;
+        const sep = selectedKey.indexOf("::");
+        const rel = sep >= 0 ? selectedKey.slice(sep + 2).trim() : "";
+        return rel || undefined;
       };
 
       const renderAll = () => {
@@ -2694,6 +2735,7 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
         const treeNodes = buildTree();
         const favCount = allFiles.filter((f) => !!f.favorite).length;
         const recentCount = allFiles.filter((f) => typeof f.recent_rank === "number").length;
+        const needsConsolidate = externalRefCount > 0 || legacyDirCount > 0;
         body.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:10px;height:100%;min-height:0">
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -2702,21 +2744,33 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
                 <button type="button" data-cap-tab="favorites" class="${filterTab === "favorites" ? "active" : ""}">★ Favorites (${favCount})</button>
                 <button type="button" data-cap-tab="recent" class="${filterTab === "recent" ? "active" : ""}">Recent (${recentCount})</button>
               </div>
-              <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} .${kind} files by name or folder…" style="flex:1;min-width:min(180px,100%)" />
-              <button type="button" class="btn primary" id="capPickDirBtn" title="Choose a folder on your Mac to add to your ${kind.toUpperCase()} library">📂 + Add Folder…</button>
-              <button type="button" class="btn ${showPathAdd ? "active-pill" : ""}" id="capTogglePathBtn" title="Type or paste a folder path (supports ~)">+ Path</button>
-              <button type="button" class="btn" id="capRefreshBtn" title="Rescan all library folders">↻</button>
+              <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} local .${kind} files…" style="flex:1;min-width:min(160px,100%)" />
+              <button type="button" class="btn primary" id="capUploadBtn" title="Upload .${kind} files directly into RigBuilder's local library (works on Mac, Linux &amp; iPad)">⬆ Upload…</button>
+              <input type="file" id="capUploadInput" accept=".${kind}" multiple hidden />
+              <button type="button" class="btn" id="capImportDirBtn" title="Copy a folder of .${kind} files (including subfolders) into RigBuilder's local library">📂 Import Folder…</button>
+              <button type="button" class="btn ${showPathImport ? "active-pill" : ""}" id="capTogglePathBtn" title="Import a folder by typing or pasting its path (supports ~)">+ Path</button>
+              <button type="button" class="btn ${needsConsolidate ? "warn-pill" : ""}" id="capConsolidateBtn" title="Copy any external/iCloud captures referenced by rigs or legacy folders into RigBuilder's local library and rewrite paths to portable relative form">📦 Consolidate${needsConsolidate ? ` (${externalRefCount + legacyDirCount})` : ""}</button>
+              <button type="button" class="btn" id="capRefreshBtn" title="Rescan local library">↻</button>
               <button type="button" class="btn ${auditionMode ? "active-pill" : ""}" id="capAuditionBtn" title="Keep browser open when clicking captures so you can compare them while playing">${auditionMode ? "Audition: On" : "Audition: Off"}</button>
               ${activePath ? `<button type="button" class="btn danger" id="capClear">Clear</button>` : ""}
               <button type="button" class="btn" id="capDoneBtn">Done</button>
             </div>
 
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;font-size:11px;color:var(--muted)">
+              <span>Local ${kind.toUpperCase()} Library: <code style="color:var(--text)">${escapeHtml(defaultDir)}</code></span>
+              ${
+                needsConsolidate
+                  ? `<span style="color:var(--warn)">${externalRefCount > 0 ? `${externalRefCount} external rig reference${externalRefCount === 1 ? "" : "s"}` : ""}${externalRefCount > 0 && legacyDirCount > 0 ? " · " : ""}${legacyDirCount > 0 ? `${legacyDirCount} legacy external folder${legacyDirCount === 1 ? "" : "s"}` : ""} — click Consolidate to copy locally</span>`
+                  : `<span style="color:var(--accent)">✓ All resources stored locally with portable paths</span>`
+              }
+            </div>
+
             ${
-              showPathAdd
+              showPathImport
                 ? `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px">
-                     <span class="label-xs">Add Library Path</span>
-                     <input type="text" class="input-field" id="capAddPathInput" placeholder="~/Music/${kind === "nam" ? "NAM Captures" : "Cabinet IRs"} or /Volumes/…" style="flex:1;min-width:min(220px,100%);padding:5px 8px;font-size:12px" />
-                     <button type="button" class="btn primary" id="capAddPathGo" style="padding:5px 10px;font-size:12px">Add</button>
+                     <span class="label-xs">Import Folder into Local Library</span>
+                     <input type="text" class="input-field" id="capAddPathInput" placeholder="~/Documents/${kind === "nam" ? "NAM Captures" : "Cabinet IRs"} or iCloud path…" style="flex:1;min-width:min(220px,100%);padding:5px 8px;font-size:12px" />
+                     <button type="button" class="btn primary" id="capAddPathGo" style="padding:5px 10px;font-size:12px">Copy Into Local</button>
                    </div>`
                 : ""
             }
@@ -2724,13 +2778,13 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
             <div class="cap-browser">
               <aside class="cap-tree" id="capTree">
                 <div class="cap-tree-head">
-                  <span class="label-xs">Library Folders (${roots.length})</span>
+                  <span class="label-xs">Local Folders</span>
                 </div>
                 <div class="cap-tree-scroll">
                   <div class="cap-tree-row ${selectedKey === "__all__" ? "active" : ""}" data-tree-key="__all__">
                     <span class="cap-tree-exp leaf"></span>
                     <span class="cap-tree-ico">★</span>
-                    <span class="cap-tree-lbl">All Folders</span>
+                    <span class="cap-tree-lbl">All Local ${kind.toUpperCase()}s</span>
                     <span class="cap-tree-cnt">${allFiles.length}</span>
                   </div>
                   ${renderTreeNodesHtml(treeNodes, 0)}
@@ -2780,22 +2834,48 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
           }
         });
 
-        body.querySelector("#capPickDirBtn")?.addEventListener("click", async () => {
-          const btn = body.querySelector<HTMLButtonElement>("#capPickDirBtn")!;
+        const uploadInput = body.querySelector<HTMLInputElement>("#capUploadInput");
+        body.querySelector("#capUploadBtn")?.addEventListener("click", () => uploadInput?.click());
+        uploadInput?.addEventListener("change", async () => {
+          const files = Array.from(uploadInput.files || []);
+          if (files.length === 0) return;
+          const sub = selectedSubfolder();
+          let uploaded = 0;
+          for (const f of files) {
+            try {
+              await uploadCaptureFile(kind, f, sub);
+              uploaded += 1;
+            } catch {
+              // uploadCaptureFile already displays an error toast
+            }
+          }
+          uploadInput.value = "";
+          if (uploaded > 0) {
+            showToast(`Uploaded ${uploaded} .${kind} file${uploaded === 1 ? "" : "s"} to local library`, true);
+            await loadLibrary(sub);
+            renderAll();
+          }
+        });
+
+        body.querySelector("#capImportDirBtn")?.addEventListener("click", async () => {
+          const btn = body.querySelector<HTMLButtonElement>("#capImportDirBtn")!;
           btn.disabled = true;
           try {
             const picked = await pickFolder(
               kind === "nam"
-                ? "Choose a Folder Containing .nam Captures"
-                : "Choose a Folder Containing .wav Cabinet IRs",
+                ? "Choose a Folder of .nam Captures to Copy into RigBuilder"
+                : "Choose a Folder of .wav IRs to Copy into RigBuilder",
             );
             if (picked.ok && picked.path) {
-              const added = await addLibraryDir(kind, picked.path);
-              showToast(`Added library folder: ${added.path}`, true);
-              await loadLibrary(added.path);
+              const res = await importCaptureFolder(kind, picked.path);
+              showToast(
+                `Imported ${res.imported} .${kind} file${res.imported === 1 ? "" : "s"} into "${res.target_folder}"${res.skipped > 0 ? ` (${res.skipped} already local)` : ""}`,
+                true,
+              );
+              await loadLibrary(res.target_folder);
               renderAll();
             } else if (picked.unsupported) {
-              showPathAdd = true;
+              showPathImport = true;
               renderAll();
             }
           } finally {
@@ -2804,9 +2884,9 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
         });
 
         body.querySelector("#capTogglePathBtn")?.addEventListener("click", () => {
-          showPathAdd = !showPathAdd;
+          showPathImport = !showPathImport;
           renderAll();
-          if (showPathAdd) {
+          if (showPathImport) {
             body.querySelector<HTMLInputElement>("#capAddPathInput")?.focus();
           }
         });
@@ -2816,10 +2896,13 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
           const raw = inp?.value.trim() || "";
           if (!raw) return;
           try {
-            const added = await addLibraryDir(kind, raw);
-            showToast(`Added library folder: ${added.path}`, true);
-            showPathAdd = false;
-            await loadLibrary(added.path);
+            const res = await importCaptureFolder(kind, raw);
+            showToast(
+              `Imported ${res.imported} .${kind} file${res.imported === 1 ? "" : "s"} into "${res.target_folder}"${res.skipped > 0 ? ` (${res.skipped} already local)` : ""}`,
+              true,
+            );
+            showPathImport = false;
+            await loadLibrary(res.target_folder);
             renderAll();
           } catch {
             // apiPost already shows error toast
@@ -2831,6 +2914,31 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
             ke.preventDefault();
             submitManualPath();
           }
+        });
+
+        body.querySelector("#capConsolidateBtn")?.addEventListener("click", () => {
+          openConfirmModal(
+            "Consolidate Captures into Local Library",
+            `Copy all external/iCloud .nam & .wav captures referenced by your rigs, block presets${legacyDirCount > 0 ? `, and ${legacyDirCount} legacy external folder${legacyDirCount === 1 ? "" : "s"}` : ""} into RigBuilder's local library, and rewrite paths to portable relative paths? Original files are never deleted.`,
+            { confirmText: "Consolidate Locally" },
+            async () => {
+              const res = await consolidateCaptureLibrary(true);
+              const parts: string[] = [];
+              if (res.files_copied > 0) parts.push(`${res.files_copied} copied`);
+              if (res.rigs_updated > 0) parts.push(`${res.rigs_updated} rig${res.rigs_updated === 1 ? "" : "s"} updated`);
+              if (res.presets_updated > 0) parts.push(`${res.presets_updated} preset${res.presets_updated === 1 ? "" : "s"} updated`);
+              if (res.legacy_dirs_cleared > 0) parts.push(`${res.legacy_dirs_cleared} external dir${res.legacy_dirs_cleared === 1 ? "" : "s"} consolidated`);
+              if (res.missing_files.length > 0) parts.push(`${res.missing_files.length} missing`);
+              showToast(
+                parts.length > 0
+                  ? `Consolidated: ${parts.join(", ")}`
+                  : "All captures and rigs are already local & portable",
+                res.missing_files.length === 0,
+              );
+              await loadLibrary();
+              renderAll();
+            },
+          );
         });
 
         body.querySelector("#capRefreshBtn")?.addEventListener("click", async () => {
@@ -2861,19 +2969,6 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
             const k = btn.dataset.treeExp!;
             if (expandedKeys.has(k)) expandedKeys.delete(k);
             else expandedKeys.add(k);
-            renderAll();
-          });
-        });
-
-        // Remove custom library root buttons
-        body.querySelectorAll<HTMLButtonElement>("[data-rm-root]").forEach((btn) => {
-          btn.addEventListener("click", async (e) => {
-            e.stopPropagation();
-            const p = btn.dataset.rmRoot!;
-            await removeLibraryDir(kind, p);
-            if (selectedKey.startsWith(`${p}::`)) selectedKey = "__all__";
-            showToast("Removed folder from library", true);
-            await loadLibrary();
             renderAll();
           });
         });

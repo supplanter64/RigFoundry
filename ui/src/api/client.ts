@@ -59,6 +59,7 @@ export interface CaptureFileEntry {
   root_label?: string;
   kind: "nam" | "wav";
   path: string;
+  size_bytes?: number;
   favorite?: boolean;
   recent_rank?: number | null;
 }
@@ -73,15 +74,62 @@ export interface CaptureLibraryRoot {
 }
 
 export const getIrFiles = (kind?: "nam" | "wav") =>
-  apiGet<{ files: CaptureFileEntry[]; roots?: CaptureLibraryRoot[]; dir: string }>(
-    kind ? `/api/ir-files?kind=${kind}` : "/api/ir-files",
-  );
+  apiGet<{
+    files: CaptureFileEntry[];
+    roots?: CaptureLibraryRoot[];
+    dir: string;
+    external_ref_count?: number;
+    legacy_dir_count?: number;
+    local_plugins_dir?: string;
+  }>(kind ? `/api/ir-files?kind=${kind}` : "/api/ir-files");
 
 export const addLibraryDir = (kind: "nam" | "wav", path: string) =>
   apiPost<{ ok: boolean; path: string }>("/api/files/library/add", { kind, path });
 
 export const removeLibraryDir = (kind: "nam" | "wav", path: string) =>
   apiPost<{ ok: boolean }>("/api/files/library/remove", { kind, path });
+
+export const importCaptureFolder = (kind: "nam" | "wav", source_path: string, subfolder?: string) =>
+  apiPost<{ ok: boolean; imported: number; skipped: number; target_folder: string }>("/api/files/import-folder", {
+    kind,
+    source_path,
+    subfolder,
+  });
+
+export async function uploadCaptureFile(
+  kind: "nam" | "wav",
+  file: File,
+  subfolder?: string,
+): Promise<{ ok: boolean; path: string; name: string; created: boolean }> {
+  const qs = new URLSearchParams({ kind, name: file.name });
+  if (subfolder) qs.set("subfolder", subfolder);
+  const res = await fetch(`${BASE}/api/files/upload?${qs.toString()}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = data.error || `HTTP ${res.status}`;
+    showToast(err, false);
+    throw new Error(err);
+  }
+  return data;
+}
+
+export const consolidateCaptureLibrary = (import_legacy_dirs = true) =>
+  apiPost<{
+    ok: boolean;
+    files_copied: number;
+    files_relinked: number;
+    rigs_updated: number;
+    presets_updated: number;
+    legacy_dirs_cleared: number;
+    missing_files: string[];
+  }>("/api/files/consolidate", { import_legacy_dirs });
+
+export const deleteCaptureFile = (path: string) =>
+  apiPost<{ ok: boolean; name: string }>("/api/files/delete", { path });
 
 export const toggleCaptureFavorite = (path: string) =>
   apiPost<{ ok: boolean; favorite: boolean }>("/api/files/favorite", { path });

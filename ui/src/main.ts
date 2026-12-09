@@ -1977,7 +1977,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             <span class="label-xs">${block.plugin_uid === "builtin:ir_cab" ? "Impulse Response (.wav)" : "NAM Capture (.nam)"}</span>
             <button type="button" class="btn" id="prevCapBtn" style="padding:5px 9px" title="Load previous ${block.plugin_uid === "builtin:nam" ? ".nam capture" : ".wav IR"} in folder">‹</button>
             <button type="button" class="btn" id="nextCapBtn" style="padding:5px 9px" title="Load next ${block.plugin_uid === "builtin:nam" ? ".nam capture" : ".wav IR"} in folder">›</button>
-            <input type="text" class="input-field" id="slotFilePath" value="${escapeHtml(block.file_path || "")}" placeholder="${block.plugin_uid === "builtin:ir_cab" ? "/path/to/cab-ir.wav" : "/path/to/amp-capture.nam"}" style="flex:1;min-width:min(220px,100%)" />
+            <input type="text" class="input-field" id="slotFilePath" value="${escapeHtml(block.file_path || "")}" placeholder="${block.plugin_uid === "builtin:ir_cab" ? "irs/MyCab.wav (or paste path to import)" : "nam/MyAmp.nam (or paste path to import)"}" style="flex:1;min-width:min(220px,100%)" />
             <button type="button" class="btn" id="loadSlotFile">Load Path</button>
             <button type="button" class="btn primary" id="browseIrBtn">${block.plugin_uid === "builtin:nam" ? "Browse .nam Captures…" : "Browse .wav IRs…"}</button>
           </div>`

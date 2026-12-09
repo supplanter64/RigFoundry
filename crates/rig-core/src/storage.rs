@@ -29,6 +29,7 @@ impl Storage {
         fs::create_dir_all(root.join("irs"))?;
         fs::create_dir_all(root.join("nam"))?;
         fs::create_dir_all(root.join("di"))?;
+        fs::create_dir_all(root.join("plugins").join("vst3"))?;
         Ok(Self { root })
     }
 
@@ -46,6 +47,14 @@ impl Storage {
 
     pub fn di_dir(&self) -> PathBuf {
         self.root.join("di")
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
+
+    pub fn vst3_plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins").join("vst3")
     }
 
     fn rigs_dir(&self) -> PathBuf {
@@ -226,6 +235,277 @@ impl Storage {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    /// Sanitizes an optional relative subfolder path (e.g. `"Tone Junkie/AC30"`), stripping
+    /// leading/trailing separators and rejecting traversal segments (`..`).
+    pub fn sanitize_rel_subpath(raw: &str) -> PathBuf {
+        let mut out = PathBuf::new();
+        for part in raw.replace('\\', "/").split('/') {
+            let p = part.trim();
+            if p.is_empty() || p == "." || p == ".." {
+                continue;
+            }
+            out.push(p);
+        }
+        out
+    }
+
+    /// Returns a forward-slash portable relative path (`"nam/..."` or `"irs/..."`) if `path`
+    /// lies inside RigBuilder's local `nam/` or `irs/` library directories.
+    pub fn to_portable_resource_path(&self, path: &Path) -> Option<String> {
+        let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let p_canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let rel = p_canon
+            .strip_prefix(&root_canon)
+            .or_else(|_| path.strip_prefix(&self.root))
+            .ok()?;
+        let mut comps: Vec<String> = Vec::new();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(os) => comps.push(os.to_string_lossy().to_string()),
+                _ => return None,
+            }
+        }
+        if comps.len() >= 2 && (comps[0] == "nam" || comps[0] == "irs") {
+            Some(comps.join("/"))
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if `stored` is already a portable relative local resource (`nam/...` or `irs/...`)
+    /// or an absolute path located inside this storage's `nam/` or `irs/` folders.
+    pub fn is_local_resource_path(&self, stored: &str) -> bool {
+        let trimmed = stored.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let norm = trimmed.replace('\\', "/");
+        if (norm.starts_with("nam/") || norm.starts_with("irs/")) && !norm.contains("..") {
+            return true;
+        }
+        let p = PathBuf::from(trimmed);
+        p.is_absolute() && self.to_portable_resource_path(&p).is_some()
+    }
+
+    fn find_file_by_name_in(dir: &Path, target_name: &str, depth: usize) -> Option<PathBuf> {
+        if depth > 8 || !dir.is_dir() {
+            return None;
+        }
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = Self::find_file_by_name_in(&p, target_name, depth + 1) {
+                    return Some(found);
+                }
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(target_name))
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// Resolves a stored resource path (portable relative `nam/...` or `irs/...`, or legacy
+    /// absolute path) to an absolute path on disk. If a legacy absolute path is missing
+    /// (e.g. moved across machines or evicted from iCloud), falls back to matching by filename
+    /// inside RigBuilder's local `nam/` or `irs/` folders.
+    pub fn resolve_resource_path(&self, stored: &str) -> PathBuf {
+        let trimmed = stored.trim();
+        if trimmed.is_empty() {
+            return PathBuf::new();
+        }
+        let norm = trimmed.replace('\\', "/");
+        if norm.starts_with("nam/") || norm.starts_with("irs/") {
+            let clean = Self::sanitize_rel_subpath(&norm);
+            return self.root.join(clean);
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if expanded.is_file() {
+            return expanded;
+        }
+        // Smart cross-machine fallback: locate by filename in local nam/ or irs/
+        if let Some(fname) = expanded.file_name().and_then(|n| n.to_str()) {
+            let ext = expanded
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let search_dir = if ext == "nam" {
+                Some(self.nam_dir())
+            } else if ext == "wav" {
+                Some(self.irs_dir())
+            } else {
+                None
+            };
+            if let Some(dir) = search_dir {
+                if let Some(found) = Self::find_file_by_name_in(&dir, fname, 0) {
+                    return found;
+                }
+            }
+        }
+        expanded
+    }
+
+    fn resource_dest_root(&self, kind: &str) -> Result<(&'static str, PathBuf)> {
+        match kind.to_ascii_lowercase().as_str() {
+            "nam" => Ok(("nam", self.nam_dir())),
+            "wav" | "ir" => Ok(("irs", self.irs_dir())),
+            other => anyhow::bail!("Unsupported capture kind '{}'", other),
+        }
+    }
+
+    fn write_dedup_resource(
+        &self,
+        kind: &str,
+        filename: &str,
+        subfolder: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<(String, bool)> {
+        let (prefix, base_dir) = self.resource_dest_root(kind)?;
+        let expected_ext = if prefix == "nam" { "nam" } else { "wav" };
+
+        // Clean filename (basename only, no path separators)
+        let raw_name = Path::new(filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .trim();
+        if raw_name.is_empty() || raw_name.starts_with('.') {
+            anyhow::bail!("Invalid file name '{}'", filename);
+        }
+        let stem = Path::new(raw_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capture")
+            .trim();
+        let ext = Path::new(raw_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != expected_ext {
+            anyhow::bail!("Expected a .{} file, got '{}'", expected_ext, raw_name);
+        }
+
+        let sub = subfolder.map(Self::sanitize_rel_subpath).unwrap_or_default();
+        let target_dir = if sub.as_os_str().is_empty() {
+            base_dir.clone()
+        } else {
+            base_dir.join(&sub)
+        };
+        fs::create_dir_all(&target_dir)?;
+
+        // Check exact name first; deduplicate if different content exists
+        for idx in 1..=999usize {
+            let candidate_name = if idx == 1 {
+                format!("{}.{}", stem, expected_ext)
+            } else {
+                format!("{}_{}.{}", stem, idx, expected_ext)
+            };
+            let candidate = target_dir.join(&candidate_name);
+            if candidate.exists() {
+                if let Ok(existing_meta) = fs::metadata(&candidate) {
+                    if existing_meta.len() == bytes.len() as u64 {
+                        if let Ok(existing_bytes) = fs::read(&candidate) {
+                            if existing_bytes == bytes {
+                                let rel = self
+                                    .to_portable_resource_path(&candidate)
+                                    .unwrap_or_else(|| format!("{}/{}", prefix, candidate_name));
+                                return Ok((rel, false));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            fs::write(&candidate, bytes)?;
+            let rel = self
+                .to_portable_resource_path(&candidate)
+                .unwrap_or_else(|| format!("{}/{}", prefix, candidate_name));
+            return Ok((rel, true));
+        }
+        anyhow::bail!("Too many duplicate filenames for '{}'", raw_name)
+    }
+
+    /// Copies an external `.nam` or `.wav` file into RigBuilder's local `nam/` or `irs/` folder.
+    /// Returns `(portable_relative_path, copied_new_file)`. If the file is already inside local
+    /// storage, returns its portable relative path with `copied = false`.
+    pub fn import_resource_file(
+        &self,
+        kind: &str,
+        src: &Path,
+        subfolder: Option<&str>,
+    ) -> Result<(String, bool)> {
+        if let Some(existing_rel) = self.to_portable_resource_path(src) {
+            return Ok((existing_rel, false));
+        }
+        let bytes = fs::read(src)
+            .with_context(|| format!("Failed to read capture file '{}'", src.display()))?;
+        let fname = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid source file name"))?;
+        self.write_dedup_resource(kind, fname, subfolder, &bytes)
+    }
+
+    /// Saves uploaded `.nam` or `.wav` bytes directly into RigBuilder's local `nam/` or `irs/` folder.
+    pub fn save_uploaded_resource(
+        &self,
+        kind: &str,
+        filename: &str,
+        subfolder: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<(String, bool)> {
+        if bytes.is_empty() {
+            anyhow::bail!("Uploaded file is empty");
+        }
+        self.write_dedup_resource(kind, filename, subfolder, bytes)
+    }
+
+    /// Deletes a `.nam` or `.wav` file strictly inside RigBuilder's local `nam/` or `irs/` folders.
+    pub fn delete_local_resource(&self, stored: &str) -> Result<String> {
+        let resolved = self.resolve_resource_path(stored);
+        let portable = self
+            .to_portable_resource_path(&resolved)
+            .ok_or_else(|| anyhow::anyhow!("Only files inside RigBuilder's local library can be deleted"))?;
+        let fname = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&portable)
+            .to_string();
+        if resolved.is_file() {
+            fs::remove_file(&resolved)?;
+        }
+        // Clean up empty nested subfolders inside nam/ or irs/
+        let stop_nam = fs::canonicalize(self.nam_dir()).unwrap_or_else(|_| self.nam_dir());
+        let stop_irs = fs::canonicalize(self.irs_dir()).unwrap_or_else(|_| self.irs_dir());
+        let mut parent = resolved.parent().map(|p| p.to_path_buf());
+        while let Some(dir) = parent {
+            let dir_c = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if dir_c == stop_nam || dir_c == stop_irs {
+                break;
+            }
+            if fs::read_dir(&dir).map(|mut it| it.next().is_none()).unwrap_or(false) {
+                let _ = fs::remove_dir(&dir);
+                parent = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+        Ok(fname)
     }
 
     /// Seed starter rigs on first launch so the signal chain feels alive immediately.
