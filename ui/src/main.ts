@@ -292,11 +292,9 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
     }
   }
 
-  // Option 1: Toolbar strip + thin lines inside IN/OUT chain buttons
+  // Option 1: Toolbar strip
   paintBarAndPeak("meterIn", "meterInPeak", t.input_rms_db, meterState.in.holdDb);
   paintBarAndPeak("meterOut", "meterOutPeak", t.output_rms_db, meterState.out.holdDb);
-  paintMeterFill("chainInMeter", t.input_rms_db);
-  paintMeterFill("chainOutMeter", t.output_rms_db);
   document.getElementById("clipInLed")?.classList.toggle("lit", meterState.in.clipped);
   document.getElementById("clipOutLed")?.classList.toggle("lit", meterState.out.clipped);
   const gateLed = document.getElementById("gateLed");
@@ -1043,7 +1041,7 @@ function render() {
     onDeleteSlot: (slot) => {
       deleteSlot(slot);
     },
-  }, isMetersEnabled());
+  });
 
   // Render Block / IO Editor panel
   renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);

@@ -379,20 +379,7 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .c-io {
   width: 48px; height: 42px; border-radius: 10px; background: var(--panel-2); border: 1.5px solid #444b54;
   color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; cursor: pointer;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 0 6px;
-  transition: border-color .12s, color .12s, box-shadow .12s;
-}
-.c-io-lbl { line-height: 1; }
-.c-io-meter {
-  position: relative; width: 100%; height: 3px; border-radius: 99px;
-  background: var(--meter-grad); overflow: hidden;
-}
-.c-io-meter-fill {
-  position: absolute; inset: 0;
-  background: #0b0c0e;
-  transform-origin: right center;
-  transform: scaleX(1);
-  pointer-events: none;
+  display: grid; place-items: center; transition: border-color .12s, color .12s, box-shadow .12s;
 }
 .c-io.mix { width: 34px; height: 34px; border-radius: 50%; font-size: 9px; letter-spacing: .04em; }
 .c-io:hover { border-color: #6b7380; color: var(--text); }
