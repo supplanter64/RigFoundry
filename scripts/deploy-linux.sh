@@ -143,7 +143,6 @@ Wants=pipewire.service
 [Service]
 Type=simple
 Environment=RIGBUILDER_UI_DIR=$APP_DIR/ui/dist
-Environment=DISPLAY=:0
 ExecStart=$APP_DIR/rig-server
 Restart=on-abnormal
 RestartForceExitStatus=42
