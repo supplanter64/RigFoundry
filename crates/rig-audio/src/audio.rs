@@ -1043,17 +1043,29 @@ fn make_stream_error_handler(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn lock_audio_memory() {
-    // MCL_CURRENT (1) | MCL_FUTURE (2) prevents Linux page faults on the RT audio thread.
+    // Use MCL_ONFAULT (Linux 4.4+) alongside MCL_CURRENT | MCL_FUTURE so touched RT audio pages
+    // stay pinned in RAM (zero swap-in glitches), while sparse multi-GB virtual reservations
+    // (WebKit2GTK Gigacage in rigbuilder-app, GPU/Wayland mappings, Wine/yabridge VST3s) are NOT
+    // eagerly faulted into physical RAM and OOM-killed when ulimit -l is unlimited.
     const MCL_CURRENT: std::ffi::c_int = 1;
     const MCL_FUTURE: std::ffi::c_int = 2;
+    const MCL_ONFAULT: std::ffi::c_int = 4;
     extern "C" {
         fn mlockall(flags: std::ffi::c_int) -> std::ffi::c_int;
     }
-    let rc = unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) };
+    let rc = unsafe { mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) };
     if rc == 0 {
-        info!("Locked process memory into RAM (mlockall MCL_CURRENT|MCL_FUTURE)");
+        info!("Locked active process memory into RAM (mlockall MCL_CURRENT|MCL_FUTURE|MCL_ONFAULT)");
+        return;
+    }
+    let rc2 = unsafe { mlockall(MCL_CURRENT) };
+    if rc2 == 0 {
+        info!("Locked current process memory into RAM (mlockall MCL_CURRENT)");
     } else {
-        warn!("mlockall failed (rc={}); check LimitMEMLOCK / ulimit -l for glitch-free RT audio", rc);
+        warn!(
+            "mlockall failed (rc={}/{}); check LimitMEMLOCK / ulimit -l for glitch-free RT audio",
+            rc, rc2
+        );
     }
 }
 
