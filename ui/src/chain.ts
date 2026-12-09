@@ -16,6 +16,7 @@ export interface ChainCallbacks {
   onInsertInSplit?: (insertAt: number, lane: number) => void;
   onAddSlot: () => void;
   onDeleteSlot: (slot: number) => void;
+  onSlotContextMenu?: (slot: number, anchorEl: HTMLElement) => void;
 }
 
 // Track last click across DOM re-renders so double-click to bypass ALWAYS works cleanly.
@@ -215,6 +216,85 @@ export function renderSignalChain(
   stage.style.height = `${height}px`;
   stage.innerHTML = `<svg class="chain-wires" viewBox="0 0 ${totalWidth} ${height}">${wires}</svg>`;
 
+  // Build insertion gaps between/around occupied blocks so dragging a plugin anywhere between
+  // two blocks (or before the first / after the last) inserts and shifts blocks to the right.
+  interface InsertGap {
+    x: number;
+    y: number;
+    insertAt: number;
+    lane: number;
+  }
+  const insertGaps: InsertGap[] = [];
+  const gapSeen = new Set<string>();
+  const addGap = (x: number, y: number, insertAt: number, lane: number) => {
+    const key = `${Math.round(x)}:${Math.round(y)}:${lane}`;
+    if (!gapSeen.has(key)) {
+      gapSeen.add(key);
+      insertGaps.push({ x, y, insertAt, lane });
+    }
+  };
+  for (const node of placed) {
+    if (node.block && node.slotIndex >= 0) {
+      addGap(node.x - colPitch / 2, node.y, node.slotIndex, node.lane);
+      addGap(node.x + colPitch / 2, node.y, node.slotIndex + 1, node.lane);
+    }
+  }
+
+  const dropBar = document.createElement("div");
+  dropBar.className = "c-drop-bar";
+  dropBar.hidden = true;
+  stage.appendChild(dropBar);
+
+  // Helper to attach right-click & touch long-press context menu on empty slots
+  const attachEmptyContextMenu = (targetEl: HTMLElement, slotIdx: number, clickBtn: HTMLElement) => {
+    if (!cb.onSlotContextMenu || slotIdx < 0) return;
+    targetEl.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      cb.onSlotContextMenu?.(slotIdx, targetEl);
+    });
+    let lpTimer: number | null = null;
+    let lpFired = false;
+    let lpX = 0;
+    let lpY = 0;
+    const cancelLp = () => {
+      if (lpTimer !== null) {
+        clearTimeout(lpTimer);
+        lpTimer = null;
+      }
+    };
+    clickBtn.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType === "mouse" || ev.button !== 0) return;
+      lpFired = false;
+      lpX = ev.clientX;
+      lpY = ev.clientY;
+      cancelLp();
+      lpTimer = window.setTimeout(() => {
+        lpTimer = null;
+        lpFired = true;
+        cb.onSlotContextMenu?.(slotIdx, targetEl);
+      }, 430);
+    });
+    clickBtn.addEventListener("pointermove", (ev) => {
+      if (lpTimer !== null && Math.hypot(ev.clientX - lpX, ev.clientY - lpY) > 8) {
+        cancelLp();
+      }
+    });
+    clickBtn.addEventListener("pointerup", cancelLp);
+    clickBtn.addEventListener("pointercancel", cancelLp);
+    clickBtn.addEventListener(
+      "click",
+      (ev) => {
+        if (lpFired) {
+          lpFired = false;
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+        }
+      },
+      true,
+    );
+  };
+
   // IN node
   stage.appendChild(makeIoNode("IN", inX, yMain, selected.kind === "in", () => cb.onSelect({ kind: "in" })));
 
@@ -229,6 +309,7 @@ export function renderSignalChain(
         const wrap = document.createElement("div");
         wrap.className = `c-node c-empty-wrap${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;
         wrap.dataset.slotIndex = String(slotIdx);
+        wrap.dataset.emptySlot = "1";
         wrap.dataset.lane = String(node.lane);
         wrap.style.left = `${node.x}px`;
         wrap.style.top = `${node.y}px`;
@@ -236,9 +317,10 @@ export function renderSignalChain(
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `c-empty-btn${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;
-        btn.title = `Slot ${slotIdx + 1} (${node.lane === 1 ? "Path B" : "Path A"}) — Click to add block or drop here`;
+        btn.title = `Slot ${slotIdx + 1} (${node.lane === 1 ? "Path B" : "Path A"}) — Click to add block, right-click/hold for menu`;
         btn.textContent = "+";
         btn.addEventListener("click", () => cb.onEmptySlotClick(slotIdx, node.lane));
+        attachEmptyContextMenu(wrap, slotIdx, btn);
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
@@ -263,6 +345,7 @@ export function renderSignalChain(
       btn.className = `c-node c-empty${isSel ? " selected" : ""}${node.lane === 1 ? " lane-b" : ""}`;
       if (slotIdx >= 0) {
         btn.dataset.slotIndex = String(slotIdx);
+        btn.dataset.emptySlot = "1";
       } else if (node.insertAt !== undefined) {
         btn.dataset.insertAt = String(node.insertAt);
       }
@@ -271,7 +354,7 @@ export function renderSignalChain(
       btn.style.top = `${node.y}px`;
       btn.title =
         slotIdx >= 0
-          ? `Slot ${slotIdx + 1} (${node.lane === 1 ? "Path B" : "Path A"}) — Click to add block or drop here`
+          ? `Slot ${slotIdx + 1} (${node.lane === 1 ? "Path B" : "Path A"}) — Click to add block, right-click/hold for menu`
           : `Click to add block or drop here on ${node.lane === 1 ? "Path B" : "Path A"}`;
       btn.textContent = "+";
       btn.addEventListener("click", () => {
@@ -281,6 +364,7 @@ export function renderSignalChain(
           cb.onInsertInSplit?.(node.insertAt, node.lane);
         }
       });
+      attachEmptyContextMenu(btn, slotIdx, btn);
       stage.appendChild(btn);
       continue;
     }
@@ -371,19 +455,38 @@ export function renderSignalChain(
       cb.onToggleBypass(slotIdx, !block.enabled);
     });
 
-    // Pointer-event drag-and-drop across all slots & Path A/B lanes
+    // Right-click desktop context menu on occupied block
+    el.addEventListener("contextmenu", (e) => {
+      if (!cb.onSlotContextMenu) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cb.onSlotContextMenu(slotIdx, el);
+    });
+
+    // Pointer-event insert-between drag-and-drop + touch long-press context menu
     el.addEventListener("pointerdown", (downEv) => {
       if (downEv.button !== 0) return;
       downEv.preventDefault();
 
       const startX = downEv.clientX;
       const startY = downEv.clientY;
+      const isTouchLike = downEv.pointerType !== "mouse";
+      const isRoutingBlock = block.plugin_uid === "builtin:split" || block.plugin_uid === "builtin:mix";
       let dragging = false;
+      let longPressFired = false;
+      let longPressTimer: number | null = null;
       let ghost: HTMLElement | null = null;
       let hoveredEl: HTMLElement | null = null;
       let hoveredSlot: number | null = null;
       let hoveredLane: number | undefined = undefined;
       let hoveredInsert = false;
+
+      const clearLongPress = () => {
+        if (longPressTimer !== null) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+      };
 
       const clearHover = () => {
         hoveredEl?.classList.remove("drag-over");
@@ -391,11 +494,37 @@ export function renderSignalChain(
         hoveredSlot = null;
         hoveredLane = undefined;
         hoveredInsert = false;
+        dropBar.hidden = true;
       };
 
+      const cleanup = () => {
+        clearLongPress();
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        el.classList.remove("dragging-src");
+        ghost?.remove();
+        ghost = null;
+        clearHover();
+      };
+
+      // Touch/pen hold-still opens the slot context menu above the block
+      if (isTouchLike && cb.onSlotContextMenu) {
+        longPressTimer = window.setTimeout(() => {
+          longPressTimer = null;
+          if (!dragging) {
+            longPressFired = true;
+            cleanup();
+            cb.onSlotContextMenu?.(slotIdx, el);
+          }
+        }, 430);
+      }
+
       const onMove = (moveEv: PointerEvent) => {
+        if (longPressFired) return;
         const dist = Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY);
         if (!dragging && dist > 7) {
+          clearLongPress();
           dragging = true;
           el.classList.add("dragging-src");
           ghost = document.createElement("div");
@@ -409,56 +538,96 @@ export function renderSignalChain(
           ghost.style.left = `${moveEv.clientX}px`;
           ghost.style.top = `${moveEv.clientY}px`;
 
+          // Gently auto-scroll the signal chain horizontally when dragging near viewport edges
+          if (scrollParent && scrollParent.scrollWidth > scrollParent.clientWidth) {
+            const sr = scrollParent.getBoundingClientRect();
+            const edge = 44;
+            if (moveEv.clientX < sr.left + edge) {
+              scrollParent.scrollLeft -= 10;
+            } else if (moveEv.clientX > sr.right - edge) {
+              scrollParent.scrollLeft += 10;
+            }
+          }
+
+          // 1. Check direct drop onto an empty "+" slot or virtual split "+" lane target first
           const hits = document.elementsFromPoint(moveEv.clientX, moveEv.clientY);
-          let targetNode: HTMLElement | null = null;
+          let emptyTarget: HTMLElement | null = null;
           for (const h of hits) {
-            const slotEl = (h as HTMLElement).closest?.<HTMLElement>("[data-slot-index], [data-insert-at]");
+            const slotEl = (h as HTMLElement).closest?.<HTMLElement>("[data-empty-slot], [data-insert-at]");
             if (slotEl) {
-              targetNode = slotEl;
+              emptyTarget = slotEl;
               break;
             }
           }
 
-          if (targetNode) {
-            const isInsertTarget = targetNode.dataset.insertAt !== undefined;
+          if (emptyTarget) {
+            const isInsertTarget = emptyTarget.dataset.insertAt !== undefined;
             const targetIdx = isInsertTarget
-              ? parseInt(targetNode.dataset.insertAt!, 10)
-              : parseInt(targetNode.dataset.slotIndex!, 10);
-            const targetLane = targetNode.dataset.lane !== undefined ? parseInt(targetNode.dataset.lane, 10) : 0;
-            const isRoutingBlock = block.plugin_uid === "builtin:split" || block.plugin_uid === "builtin:mix";
+              ? parseInt(emptyTarget.dataset.insertAt!, 10)
+              : parseInt(emptyTarget.dataset.slotIndex!, 10);
+            const targetLane = emptyTarget.dataset.lane !== undefined ? parseInt(emptyTarget.dataset.lane, 10) : 0;
             const canDrop = isInsertTarget
               ? !isRoutingBlock
               : targetIdx !== slotIdx || targetLane !== node.lane;
             if (canDrop) {
-              if (hoveredEl !== targetNode) {
+              if (hoveredEl !== emptyTarget) {
                 clearHover();
-                hoveredEl = targetNode;
+                hoveredEl = emptyTarget;
                 hoveredSlot = targetIdx;
                 hoveredLane = targetLane;
                 hoveredInsert = isInsertTarget;
                 hoveredEl.classList.add("drag-over");
               }
-            } else {
-              clearHover();
+              return;
             }
+          }
+
+          // 2. Otherwise snap to the nearest insertion gap between/around any plugins (insert & shift!)
+          const stageRect = stage.getBoundingClientRect();
+          const sx = moveEv.clientX - stageRect.left;
+          const sy = moveEv.clientY - stageRect.top;
+          let bestGap: InsertGap | null = null;
+          let bestScore = Infinity;
+          for (const gap of insertGaps) {
+            if (isRoutingBlock && gap.lane === 1) continue;
+            // Dropping immediately to the left or right of itself on the same lane is a no-op
+            if (gap.lane === node.lane && (gap.insertAt === slotIdx || gap.insertAt === slotIdx + 1)) {
+              continue;
+            }
+            const dx = Math.abs(sx - gap.x);
+            const dy = Math.abs(sy - gap.y);
+            if (dy <= 64 && dx <= colPitch * 0.72) {
+              const score = dx + dy * 1.4;
+              if (score < bestScore) {
+                bestScore = score;
+                bestGap = gap;
+              }
+            }
+          }
+
+          if (bestGap) {
+            hoveredEl?.classList.remove("drag-over");
+            hoveredEl = null;
+            hoveredSlot = bestGap.insertAt;
+            hoveredLane = bestGap.lane;
+            hoveredInsert = true;
+            dropBar.style.left = `${bestGap.x}px`;
+            dropBar.style.top = `${bestGap.y}px`;
+            dropBar.classList.toggle("lane-b", bestGap.lane === 1);
+            dropBar.hidden = false;
           } else {
             clearHover();
           }
         }
       };
 
-      const cleanup = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onCancel);
-        el.classList.remove("dragging-src");
-        ghost?.remove();
-        clearHover();
-      };
-
       const onCancel = () => cleanup();
 
       const onUp = () => {
+        if (longPressFired) {
+          longPressFired = false;
+          return;
+        }
         const dropTarget = hoveredSlot;
         const dropLane = hoveredLane;
         const dropInsert = hoveredInsert;

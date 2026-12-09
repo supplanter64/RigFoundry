@@ -640,6 +640,158 @@ const sendIoThrottled = makeThrottle((endpoint: string, payload: unknown) => {
   apiPost(endpoint, payload).catch(() => {});
 }, 25);
 
+let activeSlotCtxMenu: HTMLElement | null = null;
+function closeSlotContextMenu() {
+  if (activeSlotCtxMenu) {
+    activeSlotCtxMenu.remove();
+    activeSlotCtxMenu = null;
+  }
+}
+
+function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
+  closeSlotContextMenu();
+  if (!state) return;
+  const s = state;
+  const rig = s.rig;
+  if (slot < 0 || slot >= rig.slots.length) return;
+  const block = rig.slots[slot];
+  const rt = s.slot_runtimes[slot];
+  const canAddSlot = rig.slots.length < 32;
+  const canDeleteSlot = rig.slots.length > 1;
+  const inSplit = isSlotInsideSplit(rig, slot);
+  const isRouting = !!block && (block.plugin_uid === "builtin:split" || block.plugin_uid === "builtin:mix");
+  const laneArg = inSplit && block && !isRouting ? block.lane : undefined;
+
+  const menu = document.createElement("div");
+  menu.className = "slot-ctx-menu";
+  menu.id = "slotCtxMenu";
+  menu.setAttribute("role", "menu");
+
+  if (block) {
+    menu.innerHTML = `
+      <div class="slot-ctx-head">
+        <span class="slot-ctx-title">${escapeHtml(block.name)}</span>
+        <span class="slot-ctx-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""}</span>
+      </div>
+      <button type="button" class="slot-ctx-item" data-act="toggle">
+        <span class="slot-ctx-ic">${block.enabled ? "●" : "○"}</span>${block.enabled ? "Bypass" : "Enable"}
+      </button>
+      <div class="slot-ctx-row">
+        <button type="button" class="slot-ctx-item compact" data-act="ins-before" ${canAddSlot ? "" : "disabled"} title="Insert empty slot before Slot ${slot + 1}">+ Before</button>
+        <button type="button" class="slot-ctx-item compact" data-act="ins-after" ${canAddSlot ? "" : "disabled"} title="Insert empty slot after Slot ${slot + 1}">+ After</button>
+      </div>
+      <div class="slot-ctx-row">
+        <button type="button" class="slot-ctx-item compact" data-act="move-left" ${slot === 0 ? "disabled" : ""}>‹ Move Left</button>
+        <button type="button" class="slot-ctx-item compact" data-act="move-right" ${slot >= rig.slots.length - 1 ? "disabled" : ""}>Move Right ›</button>
+      </div>
+      ${
+        inSplit && !isRouting
+          ? `<button type="button" class="slot-ctx-item" data-act="switch-lane">
+              <span class="slot-ctx-ic">⇄</span>Move to Path ${block.lane === 0 ? "B" : "A"}
+            </button>`
+          : ""
+      }
+      ${
+        rt?.has_gui
+          ? `<button type="button" class="slot-ctx-item" data-act="open-gui">
+              <span class="slot-ctx-ic">◫</span>Open Plugin UI
+            </button>`
+          : ""
+      }
+      <button type="button" class="slot-ctx-item" data-act="change">
+        <span class="slot-ctx-ic">↻</span>Change Plugin…
+      </button>
+      <div class="slot-ctx-sep"></div>
+      <button type="button" class="slot-ctx-item danger" data-act="clear">
+        <span class="slot-ctx-ic">✕</span>Clear Plugin
+      </button>
+      ${
+        canDeleteSlot
+          ? `<button type="button" class="slot-ctx-item danger" data-act="delete">
+              <span class="slot-ctx-ic">🗑</span>Remove Slot
+            </button>`
+          : ""
+      }
+    `;
+  } else {
+    menu.innerHTML = `
+      <div class="slot-ctx-head">
+        <span class="slot-ctx-title">Empty Slot</span>
+        <span class="slot-ctx-sub">Slot ${slot + 1}</span>
+      </div>
+      <button type="button" class="slot-ctx-item primary" data-act="add-plugin">
+        <span class="slot-ctx-ic">+</span>Add Plugin…
+      </button>
+      <div class="slot-ctx-row">
+        <button type="button" class="slot-ctx-item compact" data-act="ins-before" ${canAddSlot ? "" : "disabled"}>+ Before</button>
+        <button type="button" class="slot-ctx-item compact" data-act="ins-after" ${canAddSlot ? "" : "disabled"}>+ After</button>
+      </div>
+      ${
+        canDeleteSlot
+          ? `<div class="slot-ctx-sep"></div>
+            <button type="button" class="slot-ctx-item danger" data-act="delete">
+              <span class="slot-ctx-ic">🗑</span>Remove Slot
+            </button>`
+          : ""
+      }
+    `;
+  }
+
+  menu.addEventListener("pointerdown", (e) => e.stopPropagation());
+  menu.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-act]");
+    if (!btn || btn.disabled) return;
+    const act = btn.dataset.act;
+    closeSlotContextMenu();
+    selected = { kind: "slot", slot };
+    if (act === "toggle" && block) {
+      block.enabled = !block.enabled;
+      render();
+      apiPost("/api/chain/slot/bypass", { slot, enabled: block.enabled });
+    } else if (act === "ins-before") {
+      insertSlotAt(slot, laneArg, true);
+    } else if (act === "ins-after") {
+      insertSlotAt(slot + 1, laneArg, false);
+    } else if (act === "move-left" && slot > 0) {
+      selected = { kind: "slot", slot: slot - 1 };
+      apiPost("/api/chain/slot/move", { from: slot, to: slot - 1, insert: true });
+    } else if (act === "move-right" && slot < rig.slots.length - 1) {
+      selected = { kind: "slot", slot: slot + 1 };
+      apiPost("/api/chain/slot/move", { from: slot, to: slot + 2, insert: true });
+    } else if (act === "switch-lane" && block) {
+      apiPost("/api/chain/slot/move", { from: slot, to: slot, lane: block.lane === 0 ? 1 : 0 });
+    } else if (act === "open-gui") {
+      apiPost("/api/chain/slot/gui", { slot });
+    } else if (act === "change" || act === "add-plugin") {
+      openPluginPicker(slot, () => refresh(), block?.lane ?? 0, s.config.recent_plugins || [], {
+        onDeleteSlot: canDeleteSlot ? () => deleteSlot(slot) : undefined,
+      });
+    } else if (act === "clear") {
+      apiPost("/api/chain/slot/remove", { slot });
+    } else if (act === "delete") {
+      deleteSlot(slot);
+    }
+  });
+
+  document.body.appendChild(menu);
+  activeSlotCtxMenu = menu;
+
+  // Position cleanly centered directly ABOVE the plugin slot (flip below only if near top edge)
+  const rect = anchorEl.getBoundingClientRect();
+  const mw = menu.offsetWidth || 216;
+  const mh = menu.offsetHeight || 220;
+  let left = rect.left + rect.width / 2 - mw / 2;
+  left = Math.max(8, Math.min(window.innerWidth - mw - 8, left));
+  let top = rect.top - mh - 10;
+  if (top < 8) {
+    top = Math.min(window.innerHeight - mh - 8, rect.bottom + 10);
+    menu.classList.add("below");
+  }
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
 async function insertSlotAt(insertAt: number, lane?: number, shiftSelectedIfBefore = false) {
   if (!state || state.rig.slots.length >= 32) return;
   const prevSel = selected;
@@ -674,6 +826,7 @@ async function deleteSlot(slot: number) {
 
 function render() {
   if (!state) return;
+  closeSlotContextMenu();
   const s = state;
   const rig = s.rig;
   const activeSetlist = s.setlists.find((sl) => sl.id === s.active_setlist_id);
@@ -944,7 +1097,7 @@ function render() {
             </div>
           </div>
 
-          <span class="label-xs" style="opacity:.75">Drag blocks to reorder · Click LED or double-click to bypass</span>
+          <span class="label-xs" style="opacity:.75">Drag between blocks to insert · Right-click or hold for menu</span>
           ${
             trimmableEmpty > 0
               ? `<button type="button" class="btn" id="trimEmptySlotsBtn" style="padding:4px 9px;font-size:11px" title="Remove all ${trimmableEmpty} unused empty slot${trimmableEmpty === 1 ? "" : "s"} from this rig (Undo to restore)">Trim Empty (${trimmableEmpty})</button>`
@@ -995,6 +1148,7 @@ function render() {
 
   // Smooth mouse-wheel horizontal scrolling over the signal chain
   const chainScroll = document.getElementById("chainScroll");
+  chainScroll?.addEventListener("scroll", () => closeSlotContextMenu(), { passive: true });
   chainScroll?.addEventListener(
     "wheel",
     (e) => {
@@ -1081,6 +1235,9 @@ function render() {
     },
     onDeleteSlot: (slot) => {
       deleteSlot(slot);
+    },
+    onSlotContextMenu: (slot, anchorEl) => {
+      openSlotContextMenu(slot, anchorEl);
     },
   });
 
@@ -2307,6 +2464,11 @@ function wireHeaderEvents(s: FullStateDto) {
 }
 
 // Global click outside popover & keyboard shortcuts
+document.addEventListener("pointerdown", (e) => {
+  if (activeSlotCtxMenu && !(e.target as HTMLElement).closest("#slotCtxMenu")) {
+    closeSlotContextMenu();
+  }
+});
 document.addEventListener("click", (e) => {
   if (openPop && !(e.target as HTMLElement).closest(".pop-wrap")) {
     setOpenPop(null);
@@ -2317,6 +2479,7 @@ document.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if ((e.target as HTMLElement)?.matches("input, textarea, select")) return;
   if (e.key === "Escape") {
+    if (activeSlotCtxMenu) { closeSlotContextMenu(); return; }
     if (tuner.isOpen()) { tuner.close(); render(); return; }
     if (drawerOpen || openPop) { drawerOpen = false; setOpenPop(null); render(); }
   } else if (e.key === "t" || e.key === "T") {
