@@ -335,6 +335,16 @@ export interface RecentDiWavDto {
   path: string;
 }
 
+export interface BlockPresetSummary {
+  id: string;
+  name: string;
+  plugin_uid: string;
+  plugin_name: string;
+  category: PluginCategory;
+  format: PluginFormat;
+  created_at: string;
+}
+
 export interface FullStateDto {
   rig: Rig;
   slot_runtimes: (SlotRuntimeDto | null)[];
@@ -361,4 +371,5 @@ export interface FullStateDto {
   eq_curve: [number, number][];
   clipboard_plugin_uid?: string | null;
   clipboard_plugin_name?: string | null;
+  block_presets?: BlockPresetSummary[];
 }

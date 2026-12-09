@@ -76,6 +76,11 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/duplicate", post(duplicate_slot))
         .route("/api/chain/slot/copy", post(copy_slot))
         .route("/api/chain/slot/paste", post(paste_slot))
+        .route("/api/block-presets", get(list_block_presets))
+        .route("/api/block-presets/save", post(save_block_preset))
+        .route("/api/block-presets/apply", post(apply_block_preset))
+        .route("/api/block-presets/rename", post(rename_block_preset))
+        .route("/api/block-presets/delete", post(delete_block_preset))
         .route("/api/chain/slot/delete", post(delete_slot))
         .route("/api/chain/compact", post(compact_slots))
         .route("/api/chain/slot/bypass", post(set_slot_bypass))
@@ -564,6 +569,70 @@ async fn paste_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<PasteSlot
     let (dst, name, mode) =
         tokio::task::spawn_blocking(move || eng.paste_slot(req.slot, req.insert_after)).await??;
     Ok(Json(json!({ "ok": true, "slot": dst, "name": name, "mode": mode })))
+}
+
+async fn list_block_presets(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let presets = eng.list_block_presets();
+    Ok(Json(json!({ "ok": true, "presets": presets })))
+}
+
+#[derive(Deserialize)]
+struct SaveBlockPresetReq {
+    slot: usize,
+    name: String,
+}
+
+async fn save_block_preset(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<SaveBlockPresetReq>,
+) -> ApiResult {
+    let preset = tokio::task::spawn_blocking(move || eng.save_block_preset(req.slot, req.name)).await??;
+    Ok(Json(json!({ "ok": true, "preset": preset })))
+}
+
+#[derive(Deserialize)]
+struct ApplyBlockPresetReq {
+    id: String,
+    slot: usize,
+    #[serde(default)]
+    insert_after: bool,
+}
+
+async fn apply_block_preset(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<ApplyBlockPresetReq>,
+) -> ApiResult {
+    let (dst, name, mode) =
+        tokio::task::spawn_blocking(move || eng.apply_block_preset(&req.id, req.slot, req.insert_after))
+            .await??;
+    Ok(Json(json!({ "ok": true, "slot": dst, "name": name, "mode": mode })))
+}
+
+#[derive(Deserialize)]
+struct RenameBlockPresetReq {
+    id: String,
+    name: String,
+}
+
+async fn rename_block_preset(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<RenameBlockPresetReq>,
+) -> ApiResult {
+    let preset = eng.rename_block_preset(&req.id, req.name)?;
+    Ok(Json(json!({ "ok": true, "preset": preset })))
+}
+
+#[derive(Deserialize)]
+struct DeleteBlockPresetReq {
+    id: String,
+}
+
+async fn delete_block_preset(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<DeleteBlockPresetReq>,
+) -> ApiResult {
+    eng.delete_block_preset(&req.id)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn delete_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<SlotReq>) -> ApiResult {

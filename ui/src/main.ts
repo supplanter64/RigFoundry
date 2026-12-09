@@ -2,7 +2,7 @@ import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEng
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
-import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
+import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
 
@@ -670,6 +670,10 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
   const clipUid = s.clipboard_plugin_uid || null;
   const clipName = s.clipboard_plugin_name || null;
   const sameAsClip = !!block && !!clipUid && block.plugin_uid === clipUid;
+  const blockPresets = s.block_presets || [];
+  const matchingPresetCount = block && !isRouting
+    ? blockPresets.filter((p) => p.plugin_uid === block.plugin_uid).length
+    : 0;
 
   if (block) {
     menu.innerHTML = `
@@ -705,19 +709,27 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       ${
         !isRouting
           ? `<div class="slot-ctx-row">
-              <button type="button" class="slot-ctx-item compact" data-act="copy" title="Copy plugin and live settings (paste into any slot or another rig)">⎘ Copy</button>
-              <button type="button" class="slot-ctx-item compact" data-act="duplicate" ${canAddSlot ? "" : "disabled"} title="Clone this plugin and its settings into the next slot">⧉ Duplicate</button>
+              <button type="button" class="slot-ctx-item compact" data-act="copy" title="Copy plugin and live settings (⌘/Ctrl+C)">⎘ Copy</button>
+              <button type="button" class="slot-ctx-item compact" data-act="duplicate" ${canAddSlot ? "" : "disabled"} title="Clone this plugin and its settings into the next slot (⌘/Ctrl+D)">⧉ Duplicate</button>
             </div>`
           : ""
       }
       ${
         clipName && !isRouting
-          ? `<button type="button" class="slot-ctx-item primary" data-act="paste" title="${sameAsClip ? `Apply copied ${escapeHtml(clipName)} settings in-place` : `Replace this slot with copied ${escapeHtml(clipName)}`}">
+          ? `<button type="button" class="slot-ctx-item primary" data-act="paste" title="${sameAsClip ? `Apply copied ${escapeHtml(clipName)} settings in-place (⌘/Ctrl+V)` : `Replace this slot with copied ${escapeHtml(clipName)} (⌘/Ctrl+V)`}">
               <span class="slot-ctx-ic">⎗</span><span class="slot-ctx-trunc">${sameAsClip ? `Paste Settings (${escapeHtml(clipName)})` : `Paste ${escapeHtml(clipName)}`}</span>
             </button>
-            <button type="button" class="slot-ctx-item" data-act="paste-after" ${canAddSlot ? "" : "disabled"} title="Insert copied ${escapeHtml(clipName)} after Slot ${slot + 1}">
+            <button type="button" class="slot-ctx-item" data-act="paste-after" ${canAddSlot ? "" : "disabled"} title="Insert copied ${escapeHtml(clipName)} after Slot ${slot + 1} (⌘/Ctrl+Shift+V)">
               <span class="slot-ctx-ic">↳</span><span class="slot-ctx-trunc">Paste After (${escapeHtml(clipName)})</span>
             </button>`
+          : ""
+      }
+      ${
+        !isRouting
+          ? `<div class="slot-ctx-row">
+              <button type="button" class="slot-ctx-item compact" data-act="save-preset" title="Save this block's settings as a global reusable preset">★ Save Preset</button>
+              <button type="button" class="slot-ctx-item compact" data-act="load-preset" title="Browse &amp; load saved global block presets">★ Presets${blockPresets.length > 0 ? ` (${matchingPresetCount > 0 ? matchingPresetCount : blockPresets.length})` : ""}</button>
+            </div>`
           : ""
       }
       <button type="button" class="slot-ctx-item" data-act="change">
@@ -746,8 +758,15 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       </button>
       ${
         clipName
-          ? `<button type="button" class="slot-ctx-item" data-act="paste" title="Paste copied ${escapeHtml(clipName)} and its settings into Slot ${slot + 1}">
+          ? `<button type="button" class="slot-ctx-item" data-act="paste" title="Paste copied ${escapeHtml(clipName)} and its settings into Slot ${slot + 1} (⌘/Ctrl+V)">
               <span class="slot-ctx-ic">⎗</span><span class="slot-ctx-trunc">Paste ${escapeHtml(clipName)}</span>
+            </button>`
+          : ""
+      }
+      ${
+        blockPresets.length > 0
+          ? `<button type="button" class="slot-ctx-item" data-act="load-preset" title="Load a saved global block preset into Slot ${slot + 1}">
+              <span class="slot-ctx-ic">★</span>Load Block Preset (${blockPresets.length})…
             </button>`
           : ""
       }
@@ -811,6 +830,10 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
           showToast(verb, true);
         })
         .catch(() => {});
+    } else if (act === "save-preset" && block) {
+      promptSaveBlockPreset(slot, block);
+    } else if (act === "load-preset") {
+      openBlockPresetsForSlot(slot);
     } else if (act === "duplicate" && block) {
       apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/duplicate", { slot })
         .then((res) => {
@@ -847,6 +870,49 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
   }
   menu.style.left = `${Math.round(left)}px`;
   menu.style.top = `${Math.round(top)}px`;
+}
+
+function promptSaveBlockPreset(slot: number, block: SlotBlock) {
+  openPromptModal(
+    "Save Block Preset",
+    {
+      label: `Preset name for ${block.name} (Slot ${slot + 1})`,
+      defaultValue: block.preset_name || block.name,
+      placeholder: "e.g. Warm Lead Delay",
+      confirmText: "Save Preset",
+    },
+    async (name) => {
+      const res = await apiPost<{ ok: boolean; preset: { name: string } }>("/api/block-presets/save", {
+        slot,
+        name,
+      });
+      showToast(`Saved block preset "${res.preset.name}"`, true);
+    },
+  );
+}
+
+function openBlockPresetsForSlot(slot: number) {
+  if (!state) return;
+  const s = state;
+  const block = s.rig.slots[slot] ?? null;
+  openBlockPresetsModal({
+    slot,
+    block,
+    canAddSlot: s.rig.slots.length < 32,
+    presets: s.block_presets || [],
+    onApplied: (res) => {
+      selected = { kind: "slot", slot: res.slot };
+      const msg =
+        res.mode === "settings"
+          ? `Applied preset "${res.name}"`
+          : res.mode === "insert"
+            ? `Inserted preset "${res.name}" at Slot ${res.slot + 1}`
+            : `Loaded preset "${res.name}" into Slot ${res.slot + 1}`;
+      showToast(msg, true);
+      refresh();
+    },
+    onChanged: () => refresh(),
+  });
 }
 
 async function insertSlotAt(insertAt: number, lane?: number, shiftSelectedIfBefore = false) {
@@ -1638,11 +1704,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
   if (!block) {
     const canAddSlot = rig.slots.length < 32;
+    const presetCount = (s.block_presets || []).length;
     el.innerHTML = `
       <div class="empty-cta">
         <div class="label-xs">Slot ${slot + 1} is empty</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
           <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
+          ${presetCount > 0 ? `<button type="button" class="btn" id="emptyBlockPresetsBtn" title="Load a saved global block preset into Slot ${slot + 1}">★ Block Presets (${presetCount})</button>` : ""}
           ${canAddSlot ? `<button type="button" class="btn" id="emptyInsBeforeBtn" title="Insert a new empty slot before Slot ${slot + 1}">+ Before</button>` : ""}
           ${canAddSlot ? `<button type="button" class="btn" id="emptyInsAfterBtn" title="Append a new empty slot after Slot ${slot + 1}">+ After</button>` : ""}
           ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteEmptySlotBtn" title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
@@ -1654,6 +1722,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         onDeleteSlot: rig.slots.length > 1 ? () => deleteSlot(slot) : undefined,
       }),
     );
+    el.querySelector("#emptyBlockPresetsBtn")?.addEventListener("click", () => openBlockPresetsForSlot(slot));
     el.querySelector("#emptyInsBeforeBtn")?.addEventListener("click", () => insertSlotAt(slot, undefined, true));
     el.querySelector("#emptyInsAfterBtn")?.addEventListener("click", () => insertSlotAt(slot + 1, undefined, false));
     el.querySelector("#deleteEmptySlotBtn")?.addEventListener("click", () => deleteSlot(slot));
@@ -1754,6 +1823,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         <button type="button" class="btn" id="moveRightBtn" ${slot >= maxSlotIdx ? "disabled" : ""} title="Move block right">›</button>
         <button type="button" class="btn" id="insertBeforeBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Insert an empty slot before Slot ${slot + 1}">+ Before</button>
         <button type="button" class="btn" id="insertAfterBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Append an empty slot after Slot ${slot + 1}">+ After</button>
+        ${!isSplitBlock && !isMixBlock ? `<button type="button" class="btn" id="blockPresetsBtn" title="Save or load global Block Presets for any rig">★ Presets</button>` : ""}
         <button type="button" class="btn" id="changeBlockBtn">Change Plugin</button>
         <button type="button" class="btn danger" id="removeBlockBtn" title="Clear plugin from this slot (keep empty slot)">Clear</button>
         ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteSlotBtn" title="Remove this slot and its block from the chain">Remove Slot</button>` : ""}
@@ -2043,6 +2113,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   el.querySelector("#insertAfterBtn")?.addEventListener("click", () => {
     insertSlotAt(slot + 1, inSplit ? block.lane : undefined, false);
   });
+  el.querySelector("#blockPresetsBtn")?.addEventListener("click", () => openBlockPresetsForSlot(slot));
   el.querySelector("#changeBlockBtn")?.addEventListener("click", () => openPluginPicker(slot, () => refresh(), block.lane, s.config.recent_plugins || []));
   el.querySelector("#removeBlockBtn")?.addEventListener("click", () => apiPost("/api/chain/slot/remove", { slot }));
   el.querySelector("#deleteSlotBtn")?.addEventListener("click", () => deleteSlot(slot));
@@ -2561,21 +2632,74 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if ((e.target as HTMLElement)?.matches("input, textarea, select")) return;
+  if ((e.target as HTMLElement)?.matches("input, textarea, select, [contenteditable='true']")) return;
+  if (document.querySelector(".modal-backdrop")) {
+    if (e.key === "Escape") {
+      const topClose = document.querySelector<HTMLButtonElement>(".modal-backdrop:last-of-type [data-close]");
+      topClose?.click();
+    }
+    return;
+  }
+  const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
+  const keyLow = e.key.toLowerCase();
+
   if (e.key === "Escape") {
     if (activeSlotCtxMenu) { closeSlotContextMenu(); return; }
     if (tuner.isOpen()) { tuner.close(); render(); return; }
     if (drawerOpen || openPop) { drawerOpen = false; setOpenPop(null); render(); }
-  } else if (e.key === "t" || e.key === "T") {
-    tuner.toggle();
-    render();
-  } else if (e.key === "ArrowLeft") {
-    apiPost("/api/rigs/step", { delta: -1 });
-  } else if (e.key === "ArrowRight") {
-    apiPost("/api/rigs/step", { delta: 1 });
-  } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+  } else if (mod && keyLow === "z") {
     e.preventDefault();
     apiPost(e.shiftKey ? "/api/history/redo" : "/api/history/undo");
+  } else if (mod && keyLow === "c") {
+    const selText = window.getSelection()?.toString().trim();
+    if (selText || selected.kind !== "slot" || !state) return;
+    const blk = state.rig.slots[selected.slot];
+    if (!blk || blk.plugin_uid === "builtin:split" || blk.plugin_uid === "builtin:mix") return;
+    e.preventDefault();
+    apiPost<{ ok: boolean; name: string }>("/api/chain/slot/copy", { slot: selected.slot })
+      .then((res) => showToast(`Copied ${res.name} (⌘/Ctrl+V to paste)`, true))
+      .catch(() => {});
+  } else if (mod && keyLow === "v") {
+    if (selected.kind !== "slot" || !state || !state.clipboard_plugin_uid) return;
+    const blk = state.rig.slots[selected.slot];
+    if (blk && (blk.plugin_uid === "builtin:split" || blk.plugin_uid === "builtin:mix")) return;
+    const insertAfter = e.shiftKey && !!blk;
+    if (insertAfter && state.rig.slots.length >= 32) return;
+    e.preventDefault();
+    apiPost<{ ok: boolean; slot: number; name: string; mode: string }>("/api/chain/slot/paste", {
+      slot: selected.slot,
+      insert_after: insertAfter,
+    })
+      .then((res) => {
+        selected = { kind: "slot", slot: res.slot };
+        const msg =
+          res.mode === "settings"
+            ? `Pasted settings to ${res.name}`
+            : res.mode === "insert"
+              ? `Pasted ${res.name} to Slot ${res.slot + 1}`
+              : `Pasted ${res.name} into Slot ${res.slot + 1}`;
+        showToast(msg, true);
+      })
+      .catch(() => {});
+  } else if (mod && keyLow === "d") {
+    if (selected.kind !== "slot" || !state) return;
+    const blk = state.rig.slots[selected.slot];
+    if (!blk || blk.plugin_uid === "builtin:split" || blk.plugin_uid === "builtin:mix") return;
+    if (state.rig.slots.length >= 32) return;
+    e.preventDefault();
+    apiPost<{ ok: boolean; slot: number }>("/api/chain/slot/duplicate", { slot: selected.slot })
+      .then((res) => {
+        selected = { kind: "slot", slot: res.slot };
+        showToast(`Duplicated ${blk.name} to Slot ${res.slot + 1}`, true);
+      })
+      .catch(() => {});
+  } else if (!mod && (e.key === "t" || e.key === "T")) {
+    tuner.toggle();
+    render();
+  } else if (!mod && e.key === "ArrowLeft") {
+    apiPost("/api/rigs/step", { delta: -1 });
+  } else if (!mod && e.key === "ArrowRight") {
+    apiPost("/api/rigs/step", { delta: 1 });
   }
 });
 

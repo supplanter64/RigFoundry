@@ -6,11 +6,12 @@ use rig_audio::{
     MidiManager, MidiPortInfo, TestGuitarStyle,
 };
 use rig_core::{
-    AppConfig, ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, GlobalEqPreset,
-    HistoryEntry, InputConfig, MidiBinding, MidiTarget, MidiTrigger, MixConfig, OutputConfig,
-    ParameterDescriptor, ParamOverride, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
-    RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame,
-    MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
+    AppConfig, BlockPreset, BlockPresetSummary, ExpressionPedalAssignment, FootswitchAssignment,
+    GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig, MidiBinding, MidiTarget,
+    MidiTrigger, MixConfig, OutputConfig, ParamOverride, ParameterDescriptor, PluginDescriptor,
+    PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist,
+    SlotBlock, SlotStrip, Storage, TelemetryFrame, MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES,
+    MAX_SLOTS, MIN_SLOTS,
 };
 use rig_dsp::{
     compute_eq_curve, ChromaticTuner, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer,
@@ -196,6 +197,8 @@ pub struct FullStateDto {
     pub clipboard_plugin_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard_plugin_name: Option<String>,
+    #[serde(default)]
+    pub block_presets: Vec<BlockPresetSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +254,7 @@ pub struct RigEngine {
     di_recording_buf: Mutex<Option<(u32, Vec<f32>, Vec<f32>)>>,
     exp_parked_since: Mutex<[Option<std::time::Instant>; MAX_EXPRESSION_PEDALS]>,
     slot_clipboard: Mutex<Option<SlotBlock>>,
+    block_presets: Mutex<Vec<BlockPresetSummary>>,
 }
 
 impl RigEngine {
@@ -259,6 +263,12 @@ impl RigEngine {
         let starter_rig = storage.ensure_starter_data()?;
         let rigs = storage.list_rigs()?;
         let setlists = storage.list_setlists()?;
+        let block_presets: Vec<BlockPresetSummary> = storage
+            .list_block_presets()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.summary())
+            .collect();
         let cached_plugins = storage.load_plugin_catalog();
         let plugin_host = Arc::new(PluginHost::new(cached_plugins));
 
@@ -327,6 +337,7 @@ impl RigEngine {
             di_recording_buf: Mutex::new(None),
             exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
             slot_clipboard: Mutex::new(None),
+            block_presets: Mutex::new(block_presets),
         });
 
         // Apply initial rig, meters flag, & global EQ to DSP graph
@@ -726,6 +737,7 @@ impl RigEngine {
                 cb.as_ref().map(|b| b.name.clone()),
             )
         };
+        let block_presets = self.block_presets.lock().clone();
 
         FullStateDto {
             rig,
@@ -758,6 +770,7 @@ impl RigEngine {
             eq_curve,
             clipboard_plugin_uid,
             clipboard_plugin_name,
+            block_presets,
         }
     }
 
@@ -2197,9 +2210,7 @@ impl RigEngine {
         Ok(dst)
     }
 
-    /// Snapshots an occupied plugin block (including freshest live AU/VST3 native state) into
-    /// the server-side clipboard so it can be pasted across slots, across rigs, or from any device.
-    pub fn copy_slot(&self, slot: usize) -> Result<String> {
+    fn snapshot_slot_block(&self, slot: usize) -> Result<SlotBlock> {
         let mut orig = {
             let rig = self.active_rig.lock();
             if slot >= rig.slots.len() {
@@ -2210,7 +2221,7 @@ impl RigEngine {
                 .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?
         };
         if orig.is_split() || orig.is_mix() {
-            return Err(anyhow!("Signal Splitter and Signal Mixer blocks cannot be copied"));
+            return Err(anyhow!("Signal Splitter and Signal Mixer blocks are not supported for this action"));
         }
         let src_proc = self.slot_processors.lock().get(slot).cloned().flatten();
         if let Some(sp) = src_proc {
@@ -2218,6 +2229,13 @@ impl RigEngine {
                 orig.state_b64 = Some(live_b64);
             }
         }
+        Ok(orig)
+    }
+
+    /// Snapshots an occupied plugin block (including freshest live AU/VST3 native state) into
+    /// the server-side clipboard so it can be pasted across slots, across rigs, or from any device.
+    pub fn copy_slot(&self, slot: usize) -> Result<String> {
+        let orig = self.snapshot_slot_block(slot)?;
         let name = orig.name.clone();
         *self.slot_clipboard.lock() = Some(orig);
         self.emit_state_changed();
@@ -2228,13 +2246,88 @@ impl RigEngine {
     /// When pasting onto a slot that already holds the exact same plugin UID, updates parameters, strip,
     /// file path, and native state in-place with zero plugin reload!
     pub fn paste_slot(&self, slot: usize, insert_after: bool) -> Result<(usize, String, &'static str)> {
-        let mut copied = self
+        let copied = self
             .slot_clipboard
             .lock()
             .clone()
             .ok_or_else(|| anyhow!("Clipboard is empty — copy a plugin first"))?;
+        self.apply_block_to_slot(copied, slot, insert_after, "Paste")
+    }
+
+    pub fn list_block_presets(&self) -> Vec<BlockPresetSummary> {
+        self.block_presets.lock().clone()
+    }
+
+    fn refresh_block_presets_cache(&self) {
+        if let Ok(list) = self.storage.list_block_presets() {
+            let summaries: Vec<BlockPresetSummary> = list.into_iter().map(|p| p.summary()).collect();
+            *self.block_presets.lock() = summaries;
+        }
+    }
+
+    /// Saves the currently loaded block in `slot` (including live native state, params, EQ/mix strip,
+    /// and NAM/IR file path) as a global reusable Block Preset.
+    pub fn save_block_preset(&self, slot: usize, name: String) -> Result<BlockPresetSummary> {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Preset name cannot be empty"));
+        }
+        let mut blk = self.snapshot_slot_block(slot)?;
+        blk.preset_name = Some(trimmed.clone());
+        let preset = BlockPreset::new(trimmed, blk);
+        let summary = preset.summary();
+        self.storage.save_block_preset(&preset)?;
+        self.refresh_block_presets_cache();
+        self.emit_state_changed();
+        Ok(summary)
+    }
+
+    /// Loads a global Block Preset into `slot` (in-place zero-reload if same plugin UID,
+    /// replace if empty/different, or insert into next slot when `insert_after` is true).
+    pub fn apply_block_preset(
+        &self,
+        id: &str,
+        slot: usize,
+        insert_after: bool,
+    ) -> Result<(usize, String, &'static str)> {
+        let mut preset = self.storage.load_block_preset(id)?;
+        preset.block.preset_name = Some(preset.name.clone());
+        let label = format!("Preset '{}'", preset.name);
+        let (dst, _, mode) = self.apply_block_to_slot(preset.block, slot, insert_after, &label)?;
+        Ok((dst, preset.name, mode))
+    }
+
+    pub fn rename_block_preset(&self, id: &str, name: String) -> Result<BlockPresetSummary> {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Preset name cannot be empty"));
+        }
+        let mut preset = self.storage.load_block_preset(id)?;
+        preset.name = trimmed.clone();
+        preset.block.preset_name = Some(trimmed);
+        let summary = preset.summary();
+        self.storage.save_block_preset(&preset)?;
+        self.refresh_block_presets_cache();
+        self.emit_state_changed();
+        Ok(summary)
+    }
+
+    pub fn delete_block_preset(&self, id: &str) -> Result<()> {
+        self.storage.delete_block_preset(id)?;
+        self.refresh_block_presets_cache();
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    fn apply_block_to_slot(
+        &self,
+        mut copied: SlotBlock,
+        slot: usize,
+        insert_after: bool,
+        history_verb: &str,
+    ) -> Result<(usize, String, &'static str)> {
         if copied.is_split() || copied.is_mix() {
-            return Err(anyhow!("Signal Splitter and Signal Mixer blocks cannot be pasted"));
+            return Err(anyhow!("Signal Splitter and Signal Mixer blocks cannot be pasted or loaded as presets"));
         }
 
         let (rig_len, target_existing, target_lane) = {
@@ -2257,7 +2350,7 @@ impl RigEngine {
 
         let name = copied.name.clone();
 
-        // Fast path: in-place settings paste onto the exact same plugin (zero reload!)
+        // Fast path: in-place settings apply onto the exact same plugin (zero reload!)
         if !insert_after {
             if let Some(ref existing) = target_existing {
                 if existing.plugin_uid == copied.plugin_uid {
@@ -2267,14 +2360,14 @@ impl RigEngine {
                         let mut loaded_file: Option<String> = None;
                         if let Some(ref fp) = copied.file_path {
                             if let Err(e) = g.set_file(fp) {
-                                warn!("Paste settings failed to load file '{}': {}", fp, e);
+                                warn!("{} failed to load file '{}': {}", history_verb, fp, e);
                             } else {
                                 loaded_file = Some(fp.clone());
                             }
                         }
                         if let Some(ref b64) = copied.state_b64 {
                             if let Err(e) = g.set_state_b64(b64) {
-                                warn!("Paste settings failed to restore native state: {}", e);
+                                warn!("{} failed to restore native state: {}", history_verb, e);
                             }
                         }
                         for (&idx, &val) in &copied.params {
@@ -2309,7 +2402,7 @@ impl RigEngine {
                         });
                         self.history
                             .lock()
-                            .push(format!("Paste Settings to {}", name), None, snap);
+                            .push(format!("{} Settings to {}", history_verb, name), None, snap);
                         self.emit_state_changed();
                         return Ok((slot, name, "settings"));
                     }
@@ -2350,14 +2443,14 @@ impl RigEngine {
             let mut g = shared.lock();
             if let Some(ref fp) = copied.file_path {
                 if let Err(e) = g.set_file(fp) {
-                    warn!("Paste slot failed to load file '{}': {}", fp, e);
+                    warn!("{} failed to load file '{}': {}", history_verb, fp, e);
                 } else {
                     meta.file_path = Some(fp.clone());
                 }
             }
             if let Some(ref b64) = copied.state_b64 {
                 if let Err(e) = g.set_state_b64(b64) {
-                    warn!("Paste slot failed to restore native state: {}", e);
+                    warn!("{} failed to restore native state: {}", history_verb, e);
                 }
             }
             for (&idx, &val) in &copied.params {
@@ -2390,7 +2483,7 @@ impl RigEngine {
             self.sync_slot_layout_to_dsp(&snap);
             self.history
                 .lock()
-                .push(format!("Paste {} after Slot {}", name, slot + 1), None, snap);
+                .push(format!("{} {} after Slot {}", history_verb, name, slot + 1), None, snap);
             self.emit_state_changed();
             Ok((dst, name, "insert"))
         } else {
@@ -2412,7 +2505,7 @@ impl RigEngine {
             }
             self.history
                 .lock()
-                .push(format!("Paste {} into Slot {}", name, slot + 1), None, snap);
+                .push(format!("{} {} into Slot {}", history_verb, name, slot + 1), None, snap);
             self.emit_state_changed();
             Ok((slot, name, "replace"))
         }

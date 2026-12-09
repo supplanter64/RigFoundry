@@ -23,6 +23,7 @@ import {
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { escapeHtml, parseNumberToken } from "./knobs";
 import type {
+  BlockPresetSummary,
   ExpressionPedalAssignment,
   FootswitchAssignment,
   FullStateDto,
@@ -3668,5 +3669,207 @@ export function openKnobMapModal(
     },
     true,
     "rigbuilder.modalSize.knobMap",
+  );
+}
+
+export function openBlockPresetsModal(opts: {
+  slot: number;
+  block: SlotBlock | null;
+  canAddSlot: boolean;
+  presets: BlockPresetSummary[];
+  onApplied?: (res: { slot: number; name: string; mode: string }) => void;
+  onChanged?: () => void;
+}) {
+  const isRouting =
+    !!opts.block &&
+    (opts.block.plugin_uid === "builtin:split" || opts.block.plugin_uid === "builtin:mix");
+  const canSaveCurrent = !!opts.block && !isRouting;
+  const targetUid = opts.block && !isRouting ? opts.block.plugin_uid : null;
+
+  let presets: BlockPresetSummary[] = [...opts.presets];
+  let query = "";
+  let scope: "matching" | "all" =
+    targetUid && presets.some((p) => p.plugin_uid === targetUid) ? "matching" : "all";
+
+  openModalShell(
+    opts.block ? `Block Presets — Slot ${opts.slot + 1} (${opts.block.name})` : `Block Presets — Slot ${opts.slot + 1}`,
+    (body, close) => {
+      const reloadFromServer = async () => {
+        try {
+          const res = await getState();
+          presets = [...(res.block_presets || [])];
+        } catch {
+          // keep current list on transient error
+        }
+        opts.onChanged?.();
+        render();
+      };
+
+      const render = () => {
+        const restoreScroll = beginModalRender(body);
+        const matchingCount = targetUid ? presets.filter((p) => p.plugin_uid === targetUid).length : 0;
+        if (scope === "matching" && matchingCount === 0) scope = "all";
+
+        const q = query.trim().toLowerCase();
+        const filtered = presets.filter((p) => {
+          if (scope === "matching" && targetUid && p.plugin_uid !== targetUid) return false;
+          if (!q) return true;
+          return (
+            p.name.toLowerCase().includes(q) ||
+            p.plugin_name.toLowerCase().includes(q) ||
+            (CATEGORY_LABEL[p.category] || "").toLowerCase().includes(q)
+          );
+        });
+
+        body.innerHTML = `
+          <div class="bp-toolbar">
+            <input type="search" class="input-field" id="bpSearch" placeholder="Search saved block presets…" value="${escapeHtml(query)}" autocomplete="off" style="flex:1;min-width:160px" />
+            ${
+              targetUid
+                ? `<div class="seg" id="bpScopeSeg">
+                    <button type="button" data-scope="matching" class="${scope === "matching" ? "active" : ""}">This Plugin (${matchingCount})</button>
+                    <button type="button" data-scope="all" class="${scope === "all" ? "active" : ""}">All (${presets.length})</button>
+                  </div>`
+                : ""
+            }
+            ${
+              canSaveCurrent
+                ? `<button type="button" class="btn primary" id="bpSaveCurrentBtn" title="Save Slot ${opts.slot + 1} (${escapeHtml(opts.block!.name)}) as a reusable preset">★ Save Current…</button>`
+                : ""
+            }
+          </div>
+          <div class="bp-list picker-list">
+            ${
+              filtered.length === 0
+                ? `<div class="bp-empty">
+                    ${
+                      presets.length === 0
+                        ? `No saved block presets yet.${canSaveCurrent ? ` Click <strong>★ Save Current…</strong> to save your dialed-in ${escapeHtml(opts.block!.name)} settings for any rig.` : " Right-click any pedal or amp block to save its settings as a preset."}`
+                        : "No presets match your filter."
+                    }
+                  </div>`
+                : filtered
+                    .map((p) => {
+                      const samePlugin = !!targetUid && p.plugin_uid === targetUid;
+                      const dotColor = blockAccentColor(p.plugin_uid, p.category);
+                      const fmt = p.format === "builtin" ? "DSP" : p.format.toUpperCase();
+                      return `
+                        <div class="bp-row ${samePlugin ? "same-plugin" : ""}" data-pid="${escapeHtml(p.id)}">
+                          <span class="bp-dot" style="background:${dotColor}"></span>
+                          <div class="bp-meta">
+                            <div class="bp-name">${escapeHtml(p.name)}</div>
+                            <div class="bp-sub">${escapeHtml(p.plugin_name)} · ${CATEGORY_LABEL[p.category]} · <span class="pill ${p.format}">${fmt}</span></div>
+                          </div>
+                          <div class="bp-acts">
+                            <button type="button" class="btn primary" data-act="apply" title="${samePlugin ? "Apply settings in-place (instant, no reload)" : `Load ${escapeHtml(p.plugin_name)} with this preset into Slot ${opts.slot + 1}`}">${samePlugin ? "Apply" : "Load"}</button>
+                            ${
+                              opts.block && opts.canAddSlot
+                                ? `<button type="button" class="btn" data-act="insert" title="Insert this preset into a new slot after Slot ${opts.slot + 1}">+ After</button>`
+                                : ""
+                            }
+                            <button type="button" class="btn" data-act="rename" title="Rename preset">✎</button>
+                            <button type="button" class="btn danger" data-act="delete" title="Delete preset">🗑</button>
+                          </div>
+                        </div>
+                      `;
+                    })
+                    .join("")
+            }
+          </div>
+        `;
+
+        const searchEl = body.querySelector<HTMLInputElement>("#bpSearch");
+        searchEl?.addEventListener("input", () => {
+          query = searchEl.value;
+          const pos = searchEl.selectionStart ?? query.length;
+          render();
+          const nextEl = body.querySelector<HTMLInputElement>("#bpSearch");
+          if (nextEl) {
+            nextEl.focus();
+            nextEl.setSelectionRange(pos, pos);
+          }
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("#bpScopeSeg [data-scope]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            scope = btn.dataset.scope === "matching" ? "matching" : "all";
+            render();
+          });
+        });
+
+        body.querySelector("#bpSaveCurrentBtn")?.addEventListener("click", () => {
+          if (!opts.block) return;
+          openPromptModal(
+            "Save Block Preset",
+            {
+              label: `Preset name for ${opts.block.name} (Slot ${opts.slot + 1})`,
+              defaultValue: opts.block.preset_name || opts.block.name,
+              placeholder: "e.g. Warm Lead Delay",
+              confirmText: "Save Preset",
+            },
+            async (name) => {
+              const res = await apiPost<{ ok: boolean; preset: BlockPresetSummary }>(
+                "/api/block-presets/save",
+                { slot: opts.slot, name },
+              );
+              showToast(`Saved block preset "${res.preset.name}"`, true);
+              await reloadFromServer();
+            },
+          );
+        });
+
+        body.querySelectorAll<HTMLElement>(".bp-row").forEach((row) => {
+          const id = row.dataset.pid!;
+          const preset = presets.find((p) => p.id === id);
+          if (!preset) return;
+
+          row.querySelector('[data-act="apply"]')?.addEventListener("click", async () => {
+            const res = await apiPost<{ ok: boolean; slot: number; name: string; mode: string }>(
+              "/api/block-presets/apply",
+              { id, slot: opts.slot, insert_after: false },
+            );
+            close();
+            opts.onApplied?.(res);
+          });
+
+          row.querySelector('[data-act="insert"]')?.addEventListener("click", async () => {
+            const res = await apiPost<{ ok: boolean; slot: number; name: string; mode: string }>(
+              "/api/block-presets/apply",
+              { id, slot: opts.slot, insert_after: true },
+            );
+            close();
+            opts.onApplied?.(res);
+          });
+
+          row.querySelector('[data-act="rename"]')?.addEventListener("click", () => {
+            openPromptModal(
+              "Rename Block Preset",
+              {
+                label: "Preset name",
+                defaultValue: preset.name,
+                confirmText: "Rename",
+              },
+              async (name) => {
+                await apiPost("/api/block-presets/rename", { id, name });
+                showToast(`Renamed preset to "${name}"`, true);
+                await reloadFromServer();
+              },
+            );
+          });
+
+          row.querySelector('[data-act="delete"]')?.addEventListener("click", async () => {
+            await apiPost("/api/block-presets/delete", { id });
+            showToast(`Deleted preset "${preset.name}"`, true);
+            await reloadFromServer();
+          });
+        });
+
+        restoreScroll();
+      };
+
+      render();
+    },
+    true,
+    "rigbuilder.modalSize.blockPresets",
   );
 }

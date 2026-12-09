@@ -902,6 +902,73 @@ fn test_copy_and_paste_plugin_across_slots_and_rigs() {
 }
 
 #[test]
+fn test_block_presets_save_apply_rename_delete_and_persist() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder_bpreset_{}", uuid::Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // Load overdrive in slot 0 and dial in custom settings
+    engine.load_plugin_into_slot(0, "builtin:overdrive", None).unwrap();
+    engine.set_slot_param(0, 0, 0.84).unwrap();
+    let mut strip = rig_core::SlotStrip::default();
+    strip.level_db = 3.25;
+    strip.mix = 0.72;
+    engine.set_slot_strip(0, strip).unwrap();
+
+    // Save global Block Preset
+    let saved = engine.save_block_preset(0, "Warm Crunch Drive".into()).unwrap();
+    assert_eq!(saved.name, "Warm Crunch Drive");
+    assert_eq!(saved.plugin_uid, "builtin:overdrive");
+    assert!(engine.full_state().block_presets.iter().any(|p| p.id == saved.id));
+
+    // Also load same plugin in slot 1 with different settings -> Apply preset updates in-place ("settings")
+    engine.load_plugin_into_slot(1, "builtin:overdrive", None).unwrap();
+    engine.set_slot_param(1, 0, 0.15).unwrap();
+    let (dst_same, preset_name, mode_same) = engine.apply_block_preset(&saved.id, 1, false).unwrap();
+    assert_eq!(dst_same, 1);
+    assert_eq!(preset_name, "Warm Crunch Drive");
+    assert_eq!(mode_same, "settings");
+    let st1 = engine.full_state();
+    let b1 = st1.rig.slots[1].as_ref().unwrap();
+    assert!((b1.params.get(&0).copied().unwrap_or(0.0) - 0.84).abs() < 1e-4);
+    assert!((b1.strip.level_db - 3.25).abs() < 1e-4);
+    assert!((b1.strip.mix - 0.72).abs() < 1e-4);
+    assert_eq!(b1.preset_name.as_deref(), Some("Warm Crunch Drive"));
+
+    // Reload a fresh engine on the same data dir to verify persistence across restarts & rigs
+    drop(engine);
+    let storage2 = Storage::new(tmp.clone()).unwrap();
+    let engine2 = RigEngine::new(storage2).unwrap();
+    assert_eq!(engine2.list_block_presets().len(), 1);
+    assert_eq!(engine2.list_block_presets()[0].name, "Warm Crunch Drive");
+
+    // Create a fresh rig -> load preset into empty slot 0 ("replace") and insert after ("insert")
+    engine2.create_new_rig("Preset Consumer Rig".into()).unwrap();
+    let (dst_rep, _, mode_rep) = engine2.apply_block_preset(&saved.id, 0, false).unwrap();
+    assert_eq!(dst_rep, 0);
+    assert_eq!(mode_rep, "replace");
+    let loaded = engine2.full_state().rig.slots[0].clone().unwrap();
+    assert_eq!(loaded.plugin_uid, "builtin:overdrive");
+    assert!((loaded.params.get(&0).copied().unwrap_or(0.0) - 0.84).abs() < 1e-4);
+
+    let len_before = engine2.full_state().rig.slots.len();
+    let (dst_ins, _, mode_ins) = engine2.apply_block_preset(&saved.id, 0, true).unwrap();
+    assert_eq!(dst_ins, 1);
+    assert_eq!(mode_ins, "insert");
+    assert_eq!(engine2.full_state().rig.slots.len(), len_before + 1);
+
+    // Rename & Delete
+    let renamed = engine2.rename_block_preset(&saved.id, "Sweet Lead OD".into()).unwrap();
+    assert_eq!(renamed.name, "Sweet Lead OD");
+    assert_eq!(engine2.full_state().block_presets[0].name, "Sweet Lead OD");
+
+    engine2.delete_block_preset(&saved.id).unwrap();
+    assert!(engine2.full_state().block_presets.is_empty());
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

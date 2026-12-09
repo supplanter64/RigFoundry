@@ -1,6 +1,6 @@
 use crate::model::{
-    AppConfig, FootswitchAssignment, PluginCategory, PluginDescriptor, PluginFormat, Rig,
-    RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip,
+    AppConfig, BlockPreset, FootswitchAssignment, PluginCategory, PluginDescriptor, PluginFormat,
+    Rig, RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -25,6 +25,7 @@ impl Storage {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("rigs"))?;
         fs::create_dir_all(root.join("setlists"))?;
+        fs::create_dir_all(root.join("block_presets"))?;
         fs::create_dir_all(root.join("irs"))?;
         fs::create_dir_all(root.join("nam"))?;
         fs::create_dir_all(root.join("di"))?;
@@ -53,6 +54,10 @@ impl Storage {
 
     fn setlists_dir(&self) -> PathBuf {
         self.root.join("setlists")
+    }
+
+    fn block_presets_dir(&self) -> PathBuf {
+        self.root.join("block_presets")
     }
 
     fn config_path(&self) -> PathBuf {
@@ -157,6 +162,66 @@ impl Storage {
 
     pub fn delete_setlist(&self, id: &str) -> Result<()> {
         let path = self.setlists_dir().join(format!("{}.setlist.json", id));
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn validate_preset_id(id: &str) -> Result<&str> {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+        {
+            anyhow::bail!("Invalid block preset id");
+        }
+        Ok(trimmed)
+    }
+
+    pub fn list_block_presets(&self) -> Result<Vec<BlockPreset>> {
+        let dir = self.block_presets_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut list = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(p) = serde_json::from_str::<BlockPreset>(&content) {
+                        list.push(p);
+                    }
+                }
+            }
+        }
+        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(list)
+    }
+
+    pub fn load_block_preset(&self, id: &str) -> Result<BlockPreset> {
+        let id = Self::validate_preset_id(id)?;
+        let path = self.block_presets_dir().join(format!("{}.preset.json", id));
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read block preset {}", path.display()))?;
+        let preset: BlockPreset = serde_json::from_str(&content)?;
+        Ok(preset)
+    }
+
+    pub fn save_block_preset(&self, preset: &BlockPreset) -> Result<()> {
+        let id = Self::validate_preset_id(&preset.id)?;
+        let dir = self.block_presets_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.preset.json", id));
+        let json = serde_json::to_string_pretty(preset)?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn delete_block_preset(&self, id: &str) -> Result<()> {
+        let id = Self::validate_preset_id(id)?;
+        let path = self.block_presets_dir().join(format!("{}.preset.json", id));
         if path.exists() {
             fs::remove_file(path)?;
         }

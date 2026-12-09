@@ -367,6 +367,50 @@ impl SlotBlock {
     }
 }
 
+/// A globally saved reusable plugin/block preset (stored under `block_presets/`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockPreset {
+    pub id: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub block: SlotBlock,
+}
+
+/// Compact metadata for a saved block preset, included in `FullStateDto` without heavy plugin state blobs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockPresetSummary {
+    pub id: String,
+    pub name: String,
+    pub plugin_uid: String,
+    pub plugin_name: String,
+    pub category: PluginCategory,
+    pub format: PluginFormat,
+    pub created_at: DateTime<Utc>,
+}
+
+impl BlockPreset {
+    pub fn new(name: impl Into<String>, block: SlotBlock) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            created_at: Utc::now(),
+            block,
+        }
+    }
+
+    pub fn summary(&self) -> BlockPresetSummary {
+        BlockPresetSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            plugin_uid: self.block.plugin_uid.clone(),
+            plugin_name: self.block.name.clone(),
+            category: self.block.category,
+            format: self.block.format,
+            created_at: self.created_at,
+        }
+    }
+}
+
 /// Rig Input stage configuration (Input Gain + Noise Gate).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InputConfig {
