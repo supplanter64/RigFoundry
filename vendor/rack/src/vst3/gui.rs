@@ -41,6 +41,13 @@ impl Vst3Gui {
         Ok(())
     }
 
+    pub fn is_visible(&self) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        unsafe { ffi::rack_vst3_gui_is_visible(self.handle) != 0 }
+    }
+
     #[cfg(target_os = "macos")]
     pub fn inspect(&self) -> crate::au::ffi::RackGuiInspect {
         let mut info = crate::au::ffi::RackGuiInspect::default();

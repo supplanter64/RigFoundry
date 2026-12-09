@@ -285,7 +285,32 @@ public:
     tresult PLUGIN_API performEdit(ParamID id, ParamValue valueNormalized) override {
         std::lock_guard<std::mutex> lock(edits_mutex_);
         pending_edits_.emplace_back(id, valueNormalized);
+        // Coalesce latest UI edit per ParamID so host UI stays synced without polling IPC
+        bool updated = false;
+        for (auto& kv : ui_edits_) {
+            if (kv.first == id) {
+                kv.second = valueNormalized;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated && ui_edits_.size() < 1024) {
+            ui_edits_.emplace_back(id, valueNormalized);
+        }
         return kResultOk;
+    }
+
+    // Queue a host-originated parameter change for the audio thread without echoing back to ui_edits_
+    void pushAudioEdit(ParamID id, ParamValue valueNormalized) {
+        std::lock_guard<std::mutex> lock(edits_mutex_);
+        pending_edits_.emplace_back(id, valueNormalized);
+    }
+
+    std::vector<std::pair<ParamID, ParamValue>> drainUiEdits() {
+        std::vector<std::pair<ParamID, ParamValue>> out;
+        std::lock_guard<std::mutex> lock(edits_mutex_);
+        out.swap(ui_edits_);
+        return out;
     }
 
     tresult PLUGIN_API endEdit(ParamID /*id*/) override {
@@ -316,6 +341,7 @@ private:
     std::atomic<uint32> ref_count_;
     std::mutex edits_mutex_;
     std::vector<std::pair<ParamID, ParamValue>> pending_edits_;
+    std::vector<std::pair<ParamID, ParamValue>> ui_edits_;
 };
 
 // Internal plugin state
@@ -824,17 +850,53 @@ int rack_vst3_plugin_set_parameter(RackVST3Plugin* plugin, uint32_t index, float
     // Set parameter value on controller (for UI reflection)
     plugin->controller->setParamNormalized(param_id, value);
 
-    // Queue parameter change for component notification in next process() call
-    // This ensures the component receives the parameter change properly
-    int32 queue_index = 0;
-    IParamValueQueue* queue = plugin->input_param_changes.addParameterData(param_id, queue_index);
-    if (queue) {
-        // Add parameter change at sample offset 0 (beginning of next buffer)
-        int32 point_index = 0;
-        queue->addPoint(0, value, point_index);
+    // Queue parameter change for component notification in next process() call.
+    // Route through component_handler's mutex-protected queue when available so set_parameter()
+    // never races with process() reading/clearing input_param_changes.
+    if (plugin->component_handler) {
+        plugin->component_handler->pushAudioEdit(param_id, value);
+    } else {
+        int32 queue_index = 0;
+        IParamValueQueue* queue = plugin->input_param_changes.addParameterData(param_id, queue_index);
+        if (queue) {
+            int32 point_index = 0;
+            queue->addPoint(0, value, point_index);
+        }
     }
 
     return RACK_VST3_OK;
+}
+
+int rack_vst3_plugin_drain_ui_edits(
+    RackVST3Plugin* plugin,
+    uint32_t* out_indices,
+    float* out_values,
+    int max_edits
+) {
+    if (!plugin || !plugin->component_handler || !out_indices || !out_values || max_edits <= 0) {
+        return 0;
+    }
+    auto edits = plugin->component_handler->drainUiEdits();
+    if (edits.empty()) {
+        return 0;
+    }
+    int count = 0;
+    const size_t n_params = plugin->parameters.size();
+    for (const auto& kv : edits) {
+        if (count >= max_edits) {
+            break;
+        }
+        ParamID target_id = kv.first;
+        for (size_t i = 0; i < n_params; ++i) {
+            if (plugin->parameters[i].id == target_id) {
+                out_indices[count] = static_cast<uint32_t>(i);
+                out_values[count] = static_cast<float>(kv.second);
+                ++count;
+                break;
+            }
+        }
+    }
+    return count;
 }
 
 int rack_vst3_plugin_parameter_info(

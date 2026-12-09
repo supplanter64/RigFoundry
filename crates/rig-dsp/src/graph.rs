@@ -12,6 +12,21 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Non-RT controller handle allowing native plugin GUI management and parameter sync without
+/// acquiring the real-time audio `AudioProcessor` mutex (prevents audio `lock_skips` / dropouts).
+pub trait PluginUiController: Send + Sync {
+    fn open_gui(&self, title: &str) -> Result<()>;
+    fn close_gui(&self);
+    fn is_gui_open(&self) -> bool;
+    /// Drain parameter edits pushed directly from a native plugin UI (`IComponentHandler::performEdit`).
+    /// Returns `Some(edits)` when the plugin format supports push edits (zero IPC / zero audio lock).
+    fn drain_ui_edits(&self) -> Option<Vec<(usize, f32)>>;
+    /// Optional non-RT parameter query that does not lock the audio `process()` mutex.
+    fn get_param_unlocked(&self, _index: usize) -> Option<f32> {
+        None
+    }
+}
+
 /// Format-agnostic stereo audio processor implemented by both built-in DSP and AU/VST3 plugins.
 pub trait AudioProcessor: Send {
     fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]);
@@ -44,6 +59,11 @@ pub trait AudioProcessor: Send {
     }
     /// Lock-free flag indicating whether a native floating GUI window is currently open.
     fn gui_open_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    /// Optional separate UI/controller handle so GUI open/close and parameter sync never lock
+    /// the real-time audio processor mutex.
+    fn ui_controller(&self) -> Option<Arc<dyn PluginUiController>> {
         None
     }
     /// Must be called on the OS main thread (macOS AppKit).

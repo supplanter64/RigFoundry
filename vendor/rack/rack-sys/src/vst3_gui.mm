@@ -65,6 +65,7 @@ private:
 
 @interface RackVST3WindowDelegate : NSObject <NSWindowDelegate>
 @property (assign) IPlugView* plugView;
+@property (assign) std::atomic<bool>* visibleFlag;
 @end
 
 @implementation RackVST3WindowDelegate
@@ -82,6 +83,9 @@ private:
 
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     // Hide instead of destroying so "Open Plugin UI" can reopen cleanly
+    if (self.visibleFlag) {
+        self.visibleFlag->store(false, std::memory_order_release);
+    }
     [sender orderOut:nil];
     return NO;
 }
@@ -93,6 +97,7 @@ struct RackVST3Gui {
     NSWindow* window = nil;
     NSView* container = nil;
     RackVST3WindowDelegate* delegate = nil;
+    std::atomic<bool> visible{false};
     bool attached = false;
     bool shown_once = false;
 };
@@ -183,6 +188,7 @@ RackVST3Gui* rack_vst3_gui_create(RackVST3Plugin* plugin) {
             gui->window = window;
             gui->container = container;
             gui->delegate = delegate;
+            gui->delegate.visibleFlag = &gui->visible;
             gui->attached = true;
             return gui;
         }
@@ -216,23 +222,32 @@ int rack_vst3_gui_show_window(RackVST3Gui* gui, const char* title) {
             return RACK_VST3_ERROR_GENERIC;
         }
     }
+    gui->visible.store(true, std::memory_order_release);
     return RACK_VST3_OK;
 }
 
 int rack_vst3_gui_hide_window(RackVST3Gui* gui) {
     if (!gui || !gui->window) return RACK_VST3_ERROR_INVALID_PARAM;
+    gui->visible.store(false, std::memory_order_release);
     @autoreleasepool {
         [gui->window orderOut:nil];
     }
     return RACK_VST3_OK;
 }
 
+int rack_vst3_gui_is_visible(RackVST3Gui* gui) {
+    if (!gui) return 0;
+    return gui->visible.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 void rack_vst3_gui_destroy(RackVST3Gui* gui) {
     if (!gui) return;
+    gui->visible.store(false, std::memory_order_release);
     auto cleanup = ^{
         @autoreleasepool {
             if (gui->delegate) {
                 gui->delegate.plugView = nullptr;
+                gui->delegate.visibleFlag = nullptr;
             }
             if (gui->window) {
                 [gui->window setDelegate:nil];

@@ -5,7 +5,7 @@ use rack::prelude::{PluginInfo, PluginInstance, PluginScanner, PluginType};
 use rig_core::{
     ParameterDescriptor, PluginCategory, PluginDescriptor, PluginFormat, PluginPresetInfo,
 };
-use rig_dsp::{builtin_catalog, create_builtin, AudioProcessor};
+use rig_dsp::{builtin_catalog, create_builtin, AudioProcessor, PluginUiController};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +160,76 @@ pub fn scan_vst3_path(_path: &std::path::Path) -> Vec<PluginDescriptor> {
     Vec::new()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct Vst3UiController {
+    handle: rack::vst3::Vst3ControllerHandle,
+    gui: Arc<Mutex<Option<rack::vst3::Vst3Gui>>>,
+    alive: Arc<AtomicBool>,
+    gui_open: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PluginUiController for Vst3UiController {
+    fn open_gui(&self, title: &str) -> Result<()> {
+        let mut slot = self.gui.lock();
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(anyhow!("Plugin instance was unloaded"));
+        }
+        if let Some(ref gui) = *slot {
+            gui.show_window(Some(title))
+                .map_err(|e| anyhow!("VST3 show_window failed: {}", e))?;
+            self.gui_open.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let gui = self
+            .handle
+            .create_gui()
+            .map_err(|e| anyhow!("VST3 create_gui failed: {}", e))?;
+        gui.show_window(Some(title))
+            .map_err(|e| anyhow!("VST3 show_window failed: {}", e))?;
+        *slot = Some(gui);
+        self.gui_open.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn close_gui(&self) {
+        self.gui_open.store(false, Ordering::Release);
+        *self.gui.lock() = None;
+    }
+
+    fn is_gui_open(&self) -> bool {
+        if !self.gui_open.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(guard) = self.gui.try_lock() {
+            if let Some(ref g) = *guard {
+                if !g.is_visible() {
+                    self.gui_open.store(false, Ordering::Release);
+                    return false;
+                }
+            } else {
+                self.gui_open.store(false, Ordering::Release);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn drain_ui_edits(&self) -> Option<Vec<(usize, f32)>> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Some(Vec::new());
+        }
+        Some(self.handle.drain_ui_edits())
+    }
+
+    fn get_param_unlocked(&self, index: usize) -> Option<f32> {
+        if !self.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        self.handle.get_parameter(index).ok()
+    }
+}
+
 /// Wrapper around an active AU or VST3 plugin instance implementing `rig_dsp::AudioProcessor`.
 /// IMPORTANT: GUI fields MUST be declared BEFORE `inner` (and cleared in `Drop`) so plugin
 /// views/windows are always destroyed strictly BEFORE the underlying AU/VST3 instance is freed!
@@ -168,6 +238,8 @@ pub struct HostedPlugin {
     au_gui: Arc<Mutex<Option<rack::au::AudioUnitGui>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     vst3_gui: Arc<Mutex<Option<rack::vst3::Vst3Gui>>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    vst3_controller: Option<Arc<Vst3UiController>>,
     alive: Arc<AtomicBool>,
     gui_open: Arc<AtomicBool>,
     in_channels: usize,
@@ -660,6 +732,14 @@ impl AudioProcessor for HostedPlugin {
         Some(self.gui_open.clone())
     }
 
+    fn ui_controller(&self) -> Option<Arc<dyn PluginUiController>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(ref ctrl) = self.vst3_controller {
+            return Some(ctrl.clone());
+        }
+        None
+    }
+
     #[allow(unused_variables)]
     fn open_native_gui(&mut self, title: &str) -> Result<()> {
         match &mut self.inner {
@@ -858,13 +938,30 @@ impl PluginHost {
             .map(|_| vec![0.0_f32; buf_cap])
             .collect();
         let cached_params = HostedPlugin::build_params(&inner, &desc.name);
+        let alive = Arc::new(AtomicBool::new(true));
+        let gui_open = Arc::new(AtomicBool::new(false));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let vst3_gui = Arc::new(Mutex::new(None));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let vst3_controller = match &inner {
+            HostedInner::Vst3(p) => Some(Arc::new(Vst3UiController {
+                handle: p.controller_handle(),
+                gui: vst3_gui.clone(),
+                alive: alive.clone(),
+                gui_open: gui_open.clone(),
+            })),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
         let hosted = HostedPlugin {
             #[cfg(target_vendor = "apple")]
             au_gui: Arc::new(Mutex::new(None)),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            vst3_gui: Arc::new(Mutex::new(None)),
-            alive: Arc::new(AtomicBool::new(true)),
-            gui_open: Arc::new(AtomicBool::new(false)),
+            vst3_gui,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            vst3_controller,
+            alive,
+            gui_open,
             in_channels,
             out_channels,
             extra_in_zeros,

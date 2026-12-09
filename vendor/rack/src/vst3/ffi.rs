@@ -514,6 +514,13 @@ extern "C" {
         event_count: u32,
     ) -> c_int;
 
+    pub fn rack_vst3_plugin_drain_ui_edits(
+        plugin: *mut RackVST3Plugin,
+        out_indices: *mut u32,
+        out_values: *mut f32,
+        max_edits: c_int,
+    ) -> c_int;
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_create(plugin: *mut RackVST3Plugin) -> *mut RackVST3Gui;
 
@@ -522,6 +529,9 @@ extern "C" {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_hide_window(gui: *mut RackVST3Gui) -> c_int;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn rack_vst3_gui_is_visible(gui: *mut RackVST3Gui) -> c_int;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rack_vst3_gui_destroy(gui: *mut RackVST3Gui);

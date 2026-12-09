@@ -35,6 +35,7 @@ struct CachedSlotRuntime {
     presets: Vec<PluginPresetInfo>,
     has_gui: bool,
     gui_open_flag: Option<Arc<AtomicBool>>,
+    ui_controller: Option<Arc<dyn rig_dsp::PluginUiController>>,
 }
 
 impl CachedSlotRuntime {
@@ -44,6 +45,7 @@ impl CachedSlotRuntime {
             presets: proc.presets(),
             has_gui: proc.supports_native_gui(),
             gui_open_flag: proc.gui_open_flag(),
+            ui_controller: proc.ui_controller(),
         }
     }
 }
@@ -485,24 +487,36 @@ impl RigEngine {
         }
 
         // Fast lock-free pre-filter: when polling only open native plugin windows, check each
-        // slot's atomic `gui_open_flag` from cached metadata BEFORE ever touching `proc_arc`!
-        // This guarantees ZERO audio-thread mutex contention when no native plugin GUI is open.
-        let active_slots: Vec<(usize, Vec<usize>, HashMap<usize, f32>)> = if only_open_gui {
+        // slot's controller / atomic `gui_open_flag` from cached metadata BEFORE ever touching `proc_arc`!
+        // This guarantees ZERO audio-thread mutex contention when no native plugin GUI is open,
+        // and for VST3 plugins with `ui_controller`, ZERO audio-thread mutex contention EVEN WHILE OPEN!
+        let active_slots: Vec<(
+            usize,
+            Vec<usize>,
+            HashMap<usize, f32>,
+            Option<Arc<dyn rig_dsp::PluginUiController>>,
+        )> = {
             let metas = self.slot_meta.lock();
             external_slots
                 .into_iter()
-                .filter(|(slot, _, _)| {
-                    metas
-                        .get(*slot)
-                        .and_then(|m| m.as_ref())
-                        .and_then(|m| m.runtime.as_ref())
-                        .and_then(|rt| rt.gui_open_flag.as_ref())
-                        .map(|f| f.load(Ordering::Relaxed))
-                        .unwrap_or(false)
+                .filter_map(|(slot, indices, cached)| {
+                    let rt = metas.get(slot).and_then(|m| m.as_ref()).and_then(|m| m.runtime.as_ref());
+                    let ctrl = rt.and_then(|r| r.ui_controller.clone());
+                    if only_open_gui {
+                        let open = if let Some(ref c) = ctrl {
+                            c.is_gui_open()
+                        } else {
+                            rt.and_then(|r| r.gui_open_flag.as_ref())
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or(false)
+                        };
+                        if !open {
+                            return None;
+                        }
+                    }
+                    Some((slot, indices, cached, ctrl))
                 })
                 .collect()
-        } else {
-            external_slots
         };
 
         if active_slots.is_empty() {
@@ -519,40 +533,91 @@ impl RigEngine {
 
         let mut all_deltas: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
         {
-            let procs = self.slot_processors.lock();
-            for (slot, indices, cached) in active_slots {
-                let Some(Some(proc_arc)) = procs.get(slot) else {
-                    continue;
-                };
-                let mut changed = Vec::new();
-                // Poll in tiny 4-param chunks and yield between chunks so the RT audio thread
-                // never misses a deadline even at 32-sample (0.67 ms) buffer sizes!
-                let mut skip_slot = false;
-                for chunk in indices.chunks(4) {
-                    let Some(guard) = proc_arc.try_lock() else {
-                        break;
-                    };
-                    if only_open_gui && !guard.has_open_native_gui() {
-                        skip_slot = true;
-                        break;
-                    }
-                    for &idx in chunk {
-                        if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
-                            if now.saturating_duration_since(*ts) < grace {
-                                continue;
+            let mut poll_via_proc: Vec<(usize, Vec<usize>, HashMap<usize, f32>)> = Vec::new();
+            for (slot, indices, cached, ctrl_opt) in active_slots {
+                if let Some(ctrl) = ctrl_opt {
+                    // Lock-free-to-audio path (VST3): drain push edits from IComponentHandler::performEdit
+                    // without EVER touching `proc_arc` or making synchronous Wine IPC calls!
+                    let mut changed = Vec::new();
+                    if let Some(edits) = ctrl.drain_ui_edits() {
+                        for (idx, raw_val) in edits {
+                            if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
+                                if now.saturating_duration_since(*ts) < grace {
+                                    continue;
+                                }
+                            }
+                            let live = raw_val.clamp(0.0, 1.0);
+                            let prev = cached.get(&idx).copied().unwrap_or(live);
+                            if (live - prev).abs() > 0.0025 {
+                                changed.push((idx, live));
                             }
                         }
-                        let live = guard.get_param(idx).clamp(0.0, 1.0);
-                        let prev = cached.get(&idx).copied().unwrap_or(live);
-                        if (live - prev).abs() > 0.0025 {
-                            changed.push((idx, live));
+                    }
+                    // For explicit full refresh (`only_open_gui == false`), also query controller
+                    // directly without locking `proc_arc`.
+                    if !only_open_gui {
+                        for &idx in &indices {
+                            if changed.iter().any(|(i, _)| *i == idx) {
+                                continue;
+                            }
+                            if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
+                                if now.saturating_duration_since(*ts) < grace {
+                                    continue;
+                                }
+                            }
+                            if let Some(raw_val) = ctrl.get_param_unlocked(idx) {
+                                let live = raw_val.clamp(0.0, 1.0);
+                                let prev = cached.get(&idx).copied().unwrap_or(live);
+                                if (live - prev).abs() > 0.0025 {
+                                    changed.push((idx, live));
+                                }
+                            }
                         }
                     }
-                    drop(guard);
-                    std::thread::yield_now();
+                    if !changed.is_empty() {
+                        all_deltas.push((slot, changed));
+                    }
+                } else {
+                    poll_via_proc.push((slot, indices, cached));
                 }
-                if !skip_slot && !changed.is_empty() {
-                    all_deltas.push((slot, changed));
+            }
+
+            if !poll_via_proc.is_empty() {
+                let procs = self.slot_processors.lock();
+                for (slot, indices, cached) in poll_via_proc {
+                    let Some(Some(proc_arc)) = procs.get(slot) else {
+                        continue;
+                    };
+                    let mut changed = Vec::new();
+                    // Poll in tiny 4-param chunks and yield between chunks so the RT audio thread
+                    // never misses a deadline even at 32-sample (0.67 ms) buffer sizes!
+                    let mut skip_slot = false;
+                    for chunk in indices.chunks(4) {
+                        let Some(guard) = proc_arc.try_lock() else {
+                            break;
+                        };
+                        if only_open_gui && !guard.has_open_native_gui() {
+                            skip_slot = true;
+                            break;
+                        }
+                        for &idx in chunk {
+                            if let Some(ts) = recent_snapshot.get(&(slot, idx)) {
+                                if now.saturating_duration_since(*ts) < grace {
+                                    continue;
+                                }
+                            }
+                            let live = guard.get_param(idx).clamp(0.0, 1.0);
+                            let prev = cached.get(&idx).copied().unwrap_or(live);
+                            if (live - prev).abs() > 0.0025 {
+                                changed.push((idx, live));
+                            }
+                        }
+                        drop(guard);
+                        std::thread::yield_now();
+                    }
+                    if !skip_slot && !changed.is_empty() {
+                        all_deltas.push((slot, changed));
+                    }
                 }
             }
         }
@@ -3207,9 +3272,6 @@ impl RigEngine {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
         }
-        let proc_arc = self.slot_processors.lock()[slot]
-            .clone()
-            .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
         let title = self
             .active_rig
             .lock()
@@ -3218,7 +3280,45 @@ impl RigEngine {
             .map(|b| format!("{} — Slot {}", b.name, slot + 1))
             .unwrap_or_else(|| format!("Plugin — Slot {}", slot + 1));
 
-        if !proc_arc.lock().supports_native_gui() {
+        // Prefer the separate UI controller handle (VST3) so opening/showing a native plugin
+        // window (especially over Wine/yabridge IPC!) NEVER acquires the RT audio mutex!
+        let (has_gui_cached, ui_ctrl) = {
+            let metas = self.slot_meta.lock();
+            let rt = metas.get(slot).and_then(|m| m.as_ref()).and_then(|m| m.runtime.as_ref());
+            (
+                rt.map(|r| r.has_gui),
+                rt.and_then(|r| r.ui_controller.clone()),
+            )
+        };
+
+        if let Some(ctrl) = ui_ctrl {
+            #[cfg(target_os = "linux")]
+            {
+                ctrl.open_gui(&title)?;
+                return Ok(());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Some(runner) = self.main_thread_runner.lock().clone() {
+                    runner(Box::new(move || {
+                        if let Err(e) = ctrl.open_gui(&title) {
+                            warn!("open_gui failed: {}", e);
+                        }
+                    }));
+                    return Ok(());
+                } else {
+                    return Err(anyhow!(
+                        "Native plugin windows require running inside the RigBuilder desktop app (Tauri)"
+                    ));
+                }
+            }
+        }
+
+        let proc_arc = self.slot_processors.lock()[slot]
+            .clone()
+            .ok_or_else(|| anyhow!("Slot {} is empty", slot + 1))?;
+
+        if has_gui_cached == Some(false) || (has_gui_cached.is_none() && !proc_arc.lock().supports_native_gui()) {
             return Err(anyhow!(
                 "This built-in DSP block uses RigBuilder's inline controls below."
             ));

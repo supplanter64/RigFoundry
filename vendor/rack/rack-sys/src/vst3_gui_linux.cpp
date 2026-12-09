@@ -323,6 +323,7 @@ struct RackVST3Gui {
     RackLinuxPlugFrame* frame = nullptr;
     int cur_w = 800;
     int cur_h = 560;
+    std::atomic<bool> visible{false};
 
     void wake() {
         if (wake_pipe[1] >= 0) {
@@ -476,6 +477,7 @@ struct RackVST3Gui {
                 x11->XNextEvent(dpy, &ev);
                 if (ev.type == X11_CLIENT_MESSAGE) {
                     if (static_cast<X11Atom>(ev.xclient.data.l[0]) == wm_delete_atom) {
+                        visible.store(false, std::memory_order_release);
                         x11->XUnmapWindow(dpy, window);
                         x11->XFlush(dpy);
                     }
@@ -503,8 +505,10 @@ struct RackVST3Gui {
                         applyWindowTitle(c.title);
                         x11->XMapRaised(dpy, window);
                         x11->XFlush(dpy);
+                        visible.store(true, std::memory_order_release);
                         break;
                     case GuiCommand::Kind::Hide:
+                        visible.store(false, std::memory_order_release);
                         x11->XUnmapWindow(dpy, window);
                         x11->XFlush(dpy);
                         break;
@@ -732,6 +736,7 @@ int rack_vst3_gui_show_window(RackVST3Gui* gui, const char* title) {
     if (!gui || !gui->alive.load(std::memory_order_acquire)) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
+    gui->visible.store(true, std::memory_order_release);
     GuiCommand cmd;
     cmd.kind = GuiCommand::Kind::Show;
     if (title && title[0] != '\0') {
@@ -745,14 +750,21 @@ int rack_vst3_gui_hide_window(RackVST3Gui* gui) {
     if (!gui || !gui->alive.load(std::memory_order_acquire)) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
+    gui->visible.store(false, std::memory_order_release);
     GuiCommand cmd;
     cmd.kind = GuiCommand::Kind::Hide;
     gui->post(std::move(cmd));
     return RACK_VST3_OK;
 }
 
+int rack_vst3_gui_is_visible(RackVST3Gui* gui) {
+    if (!gui) return 0;
+    return (gui->alive.load(std::memory_order_acquire) && gui->visible.load(std::memory_order_acquire)) ? 1 : 0;
+}
+
 void rack_vst3_gui_destroy(RackVST3Gui* gui) {
     if (!gui) return;
+    gui->visible.store(false, std::memory_order_release);
     GuiCommand cmd;
     cmd.kind = GuiCommand::Kind::Destroy;
     gui->post(std::move(cmd));

@@ -263,6 +263,16 @@ int rack_vst3_plugin_get_state(RackVST3Plugin* plugin, uint8_t* data, size_t* si
 // Thread-safety: Should be called from the same thread that owns the plugin instance.
 int rack_vst3_plugin_set_state(RackVST3Plugin* plugin, const uint8_t* data, size_t size);
 
+// Drain parameter edits pushed from a native VST3 UI window (IComponentHandler::performEdit).
+// Thread-safe with process() and does NOT touch IEditController over IPC.
+// Returns number of edits written to out_indices/out_values (<= max_edits).
+int rack_vst3_plugin_drain_ui_edits(
+    RackVST3Plugin* plugin,
+    uint32_t* out_indices,
+    float* out_values,
+    int max_edits
+);
+
 // ============================================================================
 // MIDI API
 // ============================================================================
@@ -321,6 +331,9 @@ int rack_vst3_gui_show_window(RackVST3Gui* gui, const char* title);
 
 // Hide the floating NSWindow without destroying the editor view (main thread).
 int rack_vst3_gui_hide_window(RackVST3Gui* gui);
+
+// Thread-safe check whether the floating GUI window is currently visible (1 = yes, 0 = no).
+int rack_vst3_gui_is_visible(RackVST3Gui* gui);
 
 // Detach IPlugView, close window, and free GUI resources (main thread).
 void rack_vst3_gui_destroy(RackVST3Gui* gui);

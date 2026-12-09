@@ -3,9 +3,80 @@ use smallvec::SmallVec;
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use super::ffi;
 use super::util::map_error;
+
+struct RawVst3Plugin(NonNull<ffi::RackVST3Plugin>);
+
+// Safety: Underlying RackVST3Plugin separates IAudioProcessor::process() (called exclusively
+// by the audio thread via Vst3Plugin) from IEditController + thread-safe RackVST3ComponentHandler
+// (called by Vst3ControllerHandle). Freeing only runs when the last Arc drops.
+unsafe impl Send for RawVst3Plugin {}
+unsafe impl Sync for RawVst3Plugin {}
+
+impl RawVst3Plugin {
+    #[inline]
+    fn as_ptr(&self) -> *mut ffi::RackVST3Plugin {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for RawVst3Plugin {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::rack_vst3_plugin_free(self.0.as_ptr());
+        }
+    }
+}
+
+/// Non-RT handle for VST3 GUI lifecycle and IEditController/IComponentHandler parameter queries.
+/// Safe to use concurrently with `Vst3Plugin::process()` on the real-time audio thread!
+#[derive(Clone)]
+pub struct Vst3ControllerHandle {
+    raw: Arc<RawVst3Plugin>,
+}
+
+impl Vst3ControllerHandle {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn create_gui(&self) -> Result<super::Vst3Gui> {
+        super::gui::create_vst3_gui(self.raw.as_ptr())
+    }
+
+    /// Drains parameter edits pushed by the plugin's native GUI (`IComponentHandler::performEdit`).
+    /// Does not touch `IAudioProcessor::process()` or cross Wine IPC.
+    pub fn drain_ui_edits(&self) -> Vec<(usize, f32)> {
+        let mut indices = [0u32; 128];
+        let mut values = [0.0f32; 128];
+        let n = unsafe {
+            ffi::rack_vst3_plugin_drain_ui_edits(
+                self.raw.as_ptr(),
+                indices.as_mut_ptr(),
+                values.as_mut_ptr(),
+                indices.len() as std::os::raw::c_int,
+            )
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let count = (n as usize).min(indices.len());
+        (0..count)
+            .map(|i| (indices[i] as usize, values[i]))
+            .collect()
+    }
+
+    pub fn get_parameter(&self, index: usize) -> Result<f32> {
+        let mut value = 0.0f32;
+        let rc = unsafe {
+            ffi::rack_vst3_plugin_get_parameter(self.raw.as_ptr(), index as u32, &mut value)
+        };
+        if rc != ffi::RACK_VST3_OK {
+            return Err(map_error(rc));
+        }
+        Ok(value)
+    }
+}
 
 /// An instantiated VST3 plugin
 ///
@@ -16,7 +87,7 @@ use super::util::map_error;
 /// - NOT `Sync`: Multiple threads should not access the plugin simultaneously
 ///   without synchronization. Wrap in `Arc<Mutex<>>` if shared access is needed.
 pub struct Vst3Plugin {
-    inner: NonNull<ffi::RackVST3Plugin>,
+    inner: Arc<RawVst3Plugin>,
     info: PluginInfo,
     // Pre-allocated pointer arrays for zero-allocation process() calls
     input_ptrs: Vec<*const f32>,
@@ -61,7 +132,9 @@ impl Vst3Plugin {
             }
 
             Ok(Self {
-                inner: NonNull::new(ptr).expect("pointer is non-null after null check"),
+                inner: Arc::new(RawVst3Plugin(
+                    NonNull::new(ptr).expect("pointer is non-null after null check"),
+                )),
                 info: info.clone(),
                 input_ptrs: Vec::new(),
                 output_ptrs: Vec::new(),
@@ -87,14 +160,14 @@ impl Vst3Plugin {
         super::gui::create_vst3_gui(self.inner.as_ptr())
     }
 
-}
-
-impl Drop for Vst3Plugin {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::rack_vst3_plugin_free(self.inner.as_ptr());
+    /// Returns a controller/GUI handle that can open/manage the native VST3 window and drain
+    /// UI parameter edits concurrently without locking the real-time audio `process()` mutex.
+    pub fn controller_handle(&self) -> Vst3ControllerHandle {
+        Vst3ControllerHandle {
+            raw: self.inner.clone(),
         }
     }
+
 }
 
 impl PluginInstance for Vst3Plugin {
