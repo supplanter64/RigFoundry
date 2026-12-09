@@ -886,6 +886,26 @@ impl Default for UiProfilesConfig {
 }
 
 /// Persistent application settings (`config.json`).
+/// User-defined plugin substitution rule applied during cross-platform rig sync
+/// (e.g. mapping a macOS-only AU/VST3 plugin like "Helix Native" or "ValhallaSupermassive"
+/// to an installed Linux VST3, LV2, or built-in block).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginSubstitutionRule {
+    /// Source plugin display name (matched case-insensitively on alphanumeric characters).
+    pub source_name: String,
+    /// Optional source format filter (`None` matches any format: AU, VST3, LV2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_format: Option<PluginFormat>,
+    /// Target local plugin UID on this device (e.g. `"vst3:..."`, `"lv2:..."`, `"builtin:reverb"`).
+    pub target_uid: String,
+    /// Cached target display name for UI display.
+    #[serde(default)]
+    pub target_name: String,
+    /// Cached target format badge for UI display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_format: Option<PluginFormat>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub input_device: Option<String>,
@@ -951,6 +971,9 @@ pub struct AppConfig {
     /// Last connected LAN sync peer URL (e.g. "http://192.168.4.65:8787").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_peer_url: Option<String>,
+    /// User-defined cross-platform plugin substitution rules applied when importing synced rigs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_plugin_substitutions: Vec<PluginSubstitutionRule>,
 }
 
 impl AppConfig {
@@ -1004,6 +1027,7 @@ impl Default for AppConfig {
             ui_mode: default_ui_mode(),
             ui_profiles: UiProfilesConfig::default(),
             sync_peer_url: None,
+            sync_plugin_substitutions: Vec::new(),
         }
     }
 }

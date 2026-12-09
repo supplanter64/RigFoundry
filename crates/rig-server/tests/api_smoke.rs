@@ -1184,6 +1184,7 @@ fn test_cross_platform_sync_manifest_preview_bundle_and_resource_streaming() {
             bundle,
             auto_map_plugins: true,
             overwrite_existing: true,
+            substitutions: Vec::new(),
         })
         .unwrap();
     assert_eq!(imp.rigs_added, 1);
@@ -1196,6 +1197,109 @@ fn test_cross_platform_sync_manifest_preview_bundle_and_resource_streaming() {
     let rig_prev2 = preview2.rigs.iter().find(|r| r.id == rig_a.id).unwrap();
     assert_eq!(rig_prev2.change, "same");
     assert!(preview2.missing_resources.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+}
+
+#[test]
+fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
+    let dir_a = std::env::temp_dir().join(format!("rigbuilder-sub-a-{}", Uuid::new_v4()));
+    let dir_b = std::env::temp_dir().join(format!("rigbuilder-sub-b-{}", Uuid::new_v4()));
+    let storage_a = Storage::new(dir_a.clone()).unwrap();
+    let storage_b = Storage::new(dir_b.clone()).unwrap();
+    let eng_a = RigEngine::new(storage_a).unwrap();
+    let eng_b = RigEngine::new(storage_b).unwrap();
+
+    // Create a rig on device A containing a macOS-only AU plugin ("ValhallaSupermassive")
+    let mut rig = eng_a.create_new_rig("Mac AU Rig".to_string()).unwrap();
+    let mut au_block = rig_core::SlotBlock {
+        plugin_uid: "au:ValhallaSupermassive".into(),
+        name: "ValhallaSupermassive".into(),
+        manufacturer: "Valhalla DSP".into(),
+        format: rig_core::PluginFormat::Au,
+        category: rig_core::PluginCategory::Reverb,
+        enabled: true,
+        lane: 0,
+        strip: rig_core::SlotStrip::default(),
+        params: std::collections::HashMap::new(),
+        pinned_params: Vec::new(),
+        param_labels: std::collections::HashMap::new(),
+        param_overrides: std::collections::HashMap::new(),
+        state_b64: Some("AQID".into()),
+        file_path: None,
+        preset_name: None,
+    };
+    au_block.params.insert(0, 0.77);
+    rig.slots[0] = Some(au_block);
+    eng_a.storage.save_rig(&mut rig).unwrap();
+
+    // Without rules, device B reports the rig as "partial" with ValhallaSupermassive missing
+    let manifest_a = eng_a.build_sync_manifest();
+    let p_before = eng_b.preview_sync_manifest(&manifest_a);
+    let r_before = p_before.rigs.iter().find(|r| r.id == rig.id).unwrap();
+    assert_eq!(r_before.compatibility, "partial");
+    assert_eq!(r_before.plugin_checks[0].status, "missing");
+
+    // Save a substitution rule on device B: ValhallaSupermassive -> builtin:reverb (Studio Plate)
+    let saved = eng_b
+        .set_sync_substitutions(vec![rig_core::PluginSubstitutionRule {
+            source_name: "ValhallaSupermassive".into(),
+            source_format: None,
+            target_uid: "builtin:reverb".into(),
+            target_name: String::new(),
+            target_format: None,
+        }])
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].target_name, "Studio Plate");
+    assert_eq!(saved[0].target_format, Some(rig_core::PluginFormat::Builtin));
+
+    // Preview now reports "mapped" with via_rule = true!
+    let p_after = eng_b.preview_sync_manifest(&manifest_a);
+    let r_after = p_after.rigs.iter().find(|r| r.id == rig.id).unwrap();
+    assert_eq!(r_after.compatibility, "mapped");
+    assert_eq!(r_after.plugin_checks[0].status, "mapped");
+    assert!(r_after.plugin_checks[0].via_rule);
+    assert_eq!(
+        r_after.plugin_checks[0].mapped_to_uid.as_deref(),
+        Some("builtin:reverb")
+    );
+
+    // Import bundle into B: slot 0 is rewritten cleanly to Studio Plate with cleared incompatible state/params
+    let bundle = eng_a
+        .export_rig_bundle(rig_server::sync::SyncExportOpts {
+            rig_ids: Some(vec![rig.id.clone()]),
+            include_setlists: false,
+            include_block_presets: false,
+            include_global_eq: false,
+            include_resources: false,
+        })
+        .unwrap();
+    let imp = eng_b
+        .import_rig_bundle(rig_server::sync::SyncImportRequest {
+            bundle,
+            auto_map_plugins: true,
+            overwrite_existing: true,
+            substitutions: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(imp.rigs_added, 1);
+    assert_eq!(imp.plugins_mapped, 1);
+    assert!(imp.missing_plugins.is_empty());
+
+    let imported = eng_b.storage.load_rig(&rig.id).unwrap();
+    let b0 = imported.slots[0].as_ref().expect("slot 0 substituted");
+    assert_eq!(b0.plugin_uid, "builtin:reverb");
+    assert_eq!(b0.name, "Studio Plate");
+    assert_eq!(b0.format, rig_core::PluginFormat::Builtin);
+    assert!(b0.state_b64.is_none());
+    assert!(b0.params.is_empty());
+
+    // Persistence check: reload engine B from disk and verify substitution rule persisted
+    let eng_b_reloaded = RigEngine::new(Storage::new(dir_b.clone()).unwrap()).unwrap();
+    assert_eq!(eng_b_reloaded.get_sync_substitutions().len(), 1);
+    assert_eq!(eng_b_reloaded.get_sync_substitutions()[0].target_uid, "builtin:reverb");
 
     let _ = std::fs::remove_dir_all(dir_a);
     let _ = std::fs::remove_dir_all(dir_b);

@@ -262,6 +262,14 @@ export interface UiProfilesConfig {
   simple: UiVisibilityConfig;
 }
 
+export interface PluginSubstitutionRule {
+  source_name: string;
+  source_format?: PluginFormat | null;
+  target_uid: string;
+  target_name?: string;
+  target_format?: PluginFormat | null;
+}
+
 export interface AppConfig {
   input_device: string | null;
   output_device: string | null;
@@ -293,6 +301,7 @@ export interface AppConfig {
   ui_mode?: UiMode | string;
   ui_profiles?: UiProfilesConfig;
   sync_peer_url?: string | null;
+  sync_plugin_substitutions?: PluginSubstitutionRule[];
 }
 
 export interface LanInfoDto {

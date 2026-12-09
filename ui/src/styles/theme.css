@@ -1668,6 +1668,64 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   box-shadow: 0 0 6px var(--accent);
   flex: none;
 }
+.sync-subs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.sync-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sync-sub-src {
+  font-size: 12px;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 190px;
+}
+.sync-sub-sel {
+  flex: 1;
+  min-width: 210px;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.sync-sub-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+}
+.sync-sub-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  color: var(--text);
+}
+.sync-sub-del {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+  line-height: 1;
+}
+.sync-sub-del:hover {
+  color: var(--danger, #f87171);
+}
 
 /* ---- Narrow Display Wrapping & Compactness ---- */
 @media (max-width: 760px) {

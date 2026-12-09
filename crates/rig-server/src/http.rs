@@ -144,6 +144,10 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/config/ui", post(set_ui_config))
         .route("/api/config/sync-peer", post(set_sync_peer_url))
         .route("/api/sync/peers", get(get_sync_peers))
+        .route(
+            "/api/sync/substitutions",
+            get(get_sync_substitutions).post(set_sync_substitutions),
+        )
         .route("/api/sync/manifest", get(get_sync_manifest))
         .route("/api/sync/preview", post(preview_sync_manifest))
         .route("/api/sync/export", post(export_sync_bundle))
@@ -1224,6 +1228,24 @@ async fn get_sync_peers(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     tokio::time::sleep(Duration::from_millis(180)).await;
     let peers = eng.list_discovered_peers();
     Ok(Json(json!({ "ok": true, "peers": peers })))
+}
+
+#[derive(Deserialize)]
+struct SyncSubstitutionsReq {
+    rules: Vec<rig_core::PluginSubstitutionRule>,
+}
+
+async fn get_sync_substitutions(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let rules = eng.get_sync_substitutions();
+    Ok(Json(json!({ "ok": true, "rules": rules })))
+}
+
+async fn set_sync_substitutions(
+    State(eng): State<Arc<RigEngine>>,
+    Json(req): Json<SyncSubstitutionsReq>,
+) -> ApiResult {
+    let rules = eng.set_sync_substitutions(req.rules)?;
+    Ok(Json(json!({ "ok": true, "rules": rules })))
 }
 
 async fn get_sync_manifest(State(eng): State<Arc<RigEngine>>) -> ApiResult {

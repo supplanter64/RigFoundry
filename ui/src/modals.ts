@@ -4181,6 +4181,14 @@ interface SyncResourceMeta {
   hash: string;
 }
 
+interface SyncSubstitutionRule {
+  source_name: string;
+  source_format?: PluginFormat | null;
+  target_uid: string;
+  target_name?: string;
+  target_format?: PluginFormat | null;
+}
+
 interface SyncManifest {
   format_version: number;
   device_name: string;
@@ -4192,6 +4200,7 @@ interface SyncManifest {
   global_eq_presets: string[];
   resources: SyncResourceMeta[];
   plugins: SyncPluginRef[];
+  substitutions?: SyncSubstitutionRule[];
 }
 
 interface SyncPluginCheck {
@@ -4202,6 +4211,7 @@ interface SyncPluginCheck {
   mapped_to_uid?: string;
   mapped_to_name?: string;
   mapped_to_format?: PluginFormat;
+  via_rule?: boolean;
 }
 
 interface SyncRigPreview {
@@ -4356,6 +4366,50 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
         }
       };
 
+      const refreshActivePreview = async () => {
+        const cleanUrl = normalizePeerBaseUrl(peerUrl);
+        if (!localManifest || !peerManifest || !cleanUrl) return;
+        const [pushP, pullP] = await Promise.all([
+          fetchJson<SyncPreviewReport>(`${cleanUrl}/api/sync/preview`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(localManifest),
+          }),
+          fetchJson<SyncPreviewReport>("/api/sync/preview", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(peerManifest),
+          }),
+        ]);
+        pushPreview = pushP;
+        pullPreview = pullP;
+      };
+
+      const saveDstSubstitutions = async (nextRules: SyncSubstitutionRule[]) => {
+        const cleanUrl = normalizePeerBaseUrl(peerUrl);
+        const dstBase = direction === "push" ? cleanUrl : "";
+        const dstManifest = direction === "push" ? peerManifest : localManifest;
+        if (!dstManifest) return;
+        errMsg = null;
+        busyMsg = `Updating plugin substitution rules on ${dstManifest.device_name}…`;
+        render();
+        try {
+          const res = await fetchJson<{ ok: boolean; rules: SyncSubstitutionRule[] }>(`${dstBase}/api/sync/substitutions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rules: nextRules }),
+          });
+          dstManifest.substitutions = res.rules || [];
+          await refreshActivePreview();
+          busyMsg = null;
+          render();
+        } catch (e) {
+          busyMsg = null;
+          errMsg = `Could not save substitution rule: ${e instanceof Error ? e.message : String(e)}`;
+          render();
+        }
+      };
+
       const runLanSync = async () => {
         const cleanUrl = normalizePeerBaseUrl(peerUrl);
         const preview = direction === "push" ? pushPreview : pullPreview;
@@ -4437,6 +4491,47 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
       const render = () => {
         const restoreScroll = beginModalRender(body);
         const activePreview = direction === "push" ? pushPreview : pullPreview;
+        const dstManifest = direction === "push" ? peerManifest : localManifest;
+        const dstRules: SyncSubstitutionRule[] = dstManifest?.substitutions || [];
+        const dstPlugins: SyncPluginRef[] = dstManifest?.plugins || [];
+        const missingUnique: { name: string; format: PluginFormat }[] = [];
+        if (activePreview) {
+          const seen = new Set<string>();
+          for (const r of activePreview.rigs) {
+            for (const c of r.plugin_checks) {
+              if (c.status === "missing") {
+                const k = `${c.name.toLowerCase()}|${c.format}`;
+                if (!seen.has(k)) {
+                  seen.add(k);
+                  missingUnique.push({ name: c.name, format: c.format });
+                }
+              }
+            }
+          }
+          missingUnique.sort((a, b) => a.name.localeCompare(b.name));
+        }
+
+        const buildPluginOptionsHtml = (): string => {
+          const groups: { label: string; fmt: PluginFormat }[] = [
+            { label: "Built-in DSP", fmt: "builtin" },
+            { label: "VST3", fmt: "vst3" },
+            { label: "LV2", fmt: "lv2" },
+            { label: "AudioUnit (AU)", fmt: "au" },
+          ];
+          return groups
+            .map((g) => {
+              const items = dstPlugins
+                .filter((p) => p.format === g.fmt)
+                .slice()
+                .sort((a, b) => a.name.localeCompare(b.name));
+              if (items.length === 0) return "";
+              return `<optgroup label="${g.label}">${items
+                .map((p) => `<option value="${escapeHtml(p.uid)}">${escapeHtml(p.name)} (${p.format.toUpperCase()})</option>`)
+                .join("")}</optgroup>`;
+            })
+            .join("");
+        };
+        const pluginOptionsHtml = missingUnique.length > 0 ? buildPluginOptionsHtml() : "";
         const lv2Count = peerManifest ? peerManifest.plugins.filter((p) => p.format === "lv2").length : 0;
         const vstCount = peerManifest ? peerManifest.plugins.filter((p) => p.format === "vst3").length : 0;
         const auCount = peerManifest ? peerManifest.plugins.filter((p) => p.format === "au").length : 0;
@@ -4496,11 +4591,50 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
                 </div>
 
                 <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
-                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptMap" ${autoMapPlugins ? "checked" : ""} /> Auto-map plugins (AU ↔ VST3 ↔ LV2)</label>
+                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptMap" ${autoMapPlugins ? "checked" : ""} /> Auto-map plugins (AU ↔ VST3 ↔ LV2 &amp; rules)</label>
                   <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptOver" ${overwriteExisting ? "checked" : ""} /> Overwrite existing rigs</label>
                   <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptExtras" ${includeExtras ? "checked" : ""} /> Setlists, Block Presets &amp; EQ</label>
                   <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="syncOptRes" ${includeResources ? "checked" : ""} /> Missing .nam/.wav (${activePreview.missing_resources.length} · ${formatBytesShort(activePreview.missing_bytes)})</label>
                 </div>
+
+                ${
+                  missingUnique.length > 0 || dstRules.length > 0
+                    ? `
+                <div class="sync-subs-card">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+                    <span class="label-xs">Plugin Substitution Rules (saved on ${escapeHtml(activePreview.target_device)})</span>
+                    ${dstRules.length > 0 ? `<span style="font-size:11px;color:var(--muted)">${dstRules.length} active rule${dstRules.length === 1 ? "" : "s"}</span>` : ""}
+                  </div>
+                  ${missingUnique
+                    .map(
+                      (m) => `
+                    <div class="sync-sub-row">
+                      <span class="sync-sub-src"><strong>${escapeHtml(m.name)}</strong> <span class="pill">${escapeHtml(m.format.toUpperCase())}</span> →</span>
+                      <select class="input-field sync-sub-sel" data-sub-src="${escapeHtml(m.name)}" data-sub-fmt="${escapeHtml(m.format)}" ${busyMsg ? "disabled" : ""}>
+                        <option value="">Choose substitute on ${escapeHtml(activePreview.target_device)}…</option>
+                        ${pluginOptionsHtml}
+                      </select>
+                    </div>`,
+                    )
+                    .join("")}
+                  ${
+                    dstRules.length > 0
+                      ? `<div class="sync-sub-chips">
+                          ${dstRules
+                            .map(
+                              (rule, idx) => `
+                            <span class="sync-sub-chip">
+                              <span>${escapeHtml(rule.source_name)}${rule.source_format ? ` (${escapeHtml(rule.source_format.toUpperCase())})` : ""} → <strong>${escapeHtml(rule.target_name || rule.target_uid)}</strong>${rule.target_format ? ` (${escapeHtml(rule.target_format.toUpperCase())})` : ""}</span>
+                              <button type="button" class="sync-sub-del" data-del-sub="${idx}" title="Remove substitution rule" ${busyMsg ? "disabled" : ""}>✕</button>
+                            </span>`,
+                            )
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
+                </div>`
+                    : ""
+                }
 
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                   <span class="label-xs">Rigs (${selectedRigIds.size} of ${activePreview.rigs.length} selected)</span>
@@ -4535,7 +4669,13 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
                             const detailLines: string[] = [];
                             if (mapped.length > 0) {
                               detailLines.push(
-                                `Maps: ${mapped.map((m) => `${m.name} (${m.format.toUpperCase()} → ${(m.mapped_to_format || "").toUpperCase()})`).join(", ")}`,
+                                `Maps: ${mapped
+                                  .map((m) =>
+                                    m.via_rule && m.mapped_to_name
+                                      ? `${m.name} → ${m.mapped_to_name} (${(m.mapped_to_format || "").toUpperCase()} · rule)`
+                                      : `${m.name} (${m.format.toUpperCase()} → ${(m.mapped_to_format || "").toUpperCase()})`,
+                                  )
+                                  .join(", ")}`,
                               );
                             }
                             if (missing.length > 0) {
@@ -4642,6 +4782,35 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
         body.querySelector<HTMLInputElement>("#syncOptRes")?.addEventListener("change", (e) => {
           includeResources = (e.target as HTMLInputElement).checked;
           render();
+        });
+
+        body.querySelectorAll<HTMLSelectElement>("[data-sub-src]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            const targetUid = sel.value;
+            const sourceName = sel.dataset.subSrc || "";
+            if (!targetUid || !sourceName) return;
+            const targetRef = dstPlugins.find((p) => p.uid === targetUid);
+            const next = [
+              ...dstRules.filter((r) => r.source_name.toLowerCase() !== sourceName.toLowerCase()),
+              {
+                source_name: sourceName,
+                source_format: null,
+                target_uid: targetUid,
+                target_name: targetRef?.name || targetUid,
+                target_format: targetRef?.format || null,
+              },
+            ];
+            saveDstSubstitutions(next);
+          });
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-del-sub]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const idx = Number(btn.dataset.delSub);
+            if (!Number.isFinite(idx)) return;
+            const next = dstRules.filter((_, i) => i !== idx);
+            saveDstSubstitutions(next);
+          });
         });
 
         body.querySelector("#syncSelAll")?.addEventListener("click", () => {

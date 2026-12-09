@@ -5,7 +5,8 @@ use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use rig_core::{
-    BlockPreset, GlobalEqPreset, PluginDescriptor, PluginFormat, Rig, Setlist, Storage,
+    BlockPreset, GlobalEqPreset, PluginDescriptor, PluginFormat, PluginSubstitutionRule, Rig,
+    Setlist, Storage,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -65,6 +66,8 @@ pub struct SyncManifest {
     pub global_eq_presets: Vec<String>,
     pub resources: Vec<SyncResourceMeta>,
     pub plugins: Vec<SyncPluginRef>,
+    #[serde(default)]
+    pub substitutions: Vec<PluginSubstitutionRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +108,9 @@ pub struct SyncPluginCheck {
     pub mapped_to_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapped_to_format: Option<PluginFormat>,
+    /// True when resolved via a user-defined `PluginSubstitutionRule` rather than automatic name match.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_rule: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +184,9 @@ pub struct SyncImportRequest {
     pub auto_map_plugins: bool,
     #[serde(default = "default_true")]
     pub overwrite_existing: bool,
+    /// Optional additional substitution rules merged ahead of this device's saved rules.
+    #[serde(default)]
+    pub substitutions: Vec<PluginSubstitutionRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +249,7 @@ fn normalize_plugin_key(name: &str) -> String {
 
 enum PluginResolution<'a> {
     Exact,
+    Substituted(&'a PluginDescriptor),
     Mapped(&'a PluginDescriptor),
     Missing,
 }
@@ -247,8 +257,10 @@ enum PluginResolution<'a> {
 fn resolve_plugin_in_catalog<'a>(
     uid: &str,
     name: &str,
+    format: PluginFormat,
     manufacturer: &str,
     catalog: &'a [PluginDescriptor],
+    rules: &[PluginSubstitutionRule],
 ) -> PluginResolution<'a> {
     if uid.starts_with("builtin:") || catalog.iter().any(|d| d.uid == uid) {
         return PluginResolution::Exact;
@@ -257,8 +269,25 @@ fn resolve_plugin_in_catalog<'a>(
     if want_name.is_empty() {
         return PluginResolution::Missing;
     }
+    // 1. User-defined substitution rules (prefer exact source_format match before wildcard format)
+    let rule_match = rules
+        .iter()
+        .find(|r| {
+            normalize_plugin_key(&r.source_name) == want_name && r.source_format == Some(format)
+        })
+        .or_else(|| {
+            rules.iter().find(|r| {
+                normalize_plugin_key(&r.source_name) == want_name && r.source_format.is_none()
+            })
+        });
+    if let Some(rule) = rule_match {
+        if let Some(d) = catalog.iter().find(|d| d.uid == rule.target_uid) {
+            return PluginResolution::Substituted(d);
+        }
+    }
+
     let want_mfr = normalize_plugin_key(manufacturer);
-    // Prefer exact normalized name + manufacturer match
+    // 2. Prefer exact normalized name + manufacturer match
     if !want_mfr.is_empty() {
         if let Some(d) = catalog.iter().find(|d| {
             normalize_plugin_key(&d.name) == want_name
@@ -267,7 +296,7 @@ fn resolve_plugin_in_catalog<'a>(
             return PluginResolution::Mapped(d);
         }
     }
-    // Otherwise match by normalized plugin name (e.g. AU <-> VST3 <-> LV2)
+    // 3. Otherwise match by normalized plugin name (e.g. AU <-> VST3 <-> LV2)
     if let Some(d) = catalog
         .iter()
         .find(|d| normalize_plugin_key(&d.name) == want_name)
@@ -476,6 +505,8 @@ impl RigEngine {
             })
             .collect();
 
+        let substitutions = self.config.lock().sync_plugin_substitutions.clone();
+
         SyncManifest {
             format_version: SYNC_FORMAT_VERSION,
             device_name: device_name(),
@@ -487,7 +518,44 @@ impl RigEngine {
             global_eq_presets: eq_presets,
             resources,
             plugins: plugin_refs,
+            substitutions,
         }
+    }
+
+    pub fn get_sync_substitutions(&self) -> Vec<PluginSubstitutionRule> {
+        self.config.lock().sync_plugin_substitutions.clone()
+    }
+
+    pub fn set_sync_substitutions(
+        &self,
+        rules: Vec<PluginSubstitutionRule>,
+    ) -> Result<Vec<PluginSubstitutionRule>> {
+        let catalog = self.plugin_host.catalog();
+        let mut cleaned: Vec<PluginSubstitutionRule> = Vec::new();
+        for mut r in rules {
+            r.source_name = r.source_name.trim().to_string();
+            r.target_uid = r.target_uid.trim().to_string();
+            if r.source_name.is_empty() || r.target_uid.is_empty() {
+                continue;
+            }
+            if let Some(desc) = catalog.iter().find(|d| d.uid == r.target_uid) {
+                r.target_name = desc.name.clone();
+                r.target_format = Some(desc.format);
+            }
+            let key = normalize_plugin_key(&r.source_name);
+            cleaned.retain(|existing| {
+                !(normalize_plugin_key(&existing.source_name) == key
+                    && existing.source_format == r.source_format)
+            });
+            cleaned.push(r);
+        }
+        {
+            let mut cfg = self.config.lock();
+            cfg.sync_plugin_substitutions = cleaned.clone();
+            self.storage.save_config(&cfg)?;
+        }
+        self.emit_state_changed();
+        Ok(cleaned)
     }
 
     /// Exports a portable `RigBundle` containing rigs, setlists, block presets, global EQ presets,
@@ -594,6 +662,7 @@ impl RigEngine {
             .map(|r| (r.path.clone(), r))
             .collect();
         let catalog = self.plugin_host.catalog();
+        let rules = self.config.lock().sync_plugin_substitutions.clone();
 
         let incoming_res_map: HashMap<&str, &SyncResourceMeta> = incoming
             .resources
@@ -629,7 +698,7 @@ impl RigEngine {
             let mut any_mapped = false;
             let mut any_missing = false;
             for (idx, p) in rm.plugins.iter().enumerate() {
-                match resolve_plugin_in_catalog(&p.uid, &p.name, &p.manufacturer, &catalog) {
+                match resolve_plugin_in_catalog(&p.uid, &p.name, p.format, &p.manufacturer, &catalog, &rules) {
                     PluginResolution::Exact => checks.push(SyncPluginCheck {
                         slot: idx,
                         name: p.name.clone(),
@@ -638,7 +707,21 @@ impl RigEngine {
                         mapped_to_uid: None,
                         mapped_to_name: None,
                         mapped_to_format: None,
+                        via_rule: false,
                     }),
+                    PluginResolution::Substituted(d) => {
+                        any_mapped = true;
+                        checks.push(SyncPluginCheck {
+                            slot: idx,
+                            name: p.name.clone(),
+                            format: p.format,
+                            status: "mapped".into(),
+                            mapped_to_uid: Some(d.uid.clone()),
+                            mapped_to_name: Some(d.name.clone()),
+                            mapped_to_format: Some(d.format),
+                            via_rule: true,
+                        });
+                    }
                     PluginResolution::Mapped(d) => {
                         any_mapped = true;
                         checks.push(SyncPluginCheck {
@@ -649,6 +732,7 @@ impl RigEngine {
                             mapped_to_uid: Some(d.uid.clone()),
                             mapped_to_name: Some(d.name.clone()),
                             mapped_to_format: Some(d.format),
+                            via_rule: false,
                         });
                     }
                     PluginResolution::Missing => {
@@ -661,6 +745,7 @@ impl RigEngine {
                             mapped_to_uid: None,
                             mapped_to_name: None,
                             mapped_to_format: None,
+                            via_rule: false,
                         });
                     }
                 }
@@ -701,11 +786,15 @@ impl RigEngine {
             let (compat, mapped_to) = match resolve_plugin_in_catalog(
                 &pm.plugin_uid,
                 &pm.plugin_name,
+                pm.format,
                 &pm.manufacturer,
                 &catalog,
+                &rules,
             ) {
                 PluginResolution::Exact => ("ready", None),
-                PluginResolution::Mapped(d) => ("mapped", Some(d.name.clone())),
+                PluginResolution::Substituted(d) | PluginResolution::Mapped(d) => {
+                    ("mapped", Some(d.name.clone()))
+                }
                 PluginResolution::Missing => ("partial", None),
             };
             preset_previews.push(SyncPresetPreview {
@@ -773,6 +862,8 @@ impl RigEngine {
     /// optionally auto-mapping cross-platform plugins (AU <-> VST3 <-> LV2), and updating rigs/presets/setlists.
     pub fn import_rig_bundle(&self, req: SyncImportRequest) -> Result<SyncImportResult> {
         let catalog = self.plugin_host.catalog();
+        let mut effective_rules = req.substitutions.clone();
+        effective_rules.extend(self.config.lock().sync_plugin_substitutions.clone());
         let mut resources_written = 0usize;
         let mut plugins_mapped = 0usize;
         let mut missing_plugins: Vec<String> = Vec::new();
@@ -789,8 +880,31 @@ impl RigEngine {
         }
 
         let mut map_block = |b: &mut rig_core::SlotBlock| {
-            match resolve_plugin_in_catalog(&b.plugin_uid, &b.name, &b.manufacturer, &catalog) {
+            match resolve_plugin_in_catalog(
+                &b.plugin_uid,
+                &b.name,
+                b.format,
+                &b.manufacturer,
+                &catalog,
+                &effective_rules,
+            ) {
                 PluginResolution::Exact => {}
+                PluginResolution::Substituted(d) => {
+                    if req.auto_map_plugins {
+                        let same_plugin = normalize_plugin_key(&b.name) == normalize_plugin_key(&d.name);
+                        b.plugin_uid = d.uid.clone();
+                        b.name = d.name.clone();
+                        b.manufacturer = d.manufacturer.clone();
+                        b.format = d.format;
+                        b.category = d.category;
+                        b.state_b64 = None;
+                        if !same_plugin {
+                            // Different target plugin has different parameter indices — reset cleanly to defaults
+                            b.params.clear();
+                        }
+                        plugins_mapped += 1;
+                    }
+                }
                 PluginResolution::Mapped(d) => {
                     if req.auto_map_plugins {
                         b.plugin_uid = d.uid.clone();
