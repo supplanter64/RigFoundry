@@ -915,9 +915,11 @@ impl RigEngine {
         if peer.instance_id == self.instance_id {
             return;
         }
-        self.discovered_peers
-            .lock()
-            .insert(peer.instance_id.clone(), peer);
+        let mut guard = self.discovered_peers.lock();
+        // Deduplicate by URL so restarting a peer with a fresh instance_id immediately replaces
+        // its stale entry instead of showing duplicate chips during the 20s TTL window.
+        guard.retain(|_, existing| existing.url != peer.url);
+        guard.insert(peer.instance_id.clone(), peer);
     }
 
     pub fn list_discovered_peers(&self) -> Vec<DiscoveredPeer> {
@@ -1074,17 +1076,17 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
                 return;
             }
         };
-        let init_targets = discovery_targets();
+        let mut last_targets = discovery_targets();
         tracing::info!(
             "LAN peer discovery active on UDP :{} (targets: {:?})",
             DISCOVERY_PORT,
-            init_targets
+            last_targets
         );
 
         // Send initial announce + probe right on startup
         let init_msg = engine.build_discovery_beacon_json(http_port);
         let probe = br#"{"app":"rigbuilder","kind":"probe"}"#;
-        for dst in &init_targets {
+        for dst in &last_targets {
             let _ = sock.send_to(init_msg.as_bytes(), dst).await;
             let _ = sock.send_to(probe, dst).await;
         }
@@ -1094,9 +1096,18 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    let targets = discovery_targets();
+                    let changed = targets != last_targets;
+                    if changed {
+                        tracing::info!("LAN peer discovery targets updated: {:?}", targets);
+                        last_targets = targets.clone();
+                    }
                     let msg = engine.build_discovery_beacon_json(http_port);
-                    for dst in discovery_targets() {
+                    for dst in &targets {
                         let _ = sock.send_to(msg.as_bytes(), dst).await;
+                        if changed {
+                            let _ = sock.send_to(probe, dst).await;
+                        }
                     }
                 }
                 recv = sock.recv_from(&mut buf) => {
