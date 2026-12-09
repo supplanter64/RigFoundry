@@ -20,7 +20,6 @@ const METER_TEXT_REFRESH_MS = 160;
 const PEAK_HOLD_MS = 1400;
 const PEAK_DECAY_DB_PER_SEC = 18;
 const CLIP_THRESHOLD_DB = -0.3;
-const SOFT_CLIP_GUARD_DB = -0.72; // 20 * log10(0.92)
 let lastCpuUiUpdateMs = 0;
 let lastMeterTextUpdateMs = 0;
 let lastCpuStatText = "0.0% CPU";
@@ -111,7 +110,7 @@ function resetMeterPeaks() {
   if (lastTelemetry) {
     syncMetersDom(lastTelemetry, true);
   } else {
-    for (const id of ["clipInLed", "clipOutLed", "mpInLClip", "mpInRClip", "mpOutLClip", "mpOutRClip", "ioInClip", "ioOutClip"]) {
+    for (const id of ["clipInLed", "clipOutLed", "mpInLClip", "mpInRClip", "mpOutLClip", "mpOutRClip"]) {
       document.getElementById(id)?.classList.remove("lit");
     }
   }
@@ -315,23 +314,6 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
     document.getElementById("mpOutRClip")?.classList.toggle("lit", meterState.outR.clipped);
   }
 
-  // Option 2: IN / OUT inspector panel calibrated studio meters
-  if (selected.kind === "in") {
-    paintBarAndPeak("ioInL", "ioInLPeak", inLRms, meterState.inL.holdDb);
-    paintBarAndPeak("ioInR", "ioInRPeak", inRRms, meterState.inR.holdDb);
-    document.getElementById("ioInClip")?.classList.toggle("lit", meterState.in.clipped);
-    const badge = document.getElementById("ioInGateBadge");
-    if (badge) {
-      const gateEnabled = state?.rig.input.gate_enabled ?? true;
-      badge.textContent = !gateEnabled ? "GATE OFF" : t.gate_open ? "GATE OPEN" : "GATE CLOSED";
-      badge.className = `io-status-pill ${!gateEnabled ? "off" : t.gate_open ? "open" : "closed"}`;
-    }
-  } else if (selected.kind === "out") {
-    paintBarAndPeak("ioOutL", "ioOutLPeak", outLRms, meterState.outL.holdDb);
-    paintBarAndPeak("ioOutR", "ioOutRPeak", outRRms, meterState.outR.holdDb);
-    document.getElementById("ioOutClip")?.classList.toggle("lit", meterState.out.clipped);
-  }
-
   // Throttled numeric dB text (~160 ms) to keep numbers legible and jitter-free
   if (forceText || now - lastMeterTextUpdateMs >= METER_TEXT_REFRESH_MS) {
     lastMeterTextUpdateMs = now;
@@ -385,30 +367,7 @@ function syncMetersDom(t: TelemetryFrame, forceText = false) {
       }
     }
 
-    if (selected.kind === "in") {
-      const setTxt = (id: string, txt: string) => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = txt;
-      };
-      setTxt("ioInLDb", formatDbShort(meterState.inL.holdDb));
-      setTxt("ioInRDb", formatDbShort(meterState.inR.holdDb));
-      setTxt("ioInPeakDb", `${formatDbShort(meterState.in.holdDb)} dB`);
-      setTxt("ioInMaxDb", `${formatDbShort(meterState.in.maxDb)} dB`);
-    } else if (selected.kind === "out") {
-      const setTxt = (id: string, txt: string) => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = txt;
-      };
-      setTxt("ioOutLDb", formatDbShort(meterState.outL.holdDb));
-      setTxt("ioOutRDb", formatDbShort(meterState.outR.holdDb));
-      setTxt("ioOutPeakDb", `${formatDbShort(meterState.out.holdDb)} dB`);
-      setTxt("ioOutMaxDb", `${formatDbShort(meterState.out.maxDb)} dB`);
-      const hrEl = document.getElementById("ioOutHeadroom");
-      if (hrEl) {
-        hrEl.textContent = headroomDb === null ? "Headroom —" : `Headroom ${headroomDb.toFixed(1)} dB`;
-        hrEl.className = `io-status-pill ${headroomClass}`;
-      }
-    } else if (selected.kind === "slot" && slotMeter) {
+    if (selected.kind === "slot" && slotMeter) {
       const sInEl = document.getElementById("slotMeterInDb");
       if (sInEl) {
         sInEl.textContent = formatDbShort(meterState.slotIn.holdDb);
@@ -1160,8 +1119,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
   if (selected.kind === "in") {
     const inp = { ...rig.input };
-    const gatePct = dbToMeterPct(inp.gate_threshold_db);
-    const gateOutOfRange = inp.gate_threshold_db < -60;
     el.innerHTML = `
       <div class="ed-head">
         <div class="ed-title">
@@ -1173,44 +1130,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <button type="button" class="btn on-btn ${inp.gate_enabled ? "is-on" : "is-off"}" id="inGateBtn">Gate: ${inp.gate_enabled ? "ON" : "OFF"}</button>
         </div>
       </div>
-      ${
-        isMetersEnabled()
-          ? `<div class="io-meter-card">
-        <div class="io-meter-top">
-          <div class="io-meter-title">
-            <span class="label-xs">Input Level &amp; Gate Threshold</span>
-            <span class="io-status-pill ${inp.gate_enabled ? "closed" : "off"}" id="ioInGateBadge">${inp.gate_enabled ? "GATE CLOSED" : "GATE OFF"}</span>
-            <span class="io-marker-legend ${inp.gate_enabled ? "" : "dim"}" id="ioGateThreshLabel"><span class="legend-swatch amber"></span>Thresh ${inp.gate_threshold_db.toFixed(0)} dB</span>
-          </div>
-          <div class="io-meter-readouts">
-            <span class="io-readout">Peak <strong id="ioInPeakDb">-∞ dB</strong></span>
-            <span class="io-readout">Max <strong id="ioInMaxDb">-∞ dB</strong></span>
-            <button type="button" class="io-clip-pill" id="ioInClip" title="Input clip latched (click to clear)">CLIP</button>
-            <button type="button" class="btn" id="ioInResetBtn" style="padding:2px 8px;font-size:11px">Reset</button>
-          </div>
-        </div>
-        <div class="cal-meter-row lg">
-          <span class="cal-ch">L</span>
-          <span class="cal-track lg">
-            <span class="cal-fill" id="ioInL"></span>
-            <span class="cal-peak" id="ioInLPeak"></span>
-            <span class="cal-marker gate ${inp.gate_enabled ? "" : "dim"} ${gateOutOfRange ? "clamped" : ""}" id="ioGateMarkerL" style="left:${gatePct.toFixed(1)}%" title="Noise Gate Threshold"></span>
-          </span>
-          <span class="cal-db" id="ioInLDb">-∞</span>
-        </div>
-        <div class="cal-meter-row lg">
-          <span class="cal-ch">R</span>
-          <span class="cal-track lg">
-            <span class="cal-fill" id="ioInR"></span>
-            <span class="cal-peak" id="ioInRPeak"></span>
-            <span class="cal-marker gate ${inp.gate_enabled ? "" : "dim"} ${gateOutOfRange ? "clamped" : ""}" id="ioGateMarkerR" style="left:${gatePct.toFixed(1)}%" title="Noise Gate Threshold"></span>
-          </span>
-          <span class="cal-db" id="ioInRDb">-∞</span>
-        </div>
-        ${renderCalRulerHtml()}
-      </div>`
-          : ""
-      }
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="inKnobs"></div>
     `;
     const grid = el.querySelector("#inKnobs") as HTMLElement;
@@ -1231,23 +1150,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       formatValue: (n) => `${(-90 + n * 80).toFixed(0)} dB`,
       parseValue: parseLinear(-90, -10),
       mode,
-      onChange: (n) => {
-        inp.gate_threshold_db = -90 + n * 80;
-        const pct = dbToMeterPct(inp.gate_threshold_db).toFixed(1);
-        const clamped = inp.gate_threshold_db < -60;
-        for (const id of ["ioGateMarkerL", "ioGateMarkerR"]) {
-          const m = document.getElementById(id);
-          if (m) {
-            m.style.left = `${pct}%`;
-            m.classList.toggle("clamped", clamped);
-          }
-        }
-        const lbl = document.getElementById("ioGateThreshLabel");
-        if (lbl) {
-          lbl.innerHTML = `<span class="legend-swatch amber"></span>Thresh ${inp.gate_threshold_db.toFixed(0)} dB`;
-        }
-        push();
-      },
+      onChange: (n) => { inp.gate_threshold_db = -90 + n * 80; push(); },
     }));
     grid.appendChild(createKnobControl({
       label: "Gate Release",
@@ -1266,8 +1169,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       inp.gate_enabled = !inp.gate_enabled;
       apiPost("/api/io/input", inp);
     });
-    el.querySelector("#ioInClip")?.addEventListener("click", () => resetMeterPeaks());
-    el.querySelector("#ioInResetBtn")?.addEventListener("click", () => resetMeterPeaks());
     return;
   }
 
@@ -1332,7 +1233,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
   if (selected.kind === "out") {
     const out = { ...rig.output };
-    const clipGuardPct = dbToMeterPct(SOFT_CLIP_GUARD_DB).toFixed(1);
     el.innerHTML = `
       <div class="ed-head">
         <div class="ed-title">
@@ -1344,44 +1244,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           <button type="button" class="btn ${out.limiter_enabled ? "primary" : ""}" id="outLimBtn">Soft Clip Guard: ${out.limiter_enabled ? "ON" : "OFF"}</button>
         </div>
       </div>
-      ${
-        isMetersEnabled()
-          ? `<div class="io-meter-card">
-        <div class="io-meter-top">
-          <div class="io-meter-title">
-            <span class="label-xs">Output Level &amp; Clip Guard</span>
-            <span class="io-status-pill" id="ioOutHeadroom">Headroom —</span>
-            <span class="io-marker-legend ${out.limiter_enabled ? "" : "dim"}"><span class="legend-swatch teal"></span>Soft Clip -0.7 dB ${out.limiter_enabled ? "" : "(OFF)"}</span>
-          </div>
-          <div class="io-meter-readouts">
-            <span class="io-readout">Peak <strong id="ioOutPeakDb">-∞ dB</strong></span>
-            <span class="io-readout">Max <strong id="ioOutMaxDb">-∞ dB</strong></span>
-            <button type="button" class="io-clip-pill" id="ioOutClip" title="Output clip latched (click to clear)">CLIP</button>
-            <button type="button" class="btn" id="ioOutResetBtn" style="padding:2px 8px;font-size:11px">Reset</button>
-          </div>
-        </div>
-        <div class="cal-meter-row lg">
-          <span class="cal-ch">L</span>
-          <span class="cal-track lg">
-            <span class="cal-fill" id="ioOutL"></span>
-            <span class="cal-peak" id="ioOutLPeak"></span>
-            <span class="cal-marker limiter ${out.limiter_enabled ? "active" : "dim"}" style="left:${clipGuardPct}%" title="Soft Clip Guard Knee (-0.7 dBFS)"></span>
-          </span>
-          <span class="cal-db" id="ioOutLDb">-∞</span>
-        </div>
-        <div class="cal-meter-row lg">
-          <span class="cal-ch">R</span>
-          <span class="cal-track lg">
-            <span class="cal-fill" id="ioOutR"></span>
-            <span class="cal-peak" id="ioOutRPeak"></span>
-            <span class="cal-marker limiter ${out.limiter_enabled ? "active" : "dim"}" style="left:${clipGuardPct}%" title="Soft Clip Guard Knee (-0.7 dBFS)"></span>
-          </span>
-          <span class="cal-db" id="ioOutRDb">-∞</span>
-        </div>
-        ${renderCalRulerHtml()}
-      </div>`
-          : ""
-      }
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="outKnobs"></div>
     `;
     const grid = el.querySelector("#outKnobs") as HTMLElement;
@@ -1411,8 +1273,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       out.limiter_enabled = !out.limiter_enabled;
       apiPost("/api/io/output", out);
     });
-    el.querySelector("#ioOutClip")?.addEventListener("click", () => resetMeterPeaks());
-    el.querySelector("#ioOutResetBtn")?.addEventListener("click", () => resetMeterPeaks());
     return;
   }
 
