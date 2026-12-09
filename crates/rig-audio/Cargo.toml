@@ -15,3 +15,6 @@ parking_lot.workspace = true
 rtrb.workspace = true
 serde.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9"

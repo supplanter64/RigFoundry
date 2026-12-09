@@ -62,6 +62,36 @@ pub struct AudioEngineHandle {
 }
 
 impl AudioEngineHandle {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_with(
+        cmd_tx: Producer<DspCommand>,
+        telemetry: Arc<SharedTelemetry>,
+        sample_rate: u32,
+        buffer_size: u32,
+        running: bool,
+        di_rec_cons: (Consumer<f32>, Consumer<f32>),
+    ) -> Self {
+        Self {
+            cmd_tx: Mutex::new(cmd_tx),
+            telemetry,
+            sample_rate: AtomicU32::new(sample_rate),
+            buffer_size: AtomicU32::new(buffer_size),
+            running: AtomicBool::new(running),
+            faulted: AtomicBool::new(false),
+            test_tone: AtomicBool::new(false),
+            test_style: AtomicU8::new(TestGuitarStyle::Rock.to_u8()),
+            custom_wav: Mutex::new(None),
+            custom_wav_gen: AtomicU64::new(0),
+            di_recording: AtomicBool::new(false),
+            di_rec_cons: Mutex::new(di_rec_cons),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_stopped(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+
     pub fn send(&self, cmd: DspCommand) {
         let mut tx = self.cmd_tx.lock();
         if tx.push(cmd).is_err() {
@@ -162,16 +192,24 @@ impl AudioEngineHandle {
     }
 }
 
-/// Owns active CoreAudio/cpal input & output streams on a dedicated OS thread (keeps AudioEngine Send + Sync).
+/// Owns active CoreAudio/cpal/Direct-ALSA streams on a dedicated OS thread (keeps AudioEngine Send + Sync).
 pub struct AudioEngine {
     stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
     pub handle: Arc<AudioEngineHandle>,
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::Release);
+        }
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
         }
     }
 }
@@ -182,13 +220,16 @@ impl AudioEngine {
 
         #[cfg(target_os = "linux")]
         {
-            // Enumerate ALSA PCM hints first and filter by name BEFORE opening/probing any
-            // device via `default_input_config()` / `default_output_config()`. Calling
-            // `host.input_devices()` / `output_devices()` probes every virtual ALSA alias
-            // (`jack`, `oss`, `dmix`, `dsnoop`, `surround*`, `hdmi`, etc.) and can contend
-            // with active PipeWire USB audio streams on Linux xHCI controllers.
-            let mut inputs: Vec<AudioDeviceInfo> = Vec::new();
-            let mut outputs: Vec<AudioDeviceInfo> = Vec::new();
+            // 1. Enumerate Direct-ALSA hardware devices cleanly from `/proc/asound` (zero probing!).
+            //    These use RigBuilder's single-thread synchronous full-duplex ALSA backend (2x128 = 5.3 ms)
+            //    bypassing PipeWire's ALSA compatibility shim for PiPedal-grade zero-glitch stability.
+            let (mut inputs, mut outputs) = crate::alsa_duplex::enumerate_direct_alsa_devices();
+            let has_direct_in = !inputs.is_empty();
+            let has_direct_out = !outputs.is_empty();
+
+            // 2. Also offer PipeWire / default shared-audio options as fallback via cpal.
+            let mut cpal_inputs: Vec<AudioDeviceInfo> = Vec::new();
+            let mut cpal_outputs: Vec<AudioDeviceInfo> = Vec::new();
             if let Ok(devs) = host.devices() {
                 for dev in devs {
                     let Ok(name) = dev.name() else { continue };
@@ -197,16 +238,16 @@ impl AudioEngine {
                     }
                     let is_def = name == "pipewire" || name == "default";
                     if let Ok(cfg) = dev.default_input_config() {
-                        inputs.push(AudioDeviceInfo {
-                            is_default: is_def,
+                        cpal_inputs.push(AudioDeviceInfo {
+                            is_default: is_def && !has_direct_in,
                             name: name.clone(),
                             channels: cfg.channels(),
                             supported_sample_rates: vec![44100, 48000, 88200, 96000],
                         });
                     }
                     if let Ok(cfg) = dev.default_output_config() {
-                        outputs.push(AudioDeviceInfo {
-                            is_default: is_def,
+                        cpal_outputs.push(AudioDeviceInfo {
+                            is_default: is_def && !has_direct_out,
                             name,
                             channels: cfg.channels(),
                             supported_sample_rates: vec![44100, 48000, 88200, 96000],
@@ -214,8 +255,10 @@ impl AudioEngine {
                     }
                 }
             }
-            filter_and_sort_linux_devices(&mut inputs);
-            filter_and_sort_linux_devices(&mut outputs);
+            filter_and_sort_linux_devices(&mut cpal_inputs);
+            filter_and_sort_linux_devices(&mut cpal_outputs);
+            inputs.extend(cpal_inputs);
+            outputs.extend(cpal_outputs);
             return AudioDevices { inputs, outputs };
         }
 
@@ -269,6 +312,26 @@ impl AudioEngine {
             return Ok(Self::dummy_with_config(cfg.sample_rate, cfg.buffer_size));
         }
 
+        // On Linux, route `Direct ALSA: ... [hw:...]` (or raw `hw:...`) through the native
+        // single-thread synchronous full-duplex ALSA backend (bypassing PipeWire & cpal).
+        #[cfg(target_os = "linux")]
+        if let Some(out_name) = cfg.output_device.as_deref() {
+            if let Some((out_pcm, out_card_idx)) = crate::alsa_duplex::extract_direct_alsa_pcm(out_name) {
+                let in_pcm_opt = cfg
+                    .input_device
+                    .as_deref()
+                    .and_then(crate::alsa_duplex::extract_direct_alsa_pcm);
+                let (handle, stop_flag, join_handle) =
+                    crate::alsa_duplex::start_alsa_duplex(cfg, out_pcm, out_card_idx, in_pcm_opt)?;
+                return Ok(Self {
+                    stop_tx: None,
+                    stop_flag: Some(stop_flag),
+                    join_handle: Some(join_handle),
+                    handle,
+                });
+            }
+        }
+
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<Arc<AudioEngineHandle>>>();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
 
@@ -316,6 +379,8 @@ impl AudioEngine {
 
         Ok(Self {
             stop_tx: Some(stop_tx),
+            stop_flag: None,
+            join_handle: None,
             handle,
         })
     }
@@ -345,6 +410,8 @@ impl AudioEngine {
         });
         Self {
             stop_tx: None,
+            stop_flag: None,
+            join_handle: None,
             handle,
         }
     }
@@ -564,6 +631,7 @@ impl OutputCallbackState {
     fn ensure_rt_promoted(&mut self) {
         if !self.rt_promoted {
             self.rt_promoted = true;
+            lock_audio_memory();
             promote_audio_thread_rt("output", 75);
         }
     }
@@ -957,7 +1025,26 @@ fn make_stream_error_handler(
 }
 
 #[cfg(target_os = "linux")]
-fn demote_audio_thread_normal() {
+pub(crate) fn lock_audio_memory() {
+    // MCL_CURRENT (1) | MCL_FUTURE (2) prevents Linux page faults on the RT audio thread.
+    const MCL_CURRENT: std::ffi::c_int = 1;
+    const MCL_FUTURE: std::ffi::c_int = 2;
+    extern "C" {
+        fn mlockall(flags: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let rc = unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) };
+    if rc == 0 {
+        info!("Locked process memory into RAM (mlockall MCL_CURRENT|MCL_FUTURE)");
+    } else {
+        warn!("mlockall failed (rc={}); check LimitMEMLOCK / ulimit -l for glitch-free RT audio", rc);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lock_audio_memory() {}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn demote_audio_thread_normal() {
     #[repr(C)]
     struct SchedParam {
         sched_priority: std::ffi::c_int,
@@ -978,10 +1065,11 @@ fn demote_audio_thread_normal() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn demote_audio_thread_normal() {}
+#[allow(dead_code)]
+pub(crate) fn demote_audio_thread_normal() {}
 
 #[cfg(target_os = "linux")]
-fn promote_audio_thread_rt(role: &str, priority: i32) {
+pub(crate) fn promote_audio_thread_rt(role: &str, priority: i32) {
     #[repr(C)]
     struct SchedParam {
         sched_priority: std::ffi::c_int,
@@ -1013,18 +1101,16 @@ fn promote_audio_thread_rt(role: &str, priority: i32) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn promote_audio_thread_rt(_role: &str, _priority: i32) {}
+pub(crate) fn promote_audio_thread_rt(_role: &str, _priority: i32) {}
 
 #[cfg(target_os = "linux")]
 fn linux_device_priority(name: &str) -> Option<u8> {
+    // Direct ALSA hardware devices are enumerated cleanly via `alsa_duplex::enumerate_direct_alsa_devices()`.
+    // Here we only keep shared-audio fallback entries (`pipewire`, `default`, `pulse`) from cpal.
     if name == "pipewire" {
         Some(0)
-    } else if name.starts_with("hw:") {
-        Some(1)
-    } else if name.starts_with("plughw:") {
-        Some(2)
     } else if name == "default" || name == "pulse" {
-        Some(3)
+        Some(1)
     } else {
         None
     }

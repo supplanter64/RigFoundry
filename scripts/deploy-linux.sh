@@ -144,6 +144,7 @@ RestartForceExitStatus=42
 RestartSec=1
 LimitRTPRIO=95
 LimitMEMLOCK=infinity
+Nice=-9
 
 [Install]
 WantedBy=default.target

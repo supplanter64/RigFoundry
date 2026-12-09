@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod alsa_duplex;
 pub mod audio;
 pub mod midi;
 pub mod test_guitar;
