@@ -789,6 +789,100 @@ fn default_midi_pc_mode() -> String {
     "setlist".into()
 }
 
+fn default_ui_mode() -> String {
+    "advanced".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Configurable visibility profile for Simple or Advanced UI mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiVisibilityConfig {
+    /// Collapse configuration buttons (Audio, MIDI, EQ, Tempo, LAN, Controls, Theme, Save As) into a single Menu dropdown.
+    #[serde(default)]
+    pub compact_top_menu: bool,
+    /// Show secondary labels/badges on signal chain plugin slots (format, quality, FS badge, hint, Trim Empty).
+    #[serde(default = "default_true")]
+    pub show_slot_badges: bool,
+    /// Show the DI Loop audition/record strip in the signal chain toolbar.
+    #[serde(default = "default_true")]
+    pub show_di_loop: bool,
+    /// Show level meters (toolbar meters, per-slot IN/OUT meter + Unity Match, IN/OUT meter cards).
+    #[serde(default = "default_true")]
+    pub show_meters: bool,
+    /// Show the live CPU usage pill & per-slot profiler.
+    #[serde(default = "default_true")]
+    pub show_cpu: bool,
+    /// Show Preset controls (factory preset dropdown & ★ Presets button) in the block editor.
+    #[serde(default = "default_true")]
+    pub show_editor_presets: bool,
+    /// Show slot navigation & management buttons (<, >, + Before, + After, Clear, Remove Slot) in the block editor.
+    #[serde(default = "default_true")]
+    pub show_editor_slot_nav: bool,
+    /// Show Map Knobs / Reset Names buttons in the block editor.
+    #[serde(default = "default_true")]
+    pub show_map_knobs: bool,
+    /// Show the Slot EQ & Mix Strip section in the block editor.
+    #[serde(default = "default_true")]
+    pub show_slot_strip: bool,
+}
+
+impl UiVisibilityConfig {
+    pub fn advanced_default() -> Self {
+        Self {
+            compact_top_menu: false,
+            show_slot_badges: true,
+            show_di_loop: true,
+            show_meters: true,
+            show_cpu: true,
+            show_editor_presets: true,
+            show_editor_slot_nav: true,
+            show_map_knobs: true,
+            show_slot_strip: true,
+        }
+    }
+
+    pub fn simple_default() -> Self {
+        Self {
+            compact_top_menu: true,
+            show_slot_badges: false,
+            show_di_loop: false,
+            show_meters: false,
+            show_cpu: false,
+            show_editor_presets: false,
+            show_editor_slot_nav: false,
+            show_map_knobs: false,
+            show_slot_strip: false,
+        }
+    }
+}
+
+impl Default for UiVisibilityConfig {
+    fn default() -> Self {
+        Self::advanced_default()
+    }
+}
+
+/// Separate persisted UI visibility profiles for Advanced and Simple modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiProfilesConfig {
+    #[serde(default = "UiVisibilityConfig::advanced_default")]
+    pub advanced: UiVisibilityConfig,
+    #[serde(default = "UiVisibilityConfig::simple_default")]
+    pub simple: UiVisibilityConfig,
+}
+
+impl Default for UiProfilesConfig {
+    fn default() -> Self {
+        Self {
+            advanced: UiVisibilityConfig::advanced_default(),
+            simple: UiVisibilityConfig::simple_default(),
+        }
+    }
+}
+
 /// Persistent application settings (`config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -846,6 +940,22 @@ pub struct AppConfig {
     /// Disable to eliminate all metering DSP & WebView repaint overhead on low-power machines.
     #[serde(default = "default_meters_enabled")]
     pub meters_enabled: bool,
+    /// Active UI mode: "advanced" (full studio interface) or "simple" (streamlined pedalboard).
+    #[serde(default = "default_ui_mode")]
+    pub ui_mode: String,
+    /// Independent visibility configurations for the Advanced and Simple UI modes.
+    #[serde(default)]
+    pub ui_profiles: UiProfilesConfig,
+}
+
+impl AppConfig {
+    pub fn active_ui_visibility(&self) -> &UiVisibilityConfig {
+        if self.ui_mode == "simple" {
+            &self.ui_profiles.simple
+        } else {
+            &self.ui_profiles.advanced
+        }
+    }
 }
 
 fn default_meters_enabled() -> bool {
@@ -886,6 +996,8 @@ impl Default for AppConfig {
             favorite_captures: Vec::new(),
             recent_captures: Vec::new(),
             meters_enabled: true,
+            ui_mode: default_ui_mode(),
+            ui_profiles: UiProfilesConfig::default(),
         }
     }
 }

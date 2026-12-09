@@ -243,6 +243,25 @@ export interface MidiBinding {
   target: Record<string, unknown>;
 }
 
+export type UiMode = "advanced" | "simple";
+
+export interface UiVisibilityConfig {
+  compact_top_menu: boolean;
+  show_slot_badges: boolean;
+  show_di_loop: boolean;
+  show_meters: boolean;
+  show_cpu: boolean;
+  show_editor_presets: boolean;
+  show_editor_slot_nav: boolean;
+  show_map_knobs: boolean;
+  show_slot_strip: boolean;
+}
+
+export interface UiProfilesConfig {
+  advanced: UiVisibilityConfig;
+  simple: UiVisibilityConfig;
+}
+
 export interface AppConfig {
   input_device: string | null;
   output_device: string | null;
@@ -271,6 +290,8 @@ export interface AppConfig {
   favorite_captures?: string[];
   recent_captures?: string[];
   meters_enabled?: boolean;
+  ui_mode?: UiMode | string;
+  ui_profiles?: UiProfilesConfig;
 }
 
 export interface LanInfoDto {

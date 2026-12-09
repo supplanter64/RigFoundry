@@ -969,6 +969,48 @@ fn test_block_presets_save_apply_rename_delete_and_persist() {
 }
 
 #[test]
+fn test_ui_mode_and_profiles_persist_and_sync_meters() {
+    let tmp = std::env::temp_dir().join(format!("rigbuilder_uimode_{}", uuid::Uuid::new_v4()));
+    let storage = Storage::new(tmp.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // Defaults: advanced mode with full controls & meters active
+    let st0 = engine.full_state();
+    assert_eq!(st0.config.ui_mode, "advanced");
+    assert!(!st0.config.ui_profiles.advanced.compact_top_menu);
+    assert!(st0.config.ui_profiles.advanced.show_slot_strip);
+    assert!(st0.config.ui_profiles.simple.compact_top_menu);
+    assert!(!st0.config.ui_profiles.simple.show_slot_strip);
+    assert!(!st0.config.ui_profiles.simple.show_meters);
+    assert!(engine.is_fast_telemetry_needed());
+
+    // Invalid mode rejected
+    assert!(engine.set_ui_config(Some("invalid".into()), None).is_err());
+
+    // Switch to simple mode -> meters DSP telemetry automatically paused
+    engine.set_ui_config(Some("simple".into()), None).unwrap();
+    assert_eq!(engine.full_state().config.ui_mode, "simple");
+    assert!(!engine.is_fast_telemetry_needed());
+
+    // Customize simple profile to re-enable meters & keep strip hidden -> persists across reload
+    let mut profiles = engine.full_state().config.ui_profiles;
+    profiles.simple.show_meters = true;
+    engine.set_ui_config(None, Some(profiles)).unwrap();
+    assert!(engine.is_fast_telemetry_needed());
+
+    drop(engine);
+    let storage2 = Storage::new(tmp.clone()).unwrap();
+    let engine2 = RigEngine::new(storage2).unwrap();
+    let st2 = engine2.full_state();
+    assert_eq!(st2.config.ui_mode, "simple");
+    assert!(st2.config.ui_profiles.simple.show_meters);
+    assert!(!st2.config.ui_profiles.simple.show_slot_strip);
+    assert!(engine2.is_fast_telemetry_needed());
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

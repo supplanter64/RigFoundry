@@ -51,12 +51,18 @@ export function isSlotInsideSplit(rig: Rig, slotIdx: number): boolean {
   return false;
 }
 
+export interface ChainRenderOptions {
+  showSlotBadges?: boolean;
+}
+
 export function renderSignalChain(
   container: HTMLElement,
   rig: Rig,
   selected: ChainSelection,
   cb: ChainCallbacks,
+  options?: ChainRenderOptions,
 ) {
+  const showSlotBadges = options?.showSlotBadges !== false;
   const slots = rig.slots;
   const hasAnySplit = slots.some((b) => b?.plugin_uid === "builtin:split");
   const colPitch = 94;
@@ -439,10 +445,10 @@ export function renderSignalChain(
       <div class="sq${mixMiniHtml ? " has-mix-mini" : ""}">
         ${blockGlyphSvg(block.plugin_uid, block.category)}
         ${mixMiniHtml}
-        <span class="fmt-badge ${block.format}">${fmtLabel}</span>
-        ${qualBadgeHtml}
+        ${showSlotBadges ? `<span class="fmt-badge ${block.format}">${fmtLabel}</span>` : ""}
+        ${showSlotBadges ? qualBadgeHtml : ""}
         <button type="button" class="pwr-led ${block.enabled ? "on" : "off"}" data-pwr title="${block.enabled ? "Click to bypass" : "Click to enable"}"></button>
-        ${badges ? `<span class="fs-badge">${badges.join(" ")}</span>` : ""}
+        ${showSlotBadges && badges ? `<span class="fs-badge">${badges.join(" ")}</span>` : ""}
       </div>
       <div class="b-name">${escapeHtml(block.name)}</div>
     `;

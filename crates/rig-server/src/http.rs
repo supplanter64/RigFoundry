@@ -11,6 +11,7 @@ use rig_audio::{AudioStreamConfig, TestGuitarStyle};
 use rig_core::{
     ExpressionPedalAssignment, FootswitchAssignment, GlobalEqConfig, InputConfig, MidiTarget,
     MidiTrigger, MixConfig, OutputConfig, Rig, RoutingTopology, Setlist, SlotStrip,
+    UiProfilesConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -132,6 +133,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/midi/binding/delete", post(delete_midi_binding))
         .route("/api/config/theme", post(set_theme))
         .route("/api/config/meters", post(set_meters_enabled))
+        .route("/api/config/ui", post(set_ui_config))
         .route("/ws", get(ws_handler))
         .with_state(engine);
 
@@ -1097,6 +1099,19 @@ struct MetersReq { enabled: bool }
 
 async fn set_meters_enabled(State(eng): State<Arc<RigEngine>>, Json(req): Json<MetersReq>) -> ApiResult {
     eng.set_meters_enabled(req.enabled);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct UiConfigReq {
+    #[serde(default)]
+    ui_mode: Option<String>,
+    #[serde(default)]
+    ui_profiles: Option<UiProfilesConfig>,
+}
+
+async fn set_ui_config(State(eng): State<Arc<RigEngine>>, Json(req): Json<UiConfigReq>) -> ApiResult {
+    eng.set_ui_config(req.ui_mode, req.ui_profiles)?;
     Ok(Json(json!({ "ok": true })))
 }
 

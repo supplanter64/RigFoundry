@@ -23,6 +23,7 @@ import {
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { escapeHtml, parseNumberToken } from "./knobs";
 import type {
+  AppConfig,
   BlockPresetSummary,
   ExpressionPedalAssignment,
   FootswitchAssignment,
@@ -36,6 +37,9 @@ import type {
   PluginFormat,
   SceneSlotState,
   SlotBlock,
+  UiMode,
+  UiProfilesConfig,
+  UiVisibilityConfig,
 } from "./types";
 
 function beginModalRender(body: HTMLElement): () => void {
@@ -3871,5 +3875,196 @@ export function openBlockPresetsModal(opts: {
     },
     true,
     "rigbuilder.modalSize.blockPresets",
+  );
+}
+
+export const DEFAULT_ADVANCED_UI: UiVisibilityConfig = {
+  compact_top_menu: false,
+  show_slot_badges: true,
+  show_di_loop: true,
+  show_meters: true,
+  show_cpu: true,
+  show_editor_presets: true,
+  show_editor_slot_nav: true,
+  show_map_knobs: true,
+  show_slot_strip: true,
+};
+
+export const DEFAULT_SIMPLE_UI: UiVisibilityConfig = {
+  compact_top_menu: true,
+  show_slot_badges: false,
+  show_di_loop: false,
+  show_meters: false,
+  show_cpu: false,
+  show_editor_presets: false,
+  show_editor_slot_nav: false,
+  show_map_knobs: false,
+  show_slot_strip: false,
+};
+
+export function resolveUiProfiles(cfg?: AppConfig): UiProfilesConfig {
+  return {
+    advanced: { ...DEFAULT_ADVANCED_UI, ...(cfg?.ui_profiles?.advanced || {}) },
+    simple: { ...DEFAULT_SIMPLE_UI, ...(cfg?.ui_profiles?.simple || {}) },
+  };
+}
+
+export function getActiveUiMode(cfg?: AppConfig): UiMode {
+  return cfg?.ui_mode === "simple" ? "simple" : "advanced";
+}
+
+export function getActiveUiVisibility(cfg?: AppConfig): UiVisibilityConfig {
+  const profiles = resolveUiProfiles(cfg);
+  return getActiveUiMode(cfg) === "simple" ? profiles.simple : profiles.advanced;
+}
+
+const UI_VISIBILITY_ITEMS: { key: keyof UiVisibilityConfig; label: string; desc: string }[] = [
+  {
+    key: "compact_top_menu",
+    label: "Compact Configuration Menu",
+    desc: "Group Audio, MIDI, EQ, Tempo, LAN, Controls, Theme, and Save As under one ⚙ Menu button",
+  },
+  {
+    key: "show_slot_badges",
+    label: "Plugin Slot Badges & Chain Hints",
+    desc: "Show DSP/AU/VST3 format pills, quality tags, FS badges, drag hint, and Trim Empty button",
+  },
+  {
+    key: "show_di_loop",
+    label: "DI Loop Player & Recorder",
+    desc: "Show dry guitar DI loop audition & recording controls above the signal chain",
+  },
+  {
+    key: "show_meters",
+    label: "Level Meters & Unity Match",
+    desc: "Show toolbar IN/OUT meters, stereo popover, IN/OUT meter cards, and per-slot Unity Match",
+  },
+  {
+    key: "show_cpu",
+    label: "CPU Usage & Slot Profiler",
+    desc: "Show live DSP CPU percentage and per-slot CPU profiler dropdown",
+  },
+  {
+    key: "show_editor_presets",
+    label: "Block Editor Preset Controls",
+    desc: "Show factory Preset selector and ★ Presets buttons inside the block editor",
+  },
+  {
+    key: "show_editor_slot_nav",
+    label: "Block Editor Slot Buttons",
+    desc: "Show ‹, ›, + Before, + After, Clear, and Remove Slot buttons (still available on right-click / hold)",
+  },
+  {
+    key: "show_map_knobs",
+    label: "Map Knobs & Custom Labels",
+    desc: "Show Map Knobs… and Reset Names buttons in the block parameter bar",
+  },
+  {
+    key: "show_slot_strip",
+    label: "Slot EQ & Mix Strip",
+    desc: "Show per-slot Wet/Dry Mix, Level, Phase, and 3-band EQ strip below plugin parameters",
+  },
+];
+
+export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
+  let activeMode: UiMode = getActiveUiMode(s.config);
+  let editingProfile: UiMode = activeMode;
+  const profiles: UiProfilesConfig = resolveUiProfiles(s.config);
+
+  openModalShell(
+    "UI Mode & Layout Profiles",
+    (body, close) => {
+      const render = () => {
+        const restoreScroll = beginModalRender(body);
+        const cur = profiles[editingProfile];
+        body.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:14px">
+            <div class="ui-prof-head">
+              <div>
+                <div class="label-xs" style="margin-bottom:4px">Active Interface Mode</div>
+                <div style="font-size:12px;color:var(--muted)">Switch anytime with zero changes to your rigs or audio routing.</div>
+              </div>
+              <div class="seg" id="uiModeSeg">
+                <button type="button" data-mode="simple" class="${activeMode === "simple" ? "active" : ""}">Simple UI</button>
+                <button type="button" data-mode="advanced" class="${activeMode === "advanced" ? "active" : ""}">Advanced UI</button>
+              </div>
+            </div>
+
+            <div class="ui-prof-tabs">
+              <span class="label-xs">Customize Profile:</span>
+              <div class="seg" id="uiEditSeg">
+                <button type="button" data-edit="simple" class="${editingProfile === "simple" ? "active" : ""}">Simple Defaults</button>
+                <button type="button" data-edit="advanced" class="${editingProfile === "advanced" ? "active" : ""}">Advanced Defaults</button>
+              </div>
+              <span style="flex:1"></span>
+              <button type="button" class="btn" id="uiResetProfileBtn" style="font-size:12px;padding:4px 9px">Reset ${editingProfile === "simple" ? "Simple" : "Advanced"} Defaults</button>
+            </div>
+
+            <div class="ui-prof-list">
+              ${UI_VISIBILITY_ITEMS.map(
+                (item) => `
+                  <label class="ui-prof-item">
+                    <input type="checkbox" data-vis="${item.key}" ${cur[item.key] ? "checked" : ""} />
+                    <span class="ui-prof-text">
+                      <strong>${escapeHtml(item.label)}</strong>
+                      <span>${escapeHtml(item.desc)}</span>
+                    </span>
+                  </label>
+                `,
+              ).join("")}
+            </div>
+
+            <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:4px;border-top:1px solid var(--line)">
+              <button type="button" class="btn" data-cancel>Cancel</button>
+              <button type="button" class="btn primary" id="uiSaveBtn">Save &amp; Apply</button>
+            </div>
+          </div>
+        `;
+
+        body.querySelectorAll<HTMLButtonElement>("#uiModeSeg [data-mode]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const m: UiMode = btn.dataset.mode === "simple" ? "simple" : "advanced";
+            activeMode = m;
+            editingProfile = m;
+            render();
+          });
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("#uiEditSeg [data-edit]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            editingProfile = btn.dataset.edit === "simple" ? "simple" : "advanced";
+            render();
+          });
+        });
+
+        body.querySelector("#uiResetProfileBtn")?.addEventListener("click", () => {
+          profiles[editingProfile] =
+            editingProfile === "simple" ? { ...DEFAULT_SIMPLE_UI } : { ...DEFAULT_ADVANCED_UI };
+          render();
+        });
+
+        body.querySelectorAll<HTMLInputElement>("[data-vis]").forEach((cb) => {
+          cb.addEventListener("change", () => {
+            const k = cb.dataset.vis as keyof UiVisibilityConfig;
+            profiles[editingProfile][k] = cb.checked;
+          });
+        });
+
+        body.querySelector("[data-cancel]")?.addEventListener("click", close);
+        body.querySelector("#uiSaveBtn")?.addEventListener("click", async () => {
+          await apiPost("/api/config/ui", { ui_mode: activeMode, ui_profiles: profiles });
+          showToast(
+            `Switched to ${activeMode === "simple" ? "Simple" : "Advanced"} UI layout`,
+            true,
+          );
+          close();
+          onSaved?.();
+        });
+
+        restoreScroll();
+      };
+      render();
+    },
+    false,
   );
 }

@@ -2,9 +2,9 @@ import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEng
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
-import { isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, updateGlobalEqSpectrum } from "./modals";
+import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, openUiLayoutModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
-import type { FullStateDto, SlotBlock, TelemetryFrame } from "./types";
+import type { FullStateDto, SlotBlock, TelemetryFrame, UiMode, UiVisibilityConfig } from "./types";
 
 let state: FullStateDto | null = null;
 let selected: ChainSelection = { kind: "slot", slot: 0 };
@@ -12,7 +12,7 @@ let ctrlMode: "auto" | "knobs" | "sliders" = "auto";
 let paramQuery = "";
 let showAllParams = false;
 let drawerOpen = false;
-let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" | "meters" = null;
+let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" | "meters" | "appMenu" = null;
 let wsConnected = false;
 let tapTimes: number[] = [];
 const CPU_UI_REFRESH_MS = 500;
@@ -50,8 +50,29 @@ let lastMeterSlotIdx = -1;
 const lastPaintedMask = new Map<string, string>();
 const lastPaintedPeak = new Map<string, string>();
 
+function activeUiMode(): UiMode {
+  return getActiveUiMode(state?.config);
+}
+
+function activeUiVis(): UiVisibilityConfig {
+  return getActiveUiVisibility(state?.config);
+}
+
 function isMetersEnabled(): boolean {
   return state?.config.meters_enabled !== false;
+}
+
+function isMetersShown(): boolean {
+  return isMetersEnabled() && activeUiVis().show_meters;
+}
+
+function switchUiMode(nextMode: UiMode) {
+  if (!state) return;
+  state.config.ui_mode = nextMode;
+  setOpenPop(null);
+  render();
+  apiPost("/api/config/ui", { ui_mode: nextMode }).catch(() => {});
+  showToast(`Switched to ${nextMode === "simple" ? "Simple" : "Advanced"} UI`, true);
 }
 
 function toggleMetersEnabled() {
@@ -251,7 +272,7 @@ function paintBarAndPeak(fillId: string, peakId: string, rmsDb: number, holdDb: 
 }
 
 function syncMetersDom(t: TelemetryFrame, forceText = false) {
-  if (!isMetersEnabled()) return;
+  if (!isMetersShown()) return;
   const now = performance.now();
   const inLRms = t.input_l_rms_db ?? t.input_rms_db;
   const inRRms = t.input_r_rms_db ?? t.input_rms_db;
@@ -954,6 +975,11 @@ function render() {
   const rig = s.rig;
   const activeSetlist = s.setlists.find((sl) => sl.id === s.active_setlist_id);
   const themeLabel = s.config.theme === "contrast" ? "Contrast" : s.config.theme === "sunlight" ? "Sunlight" : "Dark";
+  const uiMode = getActiveUiMode(s.config);
+  const vis = getActiveUiVisibility(s.config);
+  const metersShown = isMetersEnabled() && vis.show_meters;
+  const showChainTools =
+    vis.show_meters || vis.show_cpu || vis.show_slot_badges || vis.show_di_loop || !vis.compact_top_menu;
 
   const emptySlotCount = rig.slots.filter((sl) => sl === null).length;
   const trimmableEmpty = rig.slots.length > 1 ? Math.min(emptySlotCount, rig.slots.length - 1) : 0;
@@ -1007,11 +1033,12 @@ function render() {
         </div>
 
         <button type="button" class="btn" id="saveRig">Save</button>
-        <button type="button" class="btn" id="saveRigAs">Save as…</button>
+        ${!vis.compact_top_menu ? `<button type="button" class="btn" id="saveRigAs">Save as…</button>` : ""}
 
         <div class="pop-wrap">
           <button type="button" class="btn" id="rigMenuBtn" title="More rig actions">⋯</button>
           <div class="popover left" id="rigMenuPop" ${openPop === "rigMenu" ? "" : "hidden"} style="min-width:195px;display:${openPop === "rigMenu" ? "flex" : "none"};flex-direction:column;gap:5px">
+            ${vis.compact_top_menu ? `<button type="button" class="btn" id="saveRigAs">Save Rig As…</button>` : ""}
             <button type="button" class="btn" id="actNewRig">+ New Rig</button>
             <button type="button" class="btn" id="actRenameRig">Rename Rig…</button>
             <button type="button" class="btn" id="actExportRig">Export Rig (.rig.json)</button>
@@ -1024,6 +1051,9 @@ function render() {
 
       <div class="top-right">
         <a href="/perform" class="btn">Perform</a>
+        ${
+          !vis.compact_top_menu
+            ? `
         <button type="button" class="btn" id="assignBtn">Assign / MIDI</button>
         <button type="button" class="btn btn-truncate ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn" title="${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}">${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}</button>
         <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="eqBtn" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
@@ -1096,17 +1126,83 @@ function render() {
               </div>
             </div>
           </div>
-        </div>
+        </div>`
+            : `
+        <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn">Tuner</button>
+        <div class="pop-wrap">
+          <button type="button" class="btn ${openPop === "appMenu" ? "active-pill" : ""} ${s.config.output_device ? "" : "warn-pill"}" id="appMenuBtn" title="Settings, Audio, EQ, MIDI, Tempo &amp; UI Mode">
+            ⚙ Menu
+          </button>
+          <div class="popover app-menu-pop" id="appMenuPop" ${openPop === "appMenu" ? "" : "hidden"}>
+            <div class="app-menu-sec">
+              <div class="app-menu-row">
+                <span class="label-xs">Interface Mode</span>
+                <div class="seg" id="menuUiModeSeg">
+                  <button type="button" data-uimode="simple" class="${uiMode === "simple" ? "active" : ""}">Simple</button>
+                  <button type="button" data-uimode="advanced" class="${uiMode === "advanced" ? "active" : ""}">Advanced</button>
+                </div>
+              </div>
+              <button type="button" class="btn menu-item" id="uiLayoutBtn"><span>Customize UI Layout…</span><span class="app-menu-sub">Show / Hide</span></button>
+            </div>
+
+            <div class="app-menu-sec">
+              <button type="button" class="btn menu-item ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn"><span>Audio Settings…</span><span class="app-menu-sub">${escapeHtml(s.config.output_device || "Select Device")}</span></button>
+              <button type="button" class="btn menu-item ${isGlobalEqOpen() ? "active-pill" : ""}" id="eqBtn"><span>Global EQ</span><span class="app-menu-sub">${s.config.global_eq.enabled ? "On" : "Off"}</span></button>
+              <button type="button" class="btn menu-item" id="assignBtn"><span>Assign / MIDI…</span><span class="app-menu-sub">Footswitches</span></button>
+            </div>
+
+            <div class="app-menu-sec">
+              <div class="app-menu-row">
+                <span class="label-xs">Tempo</span>
+                <div style="display:flex;align-items:center;gap:4px">
+                  <button type="button" class="btn" id="bpmDec" style="padding:3px 7px;font-size:12px">−1</button>
+                  <button type="button" class="btn primary" id="tapPad" style="padding:3px 9px;font-size:12px" title="Tap Tempo">${rig.tempo_bpm.toFixed(1)} BPM</button>
+                  <button type="button" class="btn" id="bpmInc" style="padding:3px 7px;font-size:12px">+1</button>
+                </div>
+              </div>
+              <div class="app-menu-row">
+                <span class="label-xs">Controls</span>
+                <div class="seg" id="ctrlSeg">
+                  <button type="button" data-cm="auto" class="${ctrlMode === "auto" ? "active" : ""}">Auto</button>
+                  <button type="button" data-cm="knobs" class="${ctrlMode === "knobs" ? "active" : ""}">Knobs</button>
+                  <button type="button" data-cm="sliders" class="${ctrlMode === "sliders" ? "active" : ""}">Sliders</button>
+                </div>
+              </div>
+              <div class="app-menu-row">
+                <span class="label-xs">Theme</span>
+                <button type="button" class="btn" id="themeBtn" style="padding:4px 10px;font-size:12px">◐ ${themeLabel}</button>
+              </div>
+            </div>
+
+            <div class="app-menu-sec">
+              <div class="app-menu-row">
+                <span class="label-xs">LAN &amp; Engine</span>
+                <span style="font-size:11px;color:${wsConnected ? "var(--accent)" : "var(--danger)"}">${wsConnected ? "● Live" : "○ Offline"}</span>
+              </div>
+              <div style="display:flex;gap:5px;flex-wrap:wrap">
+                <button type="button" class="btn" id="copyLanUrl" style="font-size:11px;padding:4px 8px;flex:1">Copy iPad URL</button>
+                <button type="button" class="btn" id="lanRestartAudioBtn" style="font-size:11px;padding:4px 8px">↻ Audio</button>
+                <button type="button" class="btn danger" id="lanRestartAppBtn" style="font-size:11px;padding:4px 8px">⟳ Restart</button>
+              </div>
+            </div>
+          </div>
+        </div>`
+        }
       </div>
     </header>
 
     <main class="editor-main">
       <section class="panel">
-        <div class="chain-tools">
-          <div class="meter-strip">
+        ${
+          showChainTools
+            ? `<div class="chain-tools">
+          ${
+            vis.show_meters || vis.show_cpu
+              ? `<div class="meter-strip">
             ${
-              isMetersEnabled()
-                ? `<div class="pop-wrap">
+              vis.show_meters
+                ? isMetersEnabled()
+                  ? `<div class="pop-wrap">
               <button type="button" class="meter-pop-btn ${openPop === "meters" ? "active" : ""}" id="metersPopBtn" title="Click for Stereo L/R Gain-Staging Meters · Click red CLIP LED to reset">
                 <span class="meter-bar-wrap">
                   <span class="meter-tag">IN</span>
@@ -1202,9 +1298,12 @@ function render() {
               </div>
             </div>
             <button type="button" class="meter-toggle-btn" id="toggleMetersBtn" title="Disable all live level meters (lowest CPU / zero audio glitches)">Meters: ON</button>`
-                : `<button type="button" class="meter-toggle-btn off" id="toggleMetersBtn" title="Enable live level meters">Meters: OFF</button>`
+                  : `<button type="button" class="meter-toggle-btn off" id="toggleMetersBtn" title="Enable live level meters">Meters: OFF</button>`
+                : ""
             }
-            <div class="pop-wrap">
+            ${
+              vis.show_cpu
+                ? `<div class="pop-wrap">
               <button type="button" class="cpu-stat-btn ${openPop === "cpu" ? "active" : ""}" id="cpuStatBtn" title="Click for live per-slot DSP CPU breakdown">
                 <span id="cpuStat">${escapeHtml(lastCpuStatText)}</span> ▾
               </button>
@@ -1217,18 +1316,24 @@ function render() {
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
+            </div>`
+                : ""
+            }
+          </div>`
+              : ""
+          }
 
-          <span class="label-xs" style="opacity:.75">Drag between blocks to insert · Right-click or hold for menu</span>
+          ${vis.show_slot_badges ? `<span class="label-xs" style="opacity:.75">Drag between blocks to insert · Right-click or hold for menu</span>` : ""}
           ${
-            trimmableEmpty > 0
+            vis.show_slot_badges && trimmableEmpty > 0
               ? `<button type="button" class="btn" id="trimEmptySlotsBtn" style="padding:4px 9px;font-size:11px" title="Remove all ${trimmableEmpty} unused empty slot${trimmableEmpty === 1 ? "" : "s"} from this rig (Undo to restore)">Trim Empty (${trimmableEmpty})</button>`
               : ""
           }
           <span class="spacer"></span>
 
-          <div class="test-guitar-group" title="Audition your signal chain with recorded dry DI .wav loops (last 7 played)">
+          ${
+            vis.show_di_loop
+              ? `<div class="test-guitar-group" title="Audition your signal chain with recorded dry DI .wav loops (last 7 played)">
             <button type="button" class="btn ${s.test_tone ? "warn-pill" : ""}" id="quickTestTone">${s.test_tone ? "■ Stop" : "▶ DI Loop"}</button>
             <select class="test-style-sel ${s.test_tone ? "playing" : ""}" id="quickTestStyle" aria-label="Recent DI guitar loops" style="max-width:210px">
               ${(() => {
@@ -1248,15 +1353,25 @@ function render() {
             <button type="button" class="btn" id="quickRenameDiBtn" title="Rename current DI loop" ${s.test_wav_path ? "" : "disabled"} style="padding:5px 8px;border-left:1px solid var(--btn-line)">✎</button>
             <button type="button" class="btn" id="quickLoadWavBtn" title="Browse &amp; manage recorded dry DI .wav loops" style="padding:5px 8px;border-left:1px solid var(--btn-line)">📂</button>
             <button type="button" class="btn ${s.di_recording ? "rec-active" : "rec-btn"}" id="quickRecDiBtn" title="${s.di_recording ? "Stop recording and immediately loop your dry DI riff" : "Record a dry DI riff from your audio interface and loop it while dialing in your rig"}" style="padding:5px 9px;border-left:1px solid var(--btn-line)">${s.di_recording ? "■ Stop Rec" : "● Rec DI"}</button>
-          </div>
+          </div>`
+              : ""
+          }
 
-          <div class="seg" id="ctrlSeg">
+          ${
+            !vis.compact_top_menu
+              ? `<div class="seg" id="ctrlSeg">
             <button type="button" data-cm="auto" class="${ctrlMode === "auto" ? "active" : ""}">Auto</button>
             <button type="button" data-cm="knobs" class="${ctrlMode === "knobs" ? "active" : ""}">Knobs</button>
             <button type="button" data-cm="sliders" class="${ctrlMode === "sliders" ? "active" : ""}">Sliders</button>
           </div>
           <button type="button" class="btn" id="themeBtn">◐ ${themeLabel}</button>
-        </div>
+          <button type="button" class="btn" id="uiModeQuickBtn" title="Click to toggle Simple/Advanced UI · Right-click or use ⚙ to customize">${uiMode === "simple" ? "Simple UI" : "Advanced UI"}</button>
+          <button type="button" class="btn" id="uiLayoutBtn" title="Customize Simple &amp; Advanced UI layout profiles" style="padding:6px 8px">⚙</button>`
+              : ""
+          }
+        </div>`
+            : ""
+        }
 
         <div class="chain-scroll" id="chainScroll">
           <div id="chainHost"></div>
@@ -1362,13 +1477,13 @@ function render() {
     onSlotContextMenu: (slot, anchorEl) => {
       openSlotContextMenu(slot, anchorEl);
     },
-  });
+  }, { showSlotBadges: vis.show_slot_badges });
 
   // Render Block / IO Editor panel
   renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);
 
   wireHeaderEvents(s);
-  if (lastTelemetry) {
+  if (lastTelemetry && metersShown) {
     syncMetersDom(lastTelemetry, true);
   }
 
@@ -1435,6 +1550,8 @@ function renderDrawerHtml(s: FullStateDto): string {
 function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   const mode = effectiveCtrlMode();
   const rig = s.rig;
+  const vis = getActiveUiVisibility(s.config);
+  const metersShown = isMetersEnabled() && vis.show_meters;
 
   if (selected.kind === "in") {
     const inp = { ...rig.input };
@@ -1452,7 +1569,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         </div>
       </div>
       ${
-        isMetersEnabled()
+        metersShown
           ? `<div class="io-meter-card">
         <div class="io-meter-top">
           <div class="io-meter-title">
@@ -1623,7 +1740,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         </div>
       </div>
       ${
-        isMetersEnabled()
+        metersShown
           ? `<div class="io-meter-card">
         <div class="io-meter-top">
           <div class="io-meter-title">
@@ -1710,10 +1827,10 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         <div class="label-xs">Slot ${slot + 1} is empty</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
           <button type="button" class="btn primary" id="addSlotBtn">+ Add AU, VST3, or Built-in DSP Block</button>
-          ${presetCount > 0 ? `<button type="button" class="btn" id="emptyBlockPresetsBtn" title="Load a saved global block preset into Slot ${slot + 1}">★ Block Presets (${presetCount})</button>` : ""}
-          ${canAddSlot ? `<button type="button" class="btn" id="emptyInsBeforeBtn" title="Insert a new empty slot before Slot ${slot + 1}">+ Before</button>` : ""}
-          ${canAddSlot ? `<button type="button" class="btn" id="emptyInsAfterBtn" title="Append a new empty slot after Slot ${slot + 1}">+ After</button>` : ""}
-          ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteEmptySlotBtn" title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
+          ${vis.show_editor_presets && presetCount > 0 ? `<button type="button" class="btn" id="emptyBlockPresetsBtn" title="Load a saved global block preset into Slot ${slot + 1}">★ Block Presets (${presetCount})</button>` : ""}
+          ${vis.show_editor_slot_nav && canAddSlot ? `<button type="button" class="btn" id="emptyInsBeforeBtn" title="Insert a new empty slot before Slot ${slot + 1}">+ Before</button>` : ""}
+          ${vis.show_editor_slot_nav && canAddSlot ? `<button type="button" class="btn" id="emptyInsAfterBtn" title="Append a new empty slot after Slot ${slot + 1}">+ After</button>` : ""}
+          ${vis.show_editor_slot_nav && rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteEmptySlotBtn" title="Remove this empty slot from the chain">Remove Slot</button>` : ""}
         </div>
       </div>
     `;
@@ -1770,7 +1887,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         </div>
       </div>
       ${
-        isMetersEnabled()
+        metersShown
           ? `<div class="slot-meter-group">
         <button type="button" class="slot-meter-strip" id="slotMeterStrip" title="Slot ${slot + 1} Pre/Post Level (IN → OUT) · Click to reset peak hold &amp; clip LEDs">
           <span class="meter-bar-wrap">
@@ -1811,7 +1928,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             : ""
         }
         ${
-          presets.length > 0
+          vis.show_editor_presets && presets.length > 0
             ? `<select class="select-field" id="presetSel" title="Factory plugin preset">
                 <option value="">Preset${block.preset_name ? `: ${escapeHtml(block.preset_name)}` : "s…"}</option>
                 ${presets.map((p) => `<option value="${p.preset_number}">${escapeHtml(p.name)}</option>`).join("")}
@@ -1819,14 +1936,22 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             : ""
         }
         ${rt?.has_gui ? `<button type="button" class="btn primary" id="openGuiBtn">Open Plugin UI</button>` : ""}
-        <button type="button" class="btn" id="moveLeftBtn" ${slot === 0 ? "disabled" : ""} title="Move block left">‹</button>
+        ${
+          vis.show_editor_slot_nav
+            ? `<button type="button" class="btn" id="moveLeftBtn" ${slot === 0 ? "disabled" : ""} title="Move block left">‹</button>
         <button type="button" class="btn" id="moveRightBtn" ${slot >= maxSlotIdx ? "disabled" : ""} title="Move block right">›</button>
         <button type="button" class="btn" id="insertBeforeBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Insert an empty slot before Slot ${slot + 1}">+ Before</button>
-        <button type="button" class="btn" id="insertAfterBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Append an empty slot after Slot ${slot + 1}">+ After</button>
-        ${!isSplitBlock && !isMixBlock ? `<button type="button" class="btn" id="blockPresetsBtn" title="Save or load global Block Presets for any rig">★ Presets</button>` : ""}
+        <button type="button" class="btn" id="insertAfterBtn" ${rig.slots.length >= 32 ? "disabled" : ""} title="Append an empty slot after Slot ${slot + 1}">+ After</button>`
+            : ""
+        }
+        ${vis.show_editor_presets && !isSplitBlock && !isMixBlock ? `<button type="button" class="btn" id="blockPresetsBtn" title="Save or load global Block Presets for any rig">★ Presets</button>` : ""}
         <button type="button" class="btn" id="changeBlockBtn">Change Plugin</button>
-        <button type="button" class="btn danger" id="removeBlockBtn" title="Clear plugin from this slot (keep empty slot)">Clear</button>
-        ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteSlotBtn" title="Remove this slot and its block from the chain">Remove Slot</button>` : ""}
+        ${
+          vis.show_editor_slot_nav
+            ? `<button type="button" class="btn danger" id="removeBlockBtn" title="Clear plugin from this slot (keep empty slot)">Clear</button>
+        ${rig.slots.length > 1 ? `<button type="button" class="btn danger" id="deleteSlotBtn" title="Remove this slot and its block from the chain">Remove Slot</button>` : ""}`
+            : ""
+        }
         <button type="button" class="btn on-btn ${block.enabled ? "is-on" : "is-off"}" id="toggleSlotBtn">${block.enabled ? "On" : "Bypassed"}</button>
       </div>
     </div>
@@ -1863,7 +1988,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       <span class="section-title">Parameters (${allParams.length})</span>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         ${
-          allParams.length > 0
+          vis.show_map_knobs && allParams.length > 0
             ? (() => {
                 const customCount = Object.keys(customLabels).length;
                 return `<button type="button" class="btn" id="mapKnobsBtn" style="padding:4px 9px;font-size:11px" title="Bulk rename & pin plugin parameter knobs">${customCount > 0 ? `Map Knobs (${customCount})` : "Map Knobs…"}</button>${
@@ -1889,7 +2014,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
     <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="paramGrid"></div>
 
-    <div class="strip-divider">
+    ${
+      vis.show_slot_strip
+        ? `<div class="strip-divider">
       <div class="section-bar" style="margin-top:0">
         <span class="section-title">Slot EQ &amp; Mix Strip</span>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1899,7 +2026,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
         </div>
       </div>
       <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="stripGrid"></div>
-    </div>
+    </div>`
+        : ""
+    }
   `;
 
   // Populate plugin parameters
@@ -2007,73 +2136,75 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     }
   }
 
-  // Populate Slot EQ & Mix Strip knobs
+  // Populate Slot EQ & Mix Strip knobs (when visible in active UI profile)
   const strip = { ...block.strip };
-  const stripGrid = el.querySelector("#stripGrid") as HTMLElement;
+  const stripGrid = el.querySelector<HTMLElement>("#stripGrid");
   const pushStrip = () => sendStripThrottled(slot, strip);
-  stripGrid.appendChild(createKnobControl({
-    label: "Mix",
-    norm: strip.mix,
-    defaultNorm: 1.0,
-    formatValue: (n) => `${Math.round(n * 100)} %`,
-    parseValue: parsePercent,
-    mode,
-    onChange: (n) => { strip.mix = n; pushStrip(); },
-  }));
-  stripGrid.appendChild(createKnobControl({
-    label: "Level",
-    norm: (strip.level_db + 24) / 36,
-    defaultNorm: 24 / 36,
-    formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
-    parseValue: parseLinear(-24, 12),
-    mode,
-    onChange: (n) => { strip.level_db = -24 + n * 36; pushStrip(); },
-  }));
-  stripGrid.appendChild(createKnobControl({
-    label: "Low Cut",
-    norm: (strip.low_cut_hz - 20) / 480,
-    defaultNorm: 0,
-    formatValue: (n) => `${Math.round(20 + n * 480)} Hz`,
-    parseValue: parseLinear(20, 500, true),
-    mode,
-    onChange: (n) => { strip.low_cut_hz = 20 + n * 480; pushStrip(); },
-  }));
-  stripGrid.appendChild(createKnobControl({
-    label: "High Cut",
-    norm: (strip.high_cut_hz - 1500) / 18500,
-    defaultNorm: 1,
-    formatValue: (n) => `${Math.round(1500 + n * 18500)} Hz`,
-    parseValue: parseLinear(1500, 20000, true),
-    mode,
-    onChange: (n) => { strip.high_cut_hz = 1500 + n * 18500; pushStrip(); },
-  }));
-  stripGrid.appendChild(createKnobControl({
-    label: "Mid Freq",
-    norm: (strip.mid_freq_hz - 100) / 7900,
-    defaultNorm: 700 / 7900,
-    formatValue: (n) => `${Math.round(100 + n * 7900)} Hz`,
-    parseValue: parseLinear(100, 8000, true),
-    mode,
-    onChange: (n) => { strip.mid_freq_hz = 100 + n * 7900; pushStrip(); },
-  }));
-  stripGrid.appendChild(createKnobControl({
-    label: "Mid Gain",
-    norm: (strip.mid_gain_db + 12) / 24,
-    defaultNorm: 0.5,
-    formatValue: (n) => `${(-12 + n * 24).toFixed(1)} dB`,
-    parseValue: parseLinear(-12, 12),
-    mode,
-    onChange: (n) => { strip.mid_gain_db = -12 + n * 24; pushStrip(); },
-  }));
-  stripGrid.appendChild(createKnobControl({
-    label: "Mid Q",
-    norm: (strip.mid_q - 0.3) / 5.7,
-    defaultNorm: 0.4 / 5.7,
-    formatValue: (n) => (0.3 + n * 5.7).toFixed(2),
-    parseValue: parseLinear(0.3, 6.0),
-    mode,
-    onChange: (n) => { strip.mid_q = 0.3 + n * 5.7; pushStrip(); },
-  }));
+  if (stripGrid) {
+    stripGrid.appendChild(createKnobControl({
+      label: "Mix",
+      norm: strip.mix,
+      defaultNorm: 1.0,
+      formatValue: (n) => `${Math.round(n * 100)} %`,
+      parseValue: parsePercent,
+      mode,
+      onChange: (n) => { strip.mix = n; pushStrip(); },
+    }));
+    stripGrid.appendChild(createKnobControl({
+      label: "Level",
+      norm: (strip.level_db + 24) / 36,
+      defaultNorm: 24 / 36,
+      formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
+      parseValue: parseLinear(-24, 12),
+      mode,
+      onChange: (n) => { strip.level_db = -24 + n * 36; pushStrip(); },
+    }));
+    stripGrid.appendChild(createKnobControl({
+      label: "Low Cut",
+      norm: (strip.low_cut_hz - 20) / 480,
+      defaultNorm: 0,
+      formatValue: (n) => `${Math.round(20 + n * 480)} Hz`,
+      parseValue: parseLinear(20, 500, true),
+      mode,
+      onChange: (n) => { strip.low_cut_hz = 20 + n * 480; pushStrip(); },
+    }));
+    stripGrid.appendChild(createKnobControl({
+      label: "High Cut",
+      norm: (strip.high_cut_hz - 1500) / 18500,
+      defaultNorm: 1,
+      formatValue: (n) => `${Math.round(1500 + n * 18500)} Hz`,
+      parseValue: parseLinear(1500, 20000, true),
+      mode,
+      onChange: (n) => { strip.high_cut_hz = 1500 + n * 18500; pushStrip(); },
+    }));
+    stripGrid.appendChild(createKnobControl({
+      label: "Mid Freq",
+      norm: (strip.mid_freq_hz - 100) / 7900,
+      defaultNorm: 700 / 7900,
+      formatValue: (n) => `${Math.round(100 + n * 7900)} Hz`,
+      parseValue: parseLinear(100, 8000, true),
+      mode,
+      onChange: (n) => { strip.mid_freq_hz = 100 + n * 7900; pushStrip(); },
+    }));
+    stripGrid.appendChild(createKnobControl({
+      label: "Mid Gain",
+      norm: (strip.mid_gain_db + 12) / 24,
+      defaultNorm: 0.5,
+      formatValue: (n) => `${(-12 + n * 24).toFixed(1)} dB`,
+      parseValue: parseLinear(-12, 12),
+      mode,
+      onChange: (n) => { strip.mid_gain_db = -12 + n * 24; pushStrip(); },
+    }));
+    stripGrid.appendChild(createKnobControl({
+      label: "Mid Q",
+      norm: (strip.mid_q - 0.3) / 5.7,
+      defaultNorm: 0.4 / 5.7,
+      formatValue: (n) => (0.3 + n * 5.7).toFixed(2),
+      parseValue: parseLinear(0.3, 6.0),
+      mode,
+      onChange: (n) => { strip.mid_q = 0.3 + n * 5.7; pushStrip(); },
+    }));
+  }
 
   // Wire block editor buttons
   el.querySelectorAll<HTMLButtonElement>("#laneSeg button").forEach((b) => {
@@ -2379,6 +2510,24 @@ function wireHeaderEvents(s: FullStateDto) {
   document.getElementById("rigMenuBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("rigMenu"); });
   document.getElementById("tempoBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("tempo"); });
   document.getElementById("lanBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("lan"); });
+  document.getElementById("appMenuBtn")?.addEventListener("click", (e) => { e.stopPropagation(); togglePop("appMenu"); });
+  document.getElementById("uiModeQuickBtn")?.addEventListener("click", () => {
+    switchUiMode(activeUiMode() === "simple" ? "advanced" : "simple");
+  });
+  document.getElementById("uiModeQuickBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    openUiLayoutModal(s, () => refresh());
+  });
+  document.querySelectorAll<HTMLButtonElement>("#menuUiModeSeg [data-uimode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchUiMode(btn.dataset.uimode === "simple" ? "simple" : "advanced");
+    });
+  });
+  document.getElementById("uiLayoutBtn")?.addEventListener("click", () => {
+    setOpenPop(null);
+    render();
+    openUiLayoutModal(s, () => refresh());
+  });
 
   document.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((b) => {
     b.addEventListener("click", () => {
@@ -2442,9 +2591,18 @@ function wireHeaderEvents(s: FullStateDto) {
     );
   });
 
-  document.getElementById("assignBtn")?.addEventListener("click", () => openAssignModal(s));
-  document.getElementById("settingsBtn")?.addEventListener("click", () => openAudioSettingsModal(s));
-  document.getElementById("eqBtn")?.addEventListener("click", () => openGlobalEqModal(s));
+  document.getElementById("assignBtn")?.addEventListener("click", () => {
+    if (openPop) { setOpenPop(null); render(); }
+    openAssignModal(s);
+  });
+  document.getElementById("settingsBtn")?.addEventListener("click", () => {
+    if (openPop) { setOpenPop(null); render(); }
+    openAudioSettingsModal(s);
+  });
+  document.getElementById("eqBtn")?.addEventListener("click", () => {
+    if (openPop) { setOpenPop(null); render(); }
+    openGlobalEqModal(s);
+  });
   document.getElementById("tunerBtn")?.addEventListener("click", () => { tuner.toggle(); render(); });
 
   // Tap Tempo

@@ -10,8 +10,8 @@ use rig_core::{
     GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig, MidiBinding, MidiTarget,
     MidiTrigger, MixConfig, OutputConfig, ParamOverride, ParameterDescriptor, PluginDescriptor,
     PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist,
-    SlotBlock, SlotStrip, Storage, TelemetryFrame, MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES,
-    MAX_SLOTS, MIN_SLOTS,
+    SlotBlock, SlotStrip, Storage, TelemetryFrame, UiProfilesConfig, MAX_EXPRESSION_PEDALS,
+    MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
 };
 use rig_dsp::{
     compute_eq_curve, ChromaticTuner, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer,
@@ -326,7 +326,7 @@ impl RigEngine {
             tuner_analyzer: Mutex::new(ChromaticTuner::new(cfg.sample_rate as f32)),
             spectrum_active: AtomicBool::new(false),
             cpu_profiler_active: AtomicBool::new(false),
-            meters_enabled: AtomicBool::new(cfg.meters_enabled),
+            meters_enabled: AtomicBool::new(cfg.meters_enabled && cfg.active_ui_visibility().show_meters),
             spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new()),
             active_scene: Mutex::new(None),
             midi_learn_target: Arc::new(Mutex::new(None)),
@@ -343,8 +343,9 @@ impl RigEngine {
         // Apply initial rig, meters flag, & global EQ to DSP graph
         engine.apply_rig_to_dsp(&initial_rig);
         {
+            let eff_meters = cfg.meters_enabled && cfg.active_ui_visibility().show_meters;
             let h = engine.audio.lock().handle.clone();
-            h.telemetry.set_meters_enabled(cfg.meters_enabled);
+            h.telemetry.set_meters_enabled(eff_meters);
             h.send(DspCommand::SetGlobalEq(cfg.global_eq.clone()));
         }
 
@@ -3272,13 +3273,37 @@ impl RigEngine {
     }
 
     pub fn set_meters_enabled(&self, enabled: bool) {
-        self.meters_enabled.store(enabled, Ordering::Relaxed);
-        self.audio.lock().handle.telemetry.set_meters_enabled(enabled);
-        let mut cfg = self.config.lock();
-        cfg.meters_enabled = enabled;
-        let _ = self.storage.save_config(&cfg);
-        drop(cfg);
+        let eff = {
+            let mut cfg = self.config.lock();
+            cfg.meters_enabled = enabled;
+            let _ = self.storage.save_config(&cfg);
+            cfg.meters_enabled && cfg.active_ui_visibility().show_meters
+        };
+        self.meters_enabled.store(eff, Ordering::Relaxed);
+        self.audio.lock().handle.telemetry.set_meters_enabled(eff);
         self.emit_state_changed();
+    }
+
+    pub fn set_ui_config(&self, ui_mode: Option<String>, ui_profiles: Option<UiProfilesConfig>) -> Result<()> {
+        let eff_meters = {
+            let mut cfg = self.config.lock();
+            if let Some(mode) = ui_mode {
+                let norm = mode.trim().to_ascii_lowercase();
+                if norm != "advanced" && norm != "simple" {
+                    return Err(anyhow!("Invalid ui_mode '{}': expected 'advanced' or 'simple'", mode));
+                }
+                cfg.ui_mode = norm;
+            }
+            if let Some(profiles) = ui_profiles {
+                cfg.ui_profiles = profiles;
+            }
+            self.storage.save_config(&cfg)?;
+            cfg.meters_enabled && cfg.active_ui_visibility().show_meters
+        };
+        self.meters_enabled.store(eff_meters, Ordering::Relaxed);
+        self.audio.lock().handle.telemetry.set_meters_enabled(eff_meters);
+        self.emit_state_changed();
+        Ok(())
     }
 
     pub fn is_fast_telemetry_needed(&self) -> bool {
