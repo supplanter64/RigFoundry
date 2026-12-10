@@ -5,10 +5,11 @@
 //!   amortized tail) for flat real-time CPU with zero xrun spikes even on 32-sample buffers.
 //! - Native `.wav`, `.aif`/`.aiff`, and Apple Space Designer `.SDIR` (AIFF / AIFC `in24`/`NONE`)
 //!   impulse response loading with automatic sample-rate resampling.
-//! - 6 built-in deterministic studio spaces (Large Hall, Studio Room, Vintage Plate,
-//!   Combo Spring, Cathedral, Ambient Chamber) so it sounds lush with zero external files.
-//! - Zero-allocation real-time Length/Decay envelope shaping, Pre-Delay, Low/High Cut,
-//!   Stereo Width, Reverse IR, and Dry/Wet Mix, plus a 128-point stereo IR waveform preview.
+//! - 7 built-in deterministic studio & cosmic spaces (Large Hall, Studio Room, Vintage Plate,
+//!   Combo Spring, Cathedral, Ambient Chamber, Another World) so it sounds lush with zero external files.
+//! - Zero-allocation real-time Length/Decay envelope shaping, Pre-Delay, Low/High Cut & Shelves,
+//!   Shimmer, Valhalla-style pre/post wet Modulation (Mod Depth & Mod Rate), Stereo Width, Reverse IR,
+//!   and Dry/Wet Mix, plus a 128-point stereo IR waveform preview.
 
 use crate::biquad::{BiquadMode, SmoothedBiquad};
 use crate::graph::AudioProcessor;
@@ -978,11 +979,127 @@ impl OctaveShimmer {
     }
 }
 
+/// Cubic-Hermite interpolated stereo quadrature wet modulator.
+///
+/// Uses a dual-sine organic LFO (primary rate + inharmonic 0.371x wander) in 90° L/R quadrature
+/// so the wet reverb signal smears and breathes smoothly without sounding like a periodic vibrato
+/// or introducing comb-filtering. At depth 0%, delay settles at exactly 2.0 samples (bit-exact
+/// uncolored passthrough with zero click when sweeping depth from 0% to 100%).
+struct StereoWetModulator {
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    write_pos: usize,
+    phase1: f32,
+    phase2: f32,
+    init_phase1: f32,
+    init_phase2: f32,
+    excursion_smooth: f32,
+    sr: f32,
+    scale_ms: f32,
+    cap_ms: f32,
+    rate_mult: f32,
+}
+
+impl StereoWetModulator {
+    fn new(sr: f32, scale_ms: f32, cap_ms: f32, rate_mult: f32, init_phase1: f32, init_phase2: f32) -> Self {
+        // Enough room for 2 * cap_ms excursion + cubic interpolation safety margin
+        let max_samples = (((cap_ms * 2.0 + 4.0) * 0.001 * sr).ceil() as usize + 16)
+            .next_power_of_two()
+            .max(256);
+        Self {
+            buf_l: vec![0.0; max_samples],
+            buf_r: vec![0.0; max_samples],
+            write_pos: 0,
+            phase1: init_phase1,
+            phase2: init_phase2,
+            init_phase1,
+            init_phase2,
+            excursion_smooth: 0.0,
+            sr: sr.max(8000.0),
+            scale_ms,
+            cap_ms,
+            rate_mult,
+        }
+    }
+
+    #[inline]
+    fn read_cubic(buf: &[f32], write_pos: usize, delay_samples: f32) -> f32 {
+        let mask = buf.len() - 1;
+        let d_clamped = delay_samples.clamp(2.0, (buf.len() - 3) as f32);
+        let d_int = d_clamped as usize;
+        let t = d_clamped - d_int as f32;
+        let ym1 = buf[write_pos.wrapping_sub(d_int - 1) & mask];
+        let y0 = buf[write_pos.wrapping_sub(d_int) & mask];
+        let y1 = buf[write_pos.wrapping_sub(d_int + 1) & mask];
+        let y2 = buf[write_pos.wrapping_sub(d_int + 2) & mask];
+
+        let c0 = y0;
+        let c1 = 0.5 * (y1 - ym1);
+        let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+        let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    #[inline]
+    fn process_sample(&mut self, in_l: f32, in_r: f32, depth: f32, rate_hz: f32) -> (f32, f32) {
+        let mask = self.buf_l.len() - 1;
+        self.buf_l[self.write_pos] = in_l;
+        self.buf_r[self.write_pos] = in_r;
+
+        let eff_rate = (rate_hz * self.rate_mult).clamp(0.05, 8.0);
+        // Scale excursion gently inversely with rate so slow rates stay wide and lush while
+        // fast rates stay musical instead of turning sea-sick.
+        let target_excursion_ms = if depth <= 0.0005 {
+            0.0
+        } else {
+            ((depth * self.scale_ms) / eff_rate.powf(0.75)).min(self.cap_ms)
+        };
+        let target_excursion = target_excursion_ms * 0.001 * self.sr;
+        self.excursion_smooth += (target_excursion - self.excursion_smooth) * 0.0006;
+
+        let out = if self.excursion_smooth < 1e-4 {
+            let idx = self.write_pos.wrapping_sub(2) & mask;
+            (self.buf_l[idx], self.buf_r[idx])
+        } else {
+            let lfo_l = 0.78 * self.phase1.sin() + 0.22 * self.phase2.sin();
+            let lfo_r = 0.78 * self.phase1.cos() + 0.22 * (self.phase2 + 2.094_395_2).sin();
+            let dl = 2.0 + self.excursion_smooth * (1.0 + lfo_l);
+            let dr = 2.0 + self.excursion_smooth * (1.0 + lfo_r);
+            (
+                Self::read_cubic(&self.buf_l, self.write_pos, dl),
+                Self::read_cubic(&self.buf_r, self.write_pos, dr),
+            )
+        };
+
+        self.write_pos = (self.write_pos + 1) & mask;
+        let two_pi = 2.0 * PI;
+        self.phase1 += two_pi * eff_rate / self.sr;
+        if self.phase1 >= two_pi {
+            self.phase1 -= two_pi;
+        }
+        self.phase2 += two_pi * (eff_rate * 0.371) / self.sr;
+        if self.phase2 >= two_pi {
+            self.phase2 -= two_pi;
+        }
+
+        out
+    }
+
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.write_pos = 0;
+        self.phase1 = self.init_phase1;
+        self.phase2 = self.init_phase2;
+        self.excursion_smooth = 0.0;
+    }
+}
+
 /// Space Designer–inspired Stereo Convolution Reverb (`builtin:conv_reverb`).
 pub struct SpaceConvolution {
     sr: f32,
     /// Parameters:
-    /// 0: Space (choice 0..5, built-in space when no external IR file is loaded)
+    /// 0: Space (choice 0..6, built-in space when no external IR file is loaded)
     /// 1: Mix (0..100%)
     /// 2: Pre-Delay (0..250 ms)
     /// 3: Length (10..100%)
@@ -994,7 +1111,9 @@ pub struct SpaceConvolution {
     /// 9: Low Shelf (-12..+6 dB @ 220 Hz)
     /// 10: High Shelf / Damping (-12..+6 dB @ 3.2 kHz)
     /// 11: Shimmer (0..100% octave-up stereo halo blooming through the space)
-    params: [f32; 12],
+    /// 12: Mod (0..100% Valhalla-style stereo wet pitch/chorus modulation before & across the space)
+    /// 13: Mod Rate (0.10..4.00 Hz exponential LFO rate for wet modulation)
+    params: [f32; 14],
     active_space_idx: usize,
     active_reverse: bool,
 
@@ -1013,6 +1132,10 @@ pub struct SpaceConvolution {
     predelay_r: Vec<f32>,
     predelay_pos: usize,
     predelay_smooth: f32,
+
+    // Valhalla-style pre-convolution wet modulator + subtle decorrelated wet-tail drift
+    pre_mod: StereoWetModulator,
+    tail_mod: StereoWetModulator,
 
     // Wet-path tone shaping filters (Low Cut, Low Shelf, High Shelf / Damping, High Cut)
     hp_l: SmoothedBiquad,
@@ -1061,7 +1184,22 @@ impl SpaceConvolution {
         let max_pd = ((MAX_PREDELAY_MS * 0.001 * sr) as usize).max(16) + 16;
         let mut s = Self {
             sr,
-            params: [0.0, 0.32, 0.06, 1.0, 0.10, 0.42, 0.667, 0.0, 0.5, 12.0 / 18.0, 12.0 / 18.0, 0.0],
+            params: [
+                0.0,
+                0.32,
+                0.06,
+                1.0,
+                0.10,
+                0.42,
+                0.667,
+                0.0,
+                0.5,
+                12.0 / 18.0,
+                12.0 / 18.0,
+                0.0,
+                0.0,   // Mod (0%)
+                0.408, // Mod Rate (~0.45 Hz)
+            ],
             active_space_idx: 0,
             active_reverse: false,
             head_fft,
@@ -1075,6 +1213,8 @@ impl SpaceConvolution {
             predelay_r: vec![0.0; max_pd],
             predelay_pos: 0,
             predelay_smooth: 0.06 * MAX_PREDELAY_MS * 0.001 * sr,
+            pre_mod: StereoWetModulator::new(sr, 2.6, 5.5, 1.0, 0.0, 0.7),
+            tail_mod: StereoWetModulator::new(sr, 1.15, 2.6, 0.73, 1.1, 2.4),
             hp_l: SmoothedBiquad::default(),
             hp_r: SmoothedBiquad::default(),
             ls_l: SmoothedBiquad::default(),
@@ -1113,6 +1253,11 @@ impl SpaceConvolution {
 
     fn high_shelf_db(&self) -> f32 {
         -12.0 + self.params[10] * 18.0
+    }
+
+    fn mod_rate_hz(&self) -> f32 {
+        // Exponential sweep 0.10 Hz .. 4.00 Hz
+        0.10 * (40.0_f32).powf(self.params[13].clamp(0.0, 1.0))
     }
 
     fn update_filters(&mut self, snap: bool) {
@@ -1194,6 +1339,8 @@ impl AudioProcessor for SpaceConvolution {
         let shimmer_active = shimmer > 0.002;
         let shimmer_fb_gain = shimmer * 0.26;
         let shimmer_mix_gain = shimmer * 0.55;
+        let mod_depth = self.params[12].clamp(0.0, 1.0);
+        let mod_rate = self.mod_rate_hz();
 
         let pd_len = self.predelay_l.len();
         let target_pd = (self.params[2].clamp(0.0, 1.0) * MAX_PREDELAY_MS * 0.001 * self.sr)
@@ -1222,19 +1369,22 @@ impl AudioProcessor for SpaceConvolution {
             };
             self.predelay_pos = (self.predelay_pos + 1) % pd_len;
 
-            // Feed gentle octave-up shimmer feedback back into the convolver so shimmer blooms in the IR space
-            let feed_l = if shimmer_active {
+            // Feed gentle octave-up shimmer feedback into the pre-convolver wet input
+            let raw_feed_l = if shimmer_active {
                 conv_in_l + self.shimmer_fb_l * shimmer_fb_gain
             } else {
                 self.shimmer_fb_l = 0.0;
                 conv_in_l
             };
-            let feed_r = if shimmer_active {
+            let raw_feed_r = if shimmer_active {
                 conv_in_r + self.shimmer_fb_r * shimmer_fb_gain
             } else {
                 self.shimmer_fb_r = 0.0;
                 conv_in_r
             };
+
+            // Pre-convolution stereo wet modulation (smears gentle quadrature pitch drift through the IR)
+            let (feed_l, feed_r) = self.pre_mod.process_sample(raw_feed_l, raw_feed_r, mod_depth, mod_rate);
 
             // Stereo partitioned convolution
             let mut wl = self.conv_l.process_sample(feed_l, length_frac);
@@ -1249,6 +1399,9 @@ impl AudioProcessor for SpaceConvolution {
                 wl += sh_l * shimmer_mix_gain;
                 wr += sh_r * shimmer_mix_gain;
             }
+
+            // Subtle decorrelated wet-tail modulation so long tails stay alive even after staccato notes
+            (wl, wr) = self.tail_mod.process_sample(wl, wr, mod_depth, mod_rate);
 
             // Wet tone shaping (Low Cut -> Low Shelf -> High Shelf / Damping -> High Cut)
             let slew = 0.008;
@@ -1435,6 +1588,27 @@ impl AudioProcessor for SpaceConvolution {
                 unit: "%".into(),
                 ..ParameterDescriptor::default()
             },
+            ParameterDescriptor {
+                index: 12,
+                name: "Mod".into(),
+                min: 0.0,
+                max: 100.0,
+                default_value: 0.0,
+                value: self.params[12],
+                unit: "%".into(),
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 13,
+                name: "Mod Rate".into(),
+                min: 0.10,
+                max: 4.00,
+                default_value: 0.408,
+                value: self.params[13],
+                unit: "Hz".into(),
+                display_value: Some(format!("{:.2} Hz", self.mod_rate_hz())),
+                ..ParameterDescriptor::default()
+            },
         ]
     }
 
@@ -1451,6 +1625,7 @@ impl AudioProcessor for SpaceConvolution {
                     Some(format!("{:.0} Hz", hz))
                 }
             }
+            13 => Some(format!("{:.2} Hz", 0.10 * (40.0_f32).powf(v))),
             _ => None,
         }
     }
@@ -1489,6 +1664,8 @@ impl AudioProcessor for SpaceConvolution {
         let max_pd = (self.predelay_l.len().saturating_sub(2)) as f32;
         self.predelay_smooth =
             (self.params[2].clamp(0.0, 1.0) * MAX_PREDELAY_MS * 0.001 * self.sr).min(max_pd);
+        self.pre_mod.reset();
+        self.tail_mod.reset();
         self.hp_l.reset();
         self.hp_r.reset();
         self.ls_l.reset();
@@ -1595,7 +1772,9 @@ mod tests {
         rev.set_param(9, 0.35); // Low shelf cut
         rev.set_param(10, 0.30); // High damping cut
         rev.set_param(11, 0.75); // Lush 75% Shimmer
-        // Feed 1 second of 220 Hz sine tone and verify shimmer stays bounded & finite
+        rev.set_param(12, 0.65); // Lush 65% wet modulation
+        rev.set_param(13, 0.45); // ~0.53 Hz mod rate
+        // Feed 1 second of 220 Hz sine tone and verify shimmer + modulation stay bounded & finite
         let mut tone = vec![0.0_f32; 4096];
         for i in 0..tone.len() {
             tone[i] = 0.3 * (2.0 * PI * 220.0 * i as f32 / 48000.0).sin();
@@ -1605,6 +1784,38 @@ mod tests {
             assert!(out_l.iter().all(|v| v.is_finite() && v.abs() < 4.0));
             assert!(out_r.iter().all(|v| v.is_finite() && v.abs() < 4.0));
         }
+
+        // Verify Mod creates audible stereo/phase movement compared to Mod=0%
+        let mut rev_dry_mod = SpaceConvolution::new(48000.0);
+        let mut rev_wet_mod = SpaceConvolution::new(48000.0);
+        for r in [&mut rev_dry_mod, &mut rev_wet_mod] {
+            r.set_param(1, 1.0); // 100% wet
+            r.set_param(2, 0.0); // 0 ms pre-delay
+            r.set_param(13, 0.5); // ~0.63 Hz
+        }
+        rev_dry_mod.set_param(12, 0.0);
+        rev_wet_mod.set_param(12, 0.8);
+        rev_dry_mod.reset();
+        rev_wet_mod.reset();
+        let mut a_l = vec![0.0_f32; 4096];
+        let mut a_r = vec![0.0_f32; 4096];
+        let mut b_l = vec![0.0_f32; 4096];
+        let mut b_r = vec![0.0_f32; 4096];
+        let mut diff_energy = 0.0_f32;
+        for _ in 0..6 {
+            rev_dry_mod.process(&tone, &tone, &mut a_l, &mut a_r);
+            rev_wet_mod.process(&tone, &tone, &mut b_l, &mut b_r);
+            for i in 0..tone.len() {
+                let dl = b_l[i] - a_l[i];
+                let dr = b_r[i] - a_r[i];
+                diff_energy += dl * dl + dr * dr;
+            }
+        }
+        assert!(
+            diff_energy > 1.0,
+            "Expected wet modulation to produce distinct chorus/pitch motion, diff_energy={}",
+            diff_energy
+        );
     }
 
     #[test]

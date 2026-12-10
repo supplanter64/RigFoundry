@@ -453,6 +453,8 @@ function updateSpaceVisualizerLive(el: HTMLElement, pv: IrPreviewInfo, block: Sl
   const lsNorm = block.params?.["9"] ?? 12 / 18;
   const hsNorm = block.params?.["10"] ?? 12 / 18;
   const shimNorm = block.params?.["11"] ?? 0;
+  const modNorm = block.params?.["12"] ?? 0;
+  const modRateNorm = block.params?.["13"] ?? 0.408;
 
   const host = el.querySelector<HTMLElement>("#spaceIrSvgHost");
   if (host) {
@@ -469,12 +471,14 @@ function updateSpaceVisualizerLive(el: HTMLElement, pv: IrPreviewInfo, block: Sl
     const effDur = pv.duration_secs * (0.1 + lenNorm * 0.9);
     const pdMs = Math.round(pdNorm * 250);
     const shimPct = Math.round(shimNorm * 100);
+    const modPct = Math.round(modNorm * 100);
+    const modRateHz = 0.1 * Math.pow(40, modRateNorm);
     const srLabel =
       pv.source_sample_rate && pv.source_sample_rate !== pv.sample_rate
         ? `${(pv.source_sample_rate / 1000).toFixed(1)}→${(pv.sample_rate / 1000).toFixed(0)} kHz`
         : `${(pv.sample_rate / 1000).toFixed(0)} kHz`;
     const chLabel = pv.channels >= 4 ? "4ch Stereo" : pv.channels === 2 ? "Stereo" : "Mono";
-    statsEl.textContent = `${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}${shimPct > 0 ? ` · Shimmer ${shimPct}%` : ""}`;
+    statsEl.textContent = `${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}${shimPct > 0 ? ` · Shimmer ${shimPct}%` : ""}${modPct > 0 ? ` · Mod ${modPct}% (${modRateHz.toFixed(2)} Hz)` : ""}`;
   }
   const rulerEl = el.querySelector<HTMLElement>("#spaceIrRuler");
   if (rulerEl) {
@@ -2433,6 +2437,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             const hsNorm = block.params?.["10"] ?? 12 / 18;
             const shimNorm = block.params?.["11"] ?? 0;
             const shimPct = Math.round(shimNorm * 100);
+            const modNorm = block.params?.["12"] ?? 0;
+            const modPct = Math.round(modNorm * 100);
+            const modRateHz = 0.1 * Math.pow(40, block.params?.["13"] ?? 0.408);
             const effDur = pv.duration_secs * (0.1 + lenNorm * 0.9);
             const pdMs = Math.round(pdNorm * 250);
             const srLabel =
@@ -2446,7 +2453,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
                 <div class="space-ir-title-wrap">
                   <span class="pill reverb">${pv.is_external ? "IR File" : "Built-In Space"}</span>
                   <span class="space-ir-name" title="${escapeHtml(block.file_path || pv.source_name)}">${escapeHtml(pv.source_name)}</span>
-                  <span class="space-ir-meta" id="spaceIrLiveStats">${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}${shimPct > 0 ? ` · Shimmer ${shimPct}%` : ""}</span>
+                  <span class="space-ir-meta" id="spaceIrLiveStats">${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}${shimPct > 0 ? ` · Shimmer ${shimPct}%` : ""}${modPct > 0 ? ` · Mod ${modPct}% (${modRateHz.toFixed(2)} Hz)` : ""}</span>
                 </div>
                 <div class="space-ir-actions">
                   <button type="button" class="btn" id="prevCapBtn" style="padding:4px 8px" title="Previous reverb IR in folder">‹</button>
@@ -2643,6 +2650,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
               const hz = 1000 * Math.pow(20, n);
               return hz >= 1000 ? `${(hz / 1000).toFixed(1)} kHz` : `${Math.round(hz)} Hz`;
             }
+            if (isConvReverb && p.index === 13) {
+              return `${(0.1 * Math.pow(40, n)).toFixed(2)} Hz`;
+            }
             if (isPanParam) {
               const pan = Math.round((n * 2 - 1) * 100);
               return pan === 0 ? "C" : pan < 0 ? `L${-pan}` : `R${pan}`;
@@ -2652,11 +2662,23 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             const num = Math.abs(p.max - p.min) >= 50 ? Math.round(scaled).toString() : scaled.toFixed(1);
             return p.unit ? `${num} ${p.unit}` : `${Math.round(n * 100)} %`;
           },
-          parseValue: isPanParam
-            ? parsePan
-            : p.unit
-              ? parseLinear(p.min, p.max, isHzUnit)
-              : parsePercent,
+          parseValue:
+            isConvReverb && (p.index === 4 || p.index === 5 || p.index === 13)
+              ? (raw: string): number | null => {
+                  const m = raw.trim().toLowerCase().match(/^([+-]?\d*\.?\d+)\s*(k)?/);
+                  if (!m) return null;
+                  let hz = parseFloat(m[1]);
+                  if (!Number.isFinite(hz) || hz <= 0) return null;
+                  if (m[2] === "k") hz *= 1000;
+                  const [minHz, ratio] =
+                    p.index === 4 ? [20, 50] : p.index === 5 ? [1000, 20] : [0.1, 40];
+                  return Math.max(0, Math.min(1, Math.log(hz / minHz) / Math.log(ratio)));
+                }
+              : isPanParam
+                ? parsePan
+                : p.unit
+                  ? parseLinear(p.min, p.max, isHzUnit)
+                  : parsePercent,
           mode,
           onChange: (n) => {
             lastRichDisp = null;
@@ -2664,7 +2686,15 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             if (
               isConvReverb &&
               rt?.ir_preview &&
-              (p.index === 2 || p.index === 3 || p.index === 4 || p.index === 5 || p.index === 9 || p.index === 10 || p.index === 11)
+              (p.index === 2 ||
+                p.index === 3 ||
+                p.index === 4 ||
+                p.index === 5 ||
+                p.index === 9 ||
+                p.index === 10 ||
+                p.index === 11 ||
+                p.index === 12 ||
+                p.index === 13)
             ) {
               updateSpaceVisualizerLive(el, rt.ir_preview, block);
             }

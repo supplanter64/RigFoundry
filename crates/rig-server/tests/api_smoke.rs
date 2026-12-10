@@ -1610,7 +1610,9 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
 
     let st = engine.full_state();
     let rt = st.slot_runtimes[0].as_ref().expect("slot 0 runtime");
-    assert_eq!(rt.params.len(), 12);
+    assert_eq!(rt.params.len(), 14);
+    assert_eq!(rt.params[12].name, "Mod");
+    assert_eq!(rt.params[13].name, "Mod Rate");
     let pv = rt.ir_preview.as_ref().expect("Space Convolution should expose ir_preview");
     assert!(!pv.is_external);
     assert!(pv.source_name.contains("Large Hall"));
