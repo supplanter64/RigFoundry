@@ -848,6 +848,87 @@ fn build_ir_preview(ir: &LoadedIr, engine_sr: u32) -> IrPreviewInfo {
     }
 }
 
+/// Dual-head Hann-windowed granular +1 octave pitch shifter for lush stereo Shimmer reverb.
+/// Uses slight L/R detuning (1.997x / 2.003x) and internal band-limiting (240 Hz – 5.5 kHz)
+/// so the octave halo sits silkily behind guitar chords without harshness or ringing.
+struct OctaveShimmer {
+    buf: Vec<f32>,
+    write_pos: usize,
+    phase: f32,
+    window_samples: f32,
+    rate_delta: f32, // read_speed - 1.0 (≈ +1.0 for +12 st octave up)
+    hp: SmoothedBiquad,
+    lp: SmoothedBiquad,
+}
+
+impl OctaveShimmer {
+    fn new(sr: f32, pitch_ratio: f32) -> Self {
+        let win = ((0.048 * sr) as usize).max(512);
+        let buf_len = (win * 2).next_power_of_two();
+        let mut hp = SmoothedBiquad::default();
+        let mut lp = SmoothedBiquad::default();
+        hp.snap_params(BiquadMode::LowCut, sr, 240.0, 0.707, 0.0);
+        lp.snap_params(BiquadMode::HighCut, sr, 5500.0, 0.707, 0.0);
+        Self {
+            buf: vec![0.0; buf_len],
+            write_pos: 0,
+            phase: 0.0,
+            window_samples: win as f32,
+            rate_delta: (pitch_ratio - 1.0).max(0.5),
+            hp,
+            lp,
+        }
+    }
+
+    #[inline]
+    fn read_linear(&self, delay_samples: f32) -> f32 {
+        let mask = self.buf.len() - 1;
+        let d_int = delay_samples as usize;
+        let frac = delay_samples - d_int as f32;
+        let i0 = self.write_pos.wrapping_sub(d_int) & mask;
+        let i1 = self.write_pos.wrapping_sub(d_int + 1) & mask;
+        self.buf[i0] + (self.buf[i1] - self.buf[i0]) * frac
+    }
+
+    #[inline]
+    fn process_sample(&mut self, x: f32) -> f32 {
+        let mask = self.buf.len() - 1;
+        self.buf[self.write_pos] = x;
+
+        // Two overlapping heads separated by 0.5 phase, sweeping delay from window -> 0
+        // (for +1 octave up, delay decreases by ~1 sample per sample).
+        let p1 = self.phase;
+        let p2 = (p1 + 0.5) - (p1 + 0.5).floor();
+
+        let d1 = 2.0 + (1.0 - p1) * self.window_samples;
+        let d2 = 2.0 + (1.0 - p2) * self.window_samples;
+
+        // Complementary Hann/sin^2 crossfade window (w1 + w2 = 1.0 identically)
+        let w1 = 0.5 * (1.0 - (2.0 * PI * p1).cos());
+        let w2 = 0.5 * (1.0 - (2.0 * PI * p2).cos());
+
+        let y = self.read_linear(d1) * w1 + self.read_linear(d2) * w2;
+
+        self.write_pos = (self.write_pos + 1) & mask;
+        self.phase += self.rate_delta / self.window_samples;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+
+        // Gentle band-limiting & soft-limiting for silky shimmer bloom
+        let filtered = self.lp.process(self.hp.process(y, 0.01), 0.01);
+        (filtered * 1.15).tanh() * 0.87
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.write_pos = 0;
+        self.phase = 0.0;
+        self.hp.reset();
+        self.lp.reset();
+    }
+}
+
 /// Space Designer–inspired Stereo Convolution Reverb (`builtin:conv_reverb`).
 pub struct SpaceConvolution {
     sr: f32,
@@ -861,7 +942,10 @@ pub struct SpaceConvolution {
     /// 6: Width (0..150%)
     /// 7: Reverse (Off / On)
     /// 8: Output (-12..+12 dB)
-    params: [f32; 9],
+    /// 9: Low Shelf (-12..+6 dB @ 220 Hz)
+    /// 10: High Shelf / Damping (-12..+6 dB @ 3.2 kHz)
+    /// 11: Shimmer (0..100% octave-up stereo halo blooming through the space)
+    params: [f32; 12],
     active_space_idx: usize,
     active_reverse: bool,
 
@@ -881,11 +965,21 @@ pub struct SpaceConvolution {
     predelay_pos: usize,
     predelay_smooth: f32,
 
-    // Wet-path tone shaping filters
+    // Wet-path tone shaping filters (Low Cut, Low Shelf, High Shelf / Damping, High Cut)
     hp_l: SmoothedBiquad,
     hp_r: SmoothedBiquad,
+    ls_l: SmoothedBiquad,
+    ls_r: SmoothedBiquad,
+    hs_l: SmoothedBiquad,
+    hs_r: SmoothedBiquad,
     lp_l: SmoothedBiquad,
     lp_r: SmoothedBiquad,
+
+    // Stereo +1 octave shimmer pitch shifters + bounded feedback state
+    shimmer_l: OctaveShimmer,
+    shimmer_r: OctaveShimmer,
+    shimmer_fb_l: f32,
+    shimmer_fb_r: f32,
 }
 
 impl SpaceConvolution {
@@ -918,7 +1012,7 @@ impl SpaceConvolution {
         let max_pd = ((MAX_PREDELAY_MS * 0.001 * sr) as usize).max(16) + 16;
         let mut s = Self {
             sr,
-            params: [0.0, 0.32, 0.06, 1.0, 0.10, 0.42, 0.667, 0.0, 0.5],
+            params: [0.0, 0.32, 0.06, 1.0, 0.10, 0.42, 0.667, 0.0, 0.5, 12.0 / 18.0, 12.0 / 18.0, 0.0],
             active_space_idx: 0,
             active_reverse: false,
             head_fft,
@@ -934,8 +1028,16 @@ impl SpaceConvolution {
             predelay_smooth: 0.06 * MAX_PREDELAY_MS * 0.001 * sr,
             hp_l: SmoothedBiquad::default(),
             hp_r: SmoothedBiquad::default(),
+            ls_l: SmoothedBiquad::default(),
+            ls_r: SmoothedBiquad::default(),
+            hs_l: SmoothedBiquad::default(),
+            hs_r: SmoothedBiquad::default(),
             lp_l: SmoothedBiquad::default(),
             lp_r: SmoothedBiquad::default(),
+            shimmer_l: OctaveShimmer::new(sr, 1.997),
+            shimmer_r: OctaveShimmer::new(sr, 2.003),
+            shimmer_fb_l: 0.0,
+            shimmer_fb_r: 0.0,
         };
         s.update_filters(true);
         s
@@ -956,17 +1058,35 @@ impl SpaceConvolution {
         1000.0 * (20.0_f32).powf(self.params[5])
     }
 
+    fn low_shelf_db(&self) -> f32 {
+        -12.0 + self.params[9] * 18.0
+    }
+
+    fn high_shelf_db(&self) -> f32 {
+        -12.0 + self.params[10] * 18.0
+    }
+
     fn update_filters(&mut self, snap: bool) {
         let hp = self.low_cut_hz().clamp(20.0, self.sr * 0.42);
         let lp = self.high_cut_hz().clamp(400.0, self.sr * 0.46);
+        let ls_db = self.low_shelf_db();
+        let hs_db = self.high_shelf_db();
         if snap {
             self.hp_l.snap_params(BiquadMode::LowCut, self.sr, hp, 0.707, 0.0);
             self.hp_r.snap_params(BiquadMode::LowCut, self.sr, hp, 0.707, 0.0);
+            self.ls_l.snap_params(BiquadMode::LowShelf, self.sr, 220.0, 0.707, ls_db);
+            self.ls_r.snap_params(BiquadMode::LowShelf, self.sr, 220.0, 0.707, ls_db);
+            self.hs_l.snap_params(BiquadMode::HighShelf, self.sr, 3200.0, 0.707, hs_db);
+            self.hs_r.snap_params(BiquadMode::HighShelf, self.sr, 3200.0, 0.707, hs_db);
             self.lp_l.snap_params(BiquadMode::HighCut, self.sr, lp, 0.707, 0.0);
             self.lp_r.snap_params(BiquadMode::HighCut, self.sr, lp, 0.707, 0.0);
         } else {
             self.hp_l.set_target_params(BiquadMode::LowCut, self.sr, hp, 0.707, 0.0);
             self.hp_r.set_target_params(BiquadMode::LowCut, self.sr, hp, 0.707, 0.0);
+            self.ls_l.set_target_params(BiquadMode::LowShelf, self.sr, 220.0, 0.707, ls_db);
+            self.ls_r.set_target_params(BiquadMode::LowShelf, self.sr, 220.0, 0.707, ls_db);
+            self.hs_l.set_target_params(BiquadMode::HighShelf, self.sr, 3200.0, 0.707, hs_db);
+            self.hs_r.set_target_params(BiquadMode::HighShelf, self.sr, 3200.0, 0.707, hs_db);
             self.lp_l.set_target_params(BiquadMode::HighCut, self.sr, lp, 0.707, 0.0);
             self.lp_r.set_target_params(BiquadMode::HighCut, self.sr, lp, 0.707, 0.0);
         }
@@ -1021,6 +1141,10 @@ impl AudioProcessor for SpaceConvolution {
         let length_frac = 0.10 + self.params[3].clamp(0.0, 1.0) * 0.90;
         let width = self.params[6].clamp(0.0, 1.0) * 1.5;
         let out_trim = db_to_lin(-12.0 + self.params[8].clamp(0.0, 1.0) * 24.0);
+        let shimmer = self.params[11].clamp(0.0, 1.0);
+        let shimmer_active = shimmer > 0.002;
+        let shimmer_fb_gain = shimmer * 0.26;
+        let shimmer_mix_gain = shimmer * 0.55;
 
         let pd_len = self.predelay_l.len();
         let target_pd = (self.params[2].clamp(0.0, 1.0) * MAX_PREDELAY_MS * 0.001 * self.sr)
@@ -1049,14 +1173,45 @@ impl AudioProcessor for SpaceConvolution {
             };
             self.predelay_pos = (self.predelay_pos + 1) % pd_len;
 
-            // Stereo partitioned convolution
-            let mut wl = self.conv_l.process_sample(conv_in_l, length_frac);
-            let mut wr = self.conv_r.process_sample(conv_in_r, length_frac);
+            // Feed gentle octave-up shimmer feedback back into the convolver so shimmer blooms in the IR space
+            let feed_l = if shimmer_active {
+                conv_in_l + self.shimmer_fb_l * shimmer_fb_gain
+            } else {
+                self.shimmer_fb_l = 0.0;
+                conv_in_l
+            };
+            let feed_r = if shimmer_active {
+                conv_in_r + self.shimmer_fb_r * shimmer_fb_gain
+            } else {
+                self.shimmer_fb_r = 0.0;
+                conv_in_r
+            };
 
-            // Wet tone shaping (Low Cut + High Cut)
+            // Stereo partitioned convolution
+            let mut wl = self.conv_l.process_sample(feed_l, length_frac);
+            let mut wr = self.conv_r.process_sample(feed_r, length_frac);
+
+            // Octave-up stereo shimmer halo (cross-fed L<->R slightly for wide ambient bloom)
+            if shimmer_active {
+                let sh_l = self.shimmer_l.process_sample(wl);
+                let sh_r = self.shimmer_r.process_sample(wr);
+                self.shimmer_fb_l = sh_r;
+                self.shimmer_fb_r = sh_l;
+                wl += sh_l * shimmer_mix_gain;
+                wr += sh_r * shimmer_mix_gain;
+            }
+
+            // Wet tone shaping (Low Cut -> Low Shelf -> High Shelf / Damping -> High Cut)
             let slew = 0.008;
-            wl = self.lp_l.process(self.hp_l.process(wl, slew), slew);
-            wr = self.lp_r.process(self.hp_r.process(wr, slew), slew);
+            wl = self.hp_l.process(wl, slew);
+            wl = self.ls_l.process(wl, slew);
+            wl = self.hs_l.process(wl, slew);
+            wl = self.lp_l.process(wl, slew);
+
+            wr = self.hp_r.process(wr, slew);
+            wr = self.ls_r.process(wr, slew);
+            wr = self.hs_r.process(wr, slew);
+            wr = self.lp_r.process(wr, slew);
 
             // M/S stereo width on wet signal
             let mid = 0.5 * (wl + wr);
@@ -1085,7 +1240,7 @@ impl AudioProcessor for SpaceConvolution {
                     }
                 }
             }
-            4 | 5 => self.update_filters(false),
+            4 | 5 | 9 | 10 => self.update_filters(false),
             7 => {
                 let rev = v >= 0.5;
                 if rev != self.active_reverse {
@@ -1201,6 +1356,36 @@ impl AudioProcessor for SpaceConvolution {
                 unit: "dB".into(),
                 ..ParameterDescriptor::default()
             },
+            ParameterDescriptor {
+                index: 9,
+                name: "Low Shelf".into(),
+                min: -12.0,
+                max: 6.0,
+                default_value: 12.0 / 18.0,
+                value: self.params[9],
+                unit: "dB".into(),
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 10,
+                name: "High Damp".into(),
+                min: -12.0,
+                max: 6.0,
+                default_value: 12.0 / 18.0,
+                value: self.params[10],
+                unit: "dB".into(),
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 11,
+                name: "Shimmer".into(),
+                min: 0.0,
+                max: 100.0,
+                default_value: 0.0,
+                value: self.params[11],
+                unit: "%".into(),
+                ..ParameterDescriptor::default()
+            },
         ]
     }
 
@@ -1257,8 +1442,16 @@ impl AudioProcessor for SpaceConvolution {
             (self.params[2].clamp(0.0, 1.0) * MAX_PREDELAY_MS * 0.001 * self.sr).min(max_pd);
         self.hp_l.reset();
         self.hp_r.reset();
+        self.ls_l.reset();
+        self.ls_r.reset();
+        self.hs_l.reset();
+        self.hs_r.reset();
         self.lp_l.reset();
         self.lp_r.reset();
+        self.shimmer_l.reset();
+        self.shimmer_r.reset();
+        self.shimmer_fb_l = 0.0;
+        self.shimmer_fb_r = 0.0;
     }
 }
 
@@ -1338,14 +1531,24 @@ mod tests {
         let energy: f32 = out_l.iter().map(|v| v * v).sum();
         assert!(energy > 1e-3 && energy.is_finite(), "Expected lush wet tail energy, got {}", energy);
 
-        // Switch to Combo Spring + Reverse + 30% Length
+        // Switch to Combo Spring + Reverse + 30% Length + Shimmer + Wet EQ shelves
         rev.set_param(0, 3.0 / 5.0);
         assert!(rev.ir_preview().unwrap().source_name.contains("Combo Spring"));
         rev.set_param(7, 1.0); // Reverse ON
         rev.set_param(3, 0.25); // Short length
-        rev.process(&in_l, &in_r, &mut out_l, &mut out_r);
-        assert!(out_l.iter().all(|v| v.is_finite()));
-        assert!(out_r.iter().all(|v| v.is_finite()));
+        rev.set_param(9, 0.35); // Low shelf cut
+        rev.set_param(10, 0.30); // High damping cut
+        rev.set_param(11, 0.75); // Lush 75% Shimmer
+        // Feed 1 second of 220 Hz sine tone and verify shimmer stays bounded & finite
+        let mut tone = vec![0.0_f32; 4096];
+        for i in 0..tone.len() {
+            tone[i] = 0.3 * (2.0 * PI * 220.0 * i as f32 / 48000.0).sin();
+        }
+        for _ in 0..12 {
+            rev.process(&tone, &tone, &mut out_l, &mut out_r);
+            assert!(out_l.iter().all(|v| v.is_finite() && v.abs() < 4.0));
+            assert!(out_r.iter().all(|v| v.is_finite() && v.abs() < 4.0));
+        }
     }
 
     #[test]

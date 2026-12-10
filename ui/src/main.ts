@@ -339,24 +339,142 @@ function renderSpaceIrSvg(
   `;
 }
 
+function renderSpaceEqSvg(
+  lowCutNorm: number,
+  highCutNorm: number,
+  lowShelfNorm: number,
+  highShelfNorm: number,
+  sr: number,
+): string {
+  const W = 280;
+  const H = 112;
+  const fs = Math.max(8000, sr || 48000);
+  const hpHz = 20 * Math.pow(50, Math.max(0, Math.min(1, lowCutNorm)));
+  const lpHz = 1000 * Math.pow(20, Math.max(0, Math.min(1, highCutNorm)));
+  const lsDb = -12 + Math.max(0, Math.min(1, lowShelfNorm)) * 18;
+  const hsDb = -12 + Math.max(0, Math.min(1, highShelfNorm)) * 18;
+
+  type Bq = { b0: number; b1: number; b2: number; a1: number; a2: number };
+  const makeBq = (mode: "hp" | "lp" | "ls" | "hs", fc: number, gainDb: number): Bq => {
+    const w0 = (2 * Math.PI * Math.min(fc, fs * 0.46)) / fs;
+    const cosw = Math.cos(w0);
+    const sinw = Math.sin(w0);
+    const alpha = sinw / (2 * 0.7071);
+    const A = Math.pow(10, gainDb / 40);
+    let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+    if (mode === "hp") {
+      b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2;
+      a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+    } else if (mode === "lp") {
+      b0 = (1 - cosw) / 2; b1 = 1 - cosw; b2 = (1 - cosw) / 2;
+      a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+    } else if (mode === "ls") {
+      const sq = 2 * Math.sqrt(A) * alpha;
+      b0 = A * (A + 1 - (A - 1) * cosw + sq);
+      b1 = 2 * A * (A - 1 - (A + 1) * cosw);
+      b2 = A * (A + 1 - (A - 1) * cosw - sq);
+      a0 = A + 1 + (A - 1) * cosw + sq;
+      a1 = -2 * (A - 1 + (A + 1) * cosw);
+      a2 = A + 1 + (A - 1) * cosw - sq;
+    } else {
+      const sq = 2 * Math.sqrt(A) * alpha;
+      b0 = A * (A + 1 + (A - 1) * cosw + sq);
+      b1 = -2 * A * (A - 1 + (A + 1) * cosw);
+      b2 = A * (A + 1 + (A - 1) * cosw - sq);
+      a0 = A + 1 - (A - 1) * cosw + sq;
+      a1 = 2 * (A - 1 - (A + 1) * cosw);
+      a2 = A + 1 - (A - 1) * cosw - sq;
+    }
+    return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+  };
+
+  const filters = [
+    makeBq("hp", hpHz, 0),
+    makeBq("ls", 220, lsDb),
+    makeBq("hs", 3200, hsDb),
+    makeBq("lp", lpHz, 0),
+  ];
+
+  const magSq = (bq: Bq, w: number): number => {
+    const c1 = Math.cos(w), s1 = Math.sin(w);
+    const c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+    const nr = bq.b0 + bq.b1 * c1 + bq.b2 * c2;
+    const ni = -(bq.b1 * s1 + bq.b2 * s2);
+    const dr = 1 + bq.a1 * c1 + bq.a2 * c2;
+    const di = -(bq.a1 * s1 + bq.a2 * s2);
+    return (nr * nr + ni * ni) / Math.max(1e-12, dr * dr + di * di);
+  };
+
+  // Plot 20 Hz .. 20 kHz log-spaced, +12 dB .. -24 dB vertical range
+  const dbToY = (db: number) => {
+    const clamped = Math.max(-24, Math.min(12, db));
+    return ((12 - clamped) / 36) * (H - 12) + 6;
+  };
+  const y0 = dbToY(0);
+  const pts: string[] = [];
+  const N = 64;
+  for (let i = 0; i < N; i++) {
+    const u = i / (N - 1);
+    const freq = 20 * Math.pow(1000, u);
+    const w = (2 * Math.PI * freq) / fs;
+    let m2 = 1;
+    for (const f of filters) m2 *= magSq(f, w);
+    const db = 10 * Math.log10(Math.max(1e-6, m2));
+    pts.push(`${(u * W).toFixed(1)},${dbToY(db).toFixed(1)}`);
+  }
+  const fillPoly = `0,${H} ${pts.join(" ")} ${W},${H}`;
+  const gridF = [100, 1000, 10000].map((f) => {
+    const x = (Math.log(f / 20) / Math.log(1000)) * W;
+    return `<line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${H}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,4" />`;
+  }).join("");
+
+  return `
+    <svg class="space-ir-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="spEqFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#3ddc97" stop-opacity="0.34" />
+          <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.03" />
+        </linearGradient>
+      </defs>
+      ${gridF}
+      <line x1="0" y1="${y0.toFixed(1)}" x2="${W}" y2="${y0.toFixed(1)}" stroke="rgba(255,255,255,0.16)" stroke-width="1" />
+      <polygon points="${fillPoly}" fill="url(#spEqFill)" />
+      <polyline points="${pts.join(" ")}" fill="none" stroke="#3ddc97" stroke-width="2" />
+    </svg>
+  `;
+}
+
 function updateSpaceVisualizerLive(el: HTMLElement, pv: IrPreviewInfo, block: SlotBlock) {
-  const host = el.querySelector<HTMLElement>("#spaceIrSvgHost");
-  if (!host) return;
   const pdNorm = block.params?.["2"] ?? 0.06;
   const lenNorm = block.params?.["3"] ?? 1.0;
+  const lcNorm = block.params?.["4"] ?? 0.10;
+  const hcNorm = block.params?.["5"] ?? 0.42;
   const revOn = (block.params?.["7"] ?? 0) >= 0.5;
-  host.innerHTML = renderSpaceIrSvg(pv, pdNorm, lenNorm, revOn);
+  const lsNorm = block.params?.["9"] ?? 12 / 18;
+  const hsNorm = block.params?.["10"] ?? 12 / 18;
+  const shimNorm = block.params?.["11"] ?? 0;
+
+  const host = el.querySelector<HTMLElement>("#spaceIrSvgHost");
+  if (host) {
+    host.classList.toggle("shimmer-on", shimNorm > 0.01);
+    host.innerHTML = renderSpaceIrSvg(pv, pdNorm, lenNorm, revOn);
+  }
+  const eqHost = el.querySelector<HTMLElement>("#spaceEqSvgHost");
+  if (eqHost) {
+    eqHost.innerHTML = `<span class="space-eq-label">Wet EQ &amp; Damp</span>${renderSpaceEqSvg(lcNorm, hcNorm, lsNorm, hsNorm, pv.sample_rate)}`;
+  }
 
   const statsEl = el.querySelector<HTMLElement>("#spaceIrLiveStats");
   if (statsEl) {
     const effDur = pv.duration_secs * (0.1 + lenNorm * 0.9);
     const pdMs = Math.round(pdNorm * 250);
+    const shimPct = Math.round(shimNorm * 100);
     const srLabel =
       pv.source_sample_rate && pv.source_sample_rate !== pv.sample_rate
         ? `${(pv.source_sample_rate / 1000).toFixed(1)}→${(pv.sample_rate / 1000).toFixed(0)} kHz`
         : `${(pv.sample_rate / 1000).toFixed(0)} kHz`;
     const chLabel = pv.channels >= 4 ? "4ch Stereo" : pv.channels === 2 ? "Stereo" : "Mono";
-    statsEl.textContent = `${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}`;
+    statsEl.textContent = `${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}${shimPct > 0 ? ` · Shimmer ${shimPct}%` : ""}`;
   }
   const rulerEl = el.querySelector<HTMLElement>("#spaceIrRuler");
   if (rulerEl) {
@@ -2308,7 +2426,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             const pv = rt.ir_preview!;
             const pdNorm = block.params?.["2"] ?? 0.06;
             const lenNorm = block.params?.["3"] ?? 1.0;
+            const lcNorm = block.params?.["4"] ?? 0.10;
+            const hcNorm = block.params?.["5"] ?? 0.42;
             const revOn = (block.params?.["7"] ?? 0) >= 0.5;
+            const lsNorm = block.params?.["9"] ?? 12 / 18;
+            const hsNorm = block.params?.["10"] ?? 12 / 18;
+            const shimNorm = block.params?.["11"] ?? 0;
+            const shimPct = Math.round(shimNorm * 100);
             const effDur = pv.duration_secs * (0.1 + lenNorm * 0.9);
             const pdMs = Math.round(pdNorm * 250);
             const srLabel =
@@ -2322,7 +2446,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
                 <div class="space-ir-title-wrap">
                   <span class="pill reverb">${pv.is_external ? "IR File" : "Built-In Space"}</span>
                   <span class="space-ir-name" title="${escapeHtml(block.file_path || pv.source_name)}">${escapeHtml(pv.source_name)}</span>
-                  <span class="space-ir-meta" id="spaceIrLiveStats">${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}</span>
+                  <span class="space-ir-meta" id="spaceIrLiveStats">${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}${shimPct > 0 ? ` · Shimmer ${shimPct}%` : ""}</span>
                 </div>
                 <div class="space-ir-actions">
                   <button type="button" class="btn" id="prevCapBtn" style="padding:4px 8px" title="Previous reverb IR in folder">‹</button>
@@ -2331,15 +2455,32 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
                   <button type="button" class="btn primary" id="browseIrBtn" style="padding:4px 10px;font-size:12px">Browse Reverb IRs…</button>
                 </div>
               </div>
-              <div class="space-ir-canvas-wrap" id="spaceIrSvgHost">
-                ${renderSpaceIrSvg(pv, pdNorm, lenNorm, revOn)}
-              </div>
-              <div class="space-ir-ruler" id="spaceIrRuler">
-                <span>0.0s</span>
-                <span>${(totalAxis * 0.25).toFixed(2)}s</span>
-                <span>${(totalAxis * 0.5).toFixed(2)}s</span>
-                <span>${(totalAxis * 0.75).toFixed(2)}s</span>
-                <span>${totalAxis.toFixed(2)}s</span>
+              <div class="space-ir-grid">
+                <div class="space-ir-pane">
+                  <div class="space-ir-canvas-wrap ${shimNorm > 0.01 ? "shimmer-on" : ""}" id="spaceIrSvgHost">
+                    ${renderSpaceIrSvg(pv, pdNorm, lenNorm, revOn)}
+                  </div>
+                  <div class="space-ir-ruler" id="spaceIrRuler">
+                    <span>0.0s</span>
+                    <span>${(totalAxis * 0.25).toFixed(2)}s</span>
+                    <span>${(totalAxis * 0.5).toFixed(2)}s</span>
+                    <span>${(totalAxis * 0.75).toFixed(2)}s</span>
+                    <span>${totalAxis.toFixed(2)}s</span>
+                  </div>
+                </div>
+                <div class="space-ir-pane">
+                  <div class="space-eq-wrap" id="spaceEqSvgHost">
+                    <span class="space-eq-label">Wet EQ &amp; Damp</span>
+                    ${renderSpaceEqSvg(lcNorm, hcNorm, lsNorm, hsNorm, pv.sample_rate)}
+                  </div>
+                  <div class="space-ir-ruler">
+                    <span>20Hz</span>
+                    <span>100Hz</span>
+                    <span>1kHz</span>
+                    <span>10kHz</span>
+                    <span>20k</span>
+                  </div>
+                </div>
               </div>
             </div>`;
           })()
@@ -2520,7 +2661,11 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           onChange: (n) => {
             lastRichDisp = null;
             block.params[String(p.index)] = n;
-            if (isConvReverb && rt?.ir_preview && (p.index === 2 || p.index === 3)) {
+            if (
+              isConvReverb &&
+              rt?.ir_preview &&
+              (p.index === 2 || p.index === 3 || p.index === 4 || p.index === 5 || p.index === 9 || p.index === 10 || p.index === 11)
+            ) {
               updateSpaceVisualizerLive(el, rt.ir_preview, block);
             }
             sendParamThrottled(slot, p.index, n);
