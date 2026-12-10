@@ -4,8 +4,8 @@ use crate::tuner::TUNER_RING_SIZE;
 use anyhow::Result;
 use parking_lot::Mutex;
 use rig_core::{
-    GlobalEqConfig, InputConfig, MixConfig, OutputConfig, ParameterDescriptor, PluginPresetInfo,
-    RoutingTopology, SlotStrip, TunerReading, DEFAULT_SLOTS, MAX_SLOTS, MIN_SLOTS,
+    GlobalEqConfig, InputConfig, IrPreviewInfo, MixConfig, OutputConfig, ParameterDescriptor,
+    PluginPresetInfo, RoutingTopology, SlotStrip, TunerReading, DEFAULT_SLOTS, MAX_SLOTS, MIN_SLOTS,
 };
 use rtrb::Consumer;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -38,6 +38,10 @@ pub trait AudioProcessor: Send {
     }
     fn set_file(&mut self, _path: &str) -> Result<()> {
         Ok(())
+    }
+    /// Optional compact stereo IR waveform & metadata preview for convolution reverb/cab UIs.
+    fn ir_preview(&self) -> Option<IrPreviewInfo> {
+        None
     }
     fn presets(&self) -> Vec<PluginPresetInfo> {
         Vec::new()

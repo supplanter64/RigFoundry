@@ -737,6 +737,43 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
 }
 .slot-rename-btn:hover { color: var(--text); background: var(--btn); border-color: var(--btn-line); }
+
+/* Space Designer–inspired Convolution Reverb IR Waveform & Envelope Visualizer */
+.space-ir-card {
+  margin-bottom: 14px; padding: 12px 14px;
+  background: linear-gradient(180deg, rgba(16,22,28,.85), rgba(12,15,20,.92));
+  border: 1px solid color-mix(in srgb, var(--cat-reverb, #4cc9f0) 35%, var(--line));
+  border-radius: 10px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.space-ir-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.space-ir-title-wrap {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+}
+.space-ir-name {
+  font-size: 13px; font-weight: 700; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px;
+}
+.space-ir-meta {
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.space-ir-actions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.space-ir-canvas-wrap {
+  position: relative; width: 100%; height: 112px;
+  background: radial-gradient(ellipse at 25% 50%, rgba(76,201,240,.10), rgba(8,10,14,.92) 75%);
+  border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
+}
+.space-ir-svg {
+  display: block; width: 100%; height: 100%;
+}
+.space-ir-ruler {
+  display: flex; justify-content: space-between; font-size: 10px;
+  color: var(--muted); font-variant-numeric: tabular-nums; padding: 0 2px;
+}
 .ed-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .ed-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; min-width: 0; }
 .ed-actions .select-field { max-width: min(220px, 100%); min-width: 0; }

@@ -1,5 +1,6 @@
 pub mod biquad;
 pub mod builtins;
+pub mod conv_reverb;
 pub mod graph;
 pub mod nam;
 pub mod spectrum;

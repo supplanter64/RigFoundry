@@ -7,11 +7,11 @@ use rig_audio::{
 };
 use rig_core::{
     AppConfig, BlockPreset, BlockPresetSummary, ExpressionPedalAssignment, FootswitchAssignment,
-    GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig, MidiBinding, MidiTarget,
-    MidiTrigger, MixConfig, OutputConfig, ParamOverride, ParameterDescriptor, PluginDescriptor,
-    PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology, SceneSlotState, Setlist,
-    SlotBlock, SlotStrip, Storage, TelemetryFrame, UiProfilesConfig, MAX_EXPRESSION_PEDALS,
-    MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
+    GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig, IrPreviewInfo, MidiBinding,
+    MidiTarget, MidiTrigger, MixConfig, OutputConfig, ParamOverride, ParameterDescriptor,
+    PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology,
+    SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame, UiProfilesConfig,
+    MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
 };
 use rig_dsp::{
     compute_eq_curve, ChromaticTuner, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer,
@@ -36,6 +36,7 @@ struct CachedSlotRuntime {
     has_gui: bool,
     gui_open_flag: Option<Arc<AtomicBool>>,
     ui_controller: Option<Arc<dyn rig_dsp::PluginUiController>>,
+    ir_preview: Option<IrPreviewInfo>,
 }
 
 impl CachedSlotRuntime {
@@ -46,6 +47,7 @@ impl CachedSlotRuntime {
             has_gui: proc.supports_native_gui(),
             gui_open_flag: proc.gui_open_flag(),
             ui_controller: proc.ui_controller(),
+            ir_preview: proc.ir_preview(),
         }
     }
 }
@@ -70,7 +72,10 @@ struct WarmPluginEntry {
 }
 
 fn should_pool_uid(uid: &str) -> bool {
-    !uid.starts_with("builtin:") || uid == "builtin:nam" || uid == "builtin:ir_cab"
+    !uid.starts_with("builtin:")
+        || uid == "builtin:nam"
+        || uid == "builtin:ir_cab"
+        || uid == "builtin:conv_reverb"
 }
 
 fn compute_slot_state_hash(block: &SlotBlock) -> u64 {
@@ -142,6 +147,8 @@ pub struct SlotRuntimeDto {
     pub params: Vec<ParameterDescriptor>,
     pub presets: Vec<PluginPresetInfo>,
     pub has_gui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_preview: Option<IrPreviewInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -826,6 +833,7 @@ impl RigEngine {
                         params,
                         presets: rt.presets.clone(),
                         has_gui: rt.has_gui,
+                        ir_preview: rt.ir_preview.clone(),
                     }
                 })
             })
@@ -3192,15 +3200,34 @@ impl RigEngine {
         if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
             m.state_hash = None;
         }
-        let mut rig = self.active_rig.lock();
-        let label = if let Some(b) = rig.slots[slot].as_mut() {
-            b.params.insert(param_index, v);
-            format!("{} param {}", b.name, param_index)
-        } else {
-            return Ok(());
+        let (label, conv_space_update) = {
+            let mut rig = self.active_rig.lock();
+            if let Some(b) = rig.slots[slot].as_mut() {
+                b.params.insert(param_index, v);
+                let conv_upd = if b.plugin_uid == "builtin:conv_reverb"
+                    && param_index == 0
+                    && b.file_path.as_deref().map(str::trim).unwrap_or("").is_empty()
+                {
+                    let max_idx = rig_dsp::conv_reverb::BUILTIN_SPACES.len().saturating_sub(1);
+                    Some((v * max_idx as f32).round() as usize)
+                } else {
+                    None
+                };
+                (format!("{} param {}", b.display_name(), param_index), conv_upd)
+            } else {
+                return Ok(());
+            }
         };
-        let snap = rig.clone();
-        drop(rig);
+        if let Some(space_idx) = conv_space_update {
+            let sr = self.audio.lock().handle.sample_rate();
+            let pv = rig_dsp::conv_reverb::preview_for_builtin_space(space_idx, sr);
+            if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
+                if let Some(ref mut rt_arc) = m.runtime {
+                    Arc::make_mut(rt_arc).ir_preview = Some(pv);
+                }
+            }
+        }
+        let snap = self.active_rig.lock().clone();
 
         self.record_rig_edit(
             label,
@@ -3549,6 +3576,10 @@ impl RigEngine {
                     .unwrap_or_default();
                 let kind = if slot_uid == "builtin:nam" || ext_kind == "nam" {
                     Some("nam")
+                } else if slot_uid == "builtin:conv_reverb"
+                    || matches!(ext_kind.as_str(), "sdir" | "aif" | "aiff" | "aifc")
+                {
+                    Some("reverb")
                 } else if slot_uid == "builtin:ir_cab" || ext_kind == "wav" {
                     Some("wav")
                 } else {
@@ -3559,7 +3590,12 @@ impl RigEngine {
                         .parent()
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
-                        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("nam") && !n.eq_ignore_ascii_case("irs"))
+                        .filter(|n| {
+                            !n.is_empty()
+                                && !n.eq_ignore_ascii_case("nam")
+                                && !n.eq_ignore_ascii_case("irs")
+                                && !n.eq_ignore_ascii_case("reverbs")
+                        })
                         .unwrap_or("Imported");
                     match self.storage.import_resource_file(k, &resolved, Some(parent_sub)) {
                         Ok((rel, _)) => {
@@ -3579,7 +3615,11 @@ impl RigEngine {
             }
         };
 
-        proc_arc.lock().set_file(&resolved_path)?;
+        let refreshed_rt = {
+            let mut g = proc_arc.lock();
+            g.set_file(&resolved_path)?;
+            Arc::new(CachedSlotRuntime::from_processor(&**g))
+        };
         if let Some(Some(m)) = self.slot_meta.lock().get_mut(slot) {
             m.file_path = if stored_path.is_empty() {
                 None
@@ -3587,6 +3627,7 @@ impl RigEngine {
                 Some(stored_path.clone())
             };
             m.state_hash = None;
+            m.runtime = Some(refreshed_rt);
         }
 
         let mut rig = self.active_rig.lock();
@@ -5239,9 +5280,10 @@ impl RigEngine {
         if !src_dir.exists() || !src_dir.is_dir() {
             return Err(anyhow!("Folder not found: {}", src_dir.display()));
         }
-        let want_ext = match kind.to_ascii_lowercase().as_str() {
-            "nam" => "nam",
-            "wav" | "ir" => "wav",
+        let want_exts: &[&str] = match kind.to_ascii_lowercase().as_str() {
+            "nam" => &["nam"],
+            "wav" | "ir" => &["wav"],
+            "reverb" | "sdir" | "aif" | "aiff" => &["wav", "aif", "aiff", "aifc", "sdir"],
             other => return Err(anyhow!("Unsupported capture kind '{}'", other)),
         };
 
@@ -5254,7 +5296,12 @@ impl RigEngine {
                 src_dir
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("nam") && !s.eq_ignore_ascii_case("irs"))
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("nam")
+                            && !s.eq_ignore_ascii_case("irs")
+                            && !s.eq_ignore_ascii_case("reverbs")
+                    })
                     .unwrap_or("Imported")
                     .to_string()
             });
@@ -5267,7 +5314,7 @@ impl RigEngine {
         fn walk_import(
             storage: &Storage,
             kind: &str,
-            want_ext: &str,
+            want_exts: &[&str],
             src_root: &std::path::Path,
             dir: &std::path::Path,
             base_sub: &str,
@@ -5288,13 +5335,13 @@ impl RigEngine {
                 }
                 if p.is_dir() {
                     walk_import(
-                        storage, kind, want_ext, src_root, &p, base_sub, depth + 1, imported,
+                        storage, kind, want_exts, src_root, &p, base_sub, depth + 1, imported,
                         skipped, total_seen,
                     );
                 } else if p
                     .extension()
                     .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case(want_ext))
+                    .map(|e| want_exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
                     .unwrap_or(false)
                 {
                     *total_seen += 1;
@@ -5325,7 +5372,7 @@ impl RigEngine {
         walk_import(
             &self.storage,
             kind,
-            want_ext,
+            want_exts,
             &src_dir,
             &src_dir,
             &base_sub,
@@ -5425,6 +5472,10 @@ impl RigEngine {
                 .unwrap_or_default();
             let kind = if uid_hint == Some("builtin:nam") || ext == "nam" {
                 "nam"
+            } else if uid_hint == Some("builtin:conv_reverb")
+                || matches!(ext.as_str(), "sdir" | "aif" | "aiff" | "aifc")
+            {
+                "reverb"
             } else if uid_hint == Some("builtin:ir_cab") || ext == "wav" {
                 "wav"
             } else {
@@ -5434,7 +5485,12 @@ impl RigEngine {
                 .parent()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("nam") && !n.eq_ignore_ascii_case("irs"))
+                .filter(|n| {
+                    !n.is_empty()
+                        && !n.eq_ignore_ascii_case("nam")
+                        && !n.eq_ignore_ascii_case("irs")
+                        && !n.eq_ignore_ascii_case("reverbs")
+                })
                 .unwrap_or("Imported");
             match self.storage.import_resource_file(kind, &resolved, Some(parent_sub)) {
                 Ok((rel, copied)) => {
@@ -5563,6 +5619,9 @@ impl RigEngine {
     pub fn list_capture_library(&self, kind_filter: Option<&str>) -> serde_json::Value {
         let want_nam = kind_filter.map(|k| k == "nam").unwrap_or(true);
         let want_wav = kind_filter.map(|k| k == "wav" || k == "ir").unwrap_or(true);
+        let want_reverb = kind_filter
+            .map(|k| k == "reverb" || k == "sdir" || k == "aif" || k == "aiff")
+            .unwrap_or(true);
 
         let (legacy_dir_count, fav_set, recent_map) = {
             let cfg = self.config.lock();
@@ -5589,7 +5648,11 @@ impl RigEngine {
                     if let Some(b) = slot {
                         if let Some(ref fp) = b.file_path {
                             let norm = fp.trim().replace('\\', "/");
-                            if !norm.is_empty() && !(norm.starts_with("nam/") || norm.starts_with("irs/")) {
+                            if !norm.is_empty()
+                                && !(norm.starts_with("nam/")
+                                    || norm.starts_with("irs/")
+                                    || norm.starts_with("reverbs/"))
+                            {
                                 external_ref_count += 1;
                             }
                         }
@@ -5612,12 +5675,30 @@ impl RigEngine {
         }
 
         // Single consolidated local library roots under RigBuilder's data directory
-        let mut root_specs: Vec<(PathBuf, String)> = Vec::new();
+        let mut root_specs: Vec<(PathBuf, String, &'static [&'static str])> = Vec::new();
         if want_nam {
-            root_specs.push((self.storage.nam_dir(), "Local NAM Library".into()));
+            root_specs.push((self.storage.nam_dir(), "Local NAM Library".into(), &["nam"]));
         }
         if want_wav {
-            root_specs.push((self.storage.irs_dir(), "Local IR Library".into()));
+            root_specs.push((self.storage.irs_dir(), "Local IR Library".into(), &["wav"]));
+        }
+        if want_reverb {
+            root_specs.push((
+                self.storage.reverbs_dir(),
+                "Local Reverb IRs".into(),
+                &["wav", "aif", "aiff", "aifc", "sdir"],
+            ));
+            #[cfg(target_os = "macos")]
+            {
+                let apple_ir = PathBuf::from("/Library/Audio/Impulse Responses/Apple");
+                if apple_ir.is_dir() {
+                    root_specs.push((
+                        apple_ir,
+                        "Apple Space Designer IRs".into(),
+                        &["sdir", "aif", "aiff", "wav"],
+                    ));
+                }
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -5627,8 +5708,7 @@ impl RigEngine {
             dir: &PathBuf,
             root_id: &str,
             root_label: &str,
-            want_nam: bool,
-            want_wav: bool,
+            allowed_exts: &[&str],
             depth: usize,
             seen_files: &mut std::collections::HashSet<PathBuf>,
             out: &mut Vec<serde_json::Value>,
@@ -5652,8 +5732,7 @@ impl RigEngine {
                         &p,
                         root_id,
                         root_label,
-                        want_nam,
-                        want_wav,
+                        allowed_exts,
                         depth + 1,
                         seen_files,
                         out,
@@ -5661,8 +5740,7 @@ impl RigEngine {
                     );
                 } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                     let low = ext.to_lowercase();
-                    let matches = (low == "nam" && want_nam) || (low == "wav" && want_wav);
-                    if !matches {
+                    if !allowed_exts.iter().any(|x| *x == low) {
                         continue;
                     }
                     let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
@@ -5711,7 +5789,7 @@ impl RigEngine {
         let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut roots_json: Vec<serde_json::Value> = Vec::new();
 
-        for (dir, label) in root_specs {
+        for (dir, label, allowed_exts) in root_specs {
             let root_id = dir.to_string_lossy().to_string();
             let exists = dir.exists() && dir.is_dir();
             let mut root_count = 0usize;
@@ -5722,8 +5800,7 @@ impl RigEngine {
                     &dir,
                     &root_id,
                     &label,
-                    want_nam,
-                    want_wav,
+                    allowed_exts,
                     0,
                     &mut seen_files,
                     &mut files,
@@ -5760,6 +5837,8 @@ impl RigEngine {
 
         let default_dir = if kind_filter == Some("nam") {
             self.storage.nam_dir()
+        } else if kind_filter == Some("reverb") {
+            self.storage.reverbs_dir()
         } else {
             self.storage.irs_dir()
         };

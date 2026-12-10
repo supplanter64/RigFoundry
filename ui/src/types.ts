@@ -187,11 +187,23 @@ export interface Setlist {
   rig_ids: string[];
 }
 
+export interface IrPreviewInfo {
+  source_name: string;
+  is_external: boolean;
+  duration_secs: number;
+  sample_rate: number;
+  source_sample_rate: number;
+  channels: number;
+  peaks_l: number[];
+  peaks_r: number[];
+}
+
 export interface SlotRuntimeDto {
   slot: number;
   params: ParameterDescriptor[];
   presets: PluginPresetInfo[];
   has_gui: boolean;
+  ir_preview?: IrPreviewInfo | null;
 }
 
 export interface RigSummaryDto {

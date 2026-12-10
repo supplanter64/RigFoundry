@@ -1,10 +1,10 @@
-import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEngine, restartRigBuilder, showToast, type CaptureFileEntry } from "./api/client";
+import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEngine, restartRigBuilder, showToast, type CaptureFileEntry, type CaptureKind } from "./api/client";
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
 import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openRenameSlotModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
-import { slotDisplayName, type FullStateDto, type SlotBlock, type TelemetryFrame, type UiMode, type UiVisibilityConfig } from "./types";
+import { slotDisplayName, type FullStateDto, type IrPreviewInfo, type SlotBlock, type TelemetryFrame, type UiMode, type UiVisibilityConfig } from "./types";
 
 let state: FullStateDto | null = null;
 let selected: ChainSelection = { kind: "slot", slot: 0 };
@@ -240,7 +240,130 @@ function renderCalRulerHtml(): string {
 }
 
 const tuner = new TunerOverlay();
-const captureListCache: Partial<Record<"nam" | "wav", { ts: number; files: CaptureFileEntry[] }>> = {};
+const captureListCache: Partial<Record<CaptureKind, { ts: number; files: CaptureFileEntry[] }>> = {};
+
+function renderSpaceIrSvg(
+  pv: IrPreviewInfo,
+  preDelayNorm: number,
+  lengthNorm: number,
+  reverse: boolean,
+): string {
+  const W = 640;
+  const H = 112;
+  const midY = H / 2;
+  const amp = 45;
+  const dur = Math.max(0.05, pv.duration_secs || 2.0);
+  const pdSecs = Math.max(0, Math.min(1, preDelayNorm)) * 0.25;
+  const totalSecs = dur + pdSecs;
+  const pdX = (pdSecs / totalSecs) * W;
+  const irW = Math.max(20, W - pdX);
+  const lengthFrac = 0.1 + Math.max(0, Math.min(1, lengthNorm)) * 0.9;
+  const fadeStart = lengthFrac * 0.62;
+
+  const envWeight = (u: number): number => {
+    if (lengthFrac >= 0.999) return 1.0;
+    if (u >= lengthFrac) return 0.0;
+    if (u <= fadeStart) return 1.0;
+    const t = Math.max(0, Math.min(1, (u - fadeStart) / Math.max(1e-4, lengthFrac - fadeStart)));
+    return 0.5 * (1 + Math.cos(Math.PI * t));
+  };
+
+  const rawL = pv.peaks_l && pv.peaks_l.length > 0 ? pv.peaks_l : [0.5, 0.2, 0.05];
+  const rawR = pv.peaks_r && pv.peaks_r.length > 0 ? pv.peaks_r : rawL;
+  const n = rawL.length;
+  const peaksL = reverse ? rawL.slice().reverse() : rawL;
+  const peaksR = reverse ? rawR.slice().reverse() : rawR;
+
+  const ghostTop: string[] = [];
+  const ghostBot: string[] = [];
+  const activeTop: string[] = [];
+  const activeBot: string[] = [];
+  const envLine: string[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const u = n > 1 ? i / (n - 1) : 0;
+    const x = pdX + u * irW;
+    const pl = Math.max(0, Math.min(1, peaksL[i] || 0));
+    const pr = Math.max(0, Math.min(1, peaksR[i] || 0));
+    const w = envWeight(u);
+
+    ghostTop.push(`${x.toFixed(1)},${(midY - pl * amp).toFixed(1)}`);
+    ghostBot.push(`${x.toFixed(1)},${(midY + pr * amp).toFixed(1)}`);
+
+    activeTop.push(`${x.toFixed(1)},${(midY - pl * w * amp).toFixed(1)}`);
+    activeBot.push(`${x.toFixed(1)},${(midY + pr * w * amp).toFixed(1)}`);
+    envLine.push(`${x.toFixed(1)},${(midY - w * amp).toFixed(1)}`);
+  }
+
+  const cutX = pdX + lengthFrac * irW;
+  const ghostPoly = `${ghostTop.join(" ")} ${ghostBot.reverse().join(" ")}`;
+  const activeLPoly = `${pdX.toFixed(1)},${midY} ${activeTop.join(" ")} ${(pdX + irW).toFixed(1)},${midY}`;
+  const activeRPoly = `${pdX.toFixed(1)},${midY} ${activeBot.join(" ")} ${(pdX + irW).toFixed(1)},${midY}`;
+
+  // Subtle vertical time gridlines
+  const gridLines = [0.25, 0.5, 0.75]
+    .map((f) => `<line x1="${(f * W).toFixed(1)}" y1="0" x2="${(f * W).toFixed(1)}" y2="${H}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,4" />`)
+    .join("");
+
+  return `
+    <svg class="space-ir-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="spGradL" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#3ddc97" stop-opacity="0.92" />
+          <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.30" />
+        </linearGradient>
+        <linearGradient id="spGradR" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.30" />
+          <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.88" />
+        </linearGradient>
+      </defs>
+      ${gridLines}
+      <line x1="0" y1="${midY}" x2="${W}" y2="${midY}" stroke="rgba(255,255,255,0.14)" stroke-width="1" />
+      ${
+        pdX > 1.5
+          ? `<rect x="0" y="0" width="${pdX.toFixed(1)}" height="${H}" fill="rgba(245,158,11,0.14)" />
+             <line x1="${pdX.toFixed(1)}" y1="0" x2="${pdX.toFixed(1)}" y2="${H}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4,3" />`
+          : ""
+      }
+      <polygon points="${ghostPoly}" fill="rgba(148,163,184,0.14)" />
+      <polygon points="${activeLPoly}" fill="url(#spGradL)" />
+      <polygon points="${activeRPoly}" fill="url(#spGradR)" />
+      ${
+        lengthFrac < 0.999
+          ? `<rect x="${cutX.toFixed(1)}" y="0" width="${Math.max(0, W - cutX).toFixed(1)}" height="${H}" fill="rgba(6,8,12,0.52)" />
+             <line x1="${cutX.toFixed(1)}" y1="0" x2="${cutX.toFixed(1)}" y2="${H}" stroke="rgba(245,158,11,0.75)" stroke-width="1.5" />`
+          : ""
+      }
+      <polyline points="${envLine.join(" ")}" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-opacity="0.85" />
+    </svg>
+  `;
+}
+
+function updateSpaceVisualizerLive(el: HTMLElement, pv: IrPreviewInfo, block: SlotBlock) {
+  const host = el.querySelector<HTMLElement>("#spaceIrSvgHost");
+  if (!host) return;
+  const pdNorm = block.params?.["2"] ?? 0.06;
+  const lenNorm = block.params?.["3"] ?? 1.0;
+  const revOn = (block.params?.["7"] ?? 0) >= 0.5;
+  host.innerHTML = renderSpaceIrSvg(pv, pdNorm, lenNorm, revOn);
+
+  const statsEl = el.querySelector<HTMLElement>("#spaceIrLiveStats");
+  if (statsEl) {
+    const effDur = pv.duration_secs * (0.1 + lenNorm * 0.9);
+    const pdMs = Math.round(pdNorm * 250);
+    const srLabel =
+      pv.source_sample_rate && pv.source_sample_rate !== pv.sample_rate
+        ? `${(pv.source_sample_rate / 1000).toFixed(1)}→${(pv.sample_rate / 1000).toFixed(0)} kHz`
+        : `${(pv.sample_rate / 1000).toFixed(0)} kHz`;
+    const chLabel = pv.channels >= 4 ? "4ch Stereo" : pv.channels === 2 ? "Stereo" : "Mono";
+    statsEl.textContent = `${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}`;
+  }
+  const rulerEl = el.querySelector<HTMLElement>("#spaceIrRuler");
+  if (rulerEl) {
+    const totalAxis = pv.duration_secs + pdNorm * 0.25;
+    rulerEl.innerHTML = `<span>0.0s</span><span>${(totalAxis * 0.25).toFixed(2)}s</span><span>${(totalAxis * 0.5).toFixed(2)}s</span><span>${(totalAxis * 0.75).toFixed(2)}s</span><span>${totalAxis.toFixed(2)}s</span>`;
+  }
+}
 
 function setOpenPop(next: typeof openPop) {
   const wasCpu = openPop === "cpu";
@@ -257,12 +380,15 @@ function setOpenPop(next: typeof openPop) {
   }
 }
 
-async function stepSlotCapture(slot: number, kind: "nam" | "wav", currentPath: string | null, delta: -1 | 1) {
+async function stepSlotCapture(slot: number, kind: CaptureKind, currentPath: string | null, delta: -1 | 1) {
   let cached = captureListCache[kind];
   if (!cached || Date.now() - cached.ts > 30_000) {
     try {
       const res = await getIrFiles(kind);
-      const files = (res.files || []).filter((f) => f.kind === kind);
+      const files =
+        kind === "reverb"
+          ? res.files || []
+          : (res.files || []).filter((f) => f.kind === kind);
       cached = { ts: Date.now(), files };
       captureListCache[kind] = cached;
     } catch {
@@ -271,7 +397,7 @@ async function stepSlotCapture(slot: number, kind: "nam" | "wav", currentPath: s
   }
   const all = cached.files;
   if (all.length === 0) {
-    showToast(`No .${kind} files found in your library yet`, false);
+    showToast(kind === "reverb" ? "No reverb IR files found in your library yet" : `No .${kind} files found in your library yet`, false);
     return;
   }
 
@@ -2061,6 +2187,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     ];
   }
 
+  const isConvReverb = block.plugin_uid === "builtin:conv_reverb";
   const isFileBlock = block.plugin_uid === "builtin:ir_cab" || block.plugin_uid === "builtin:nam";
   const dispName = slotDisplayName(block);
   const hasCustomName = !!block.custom_name?.trim() && dispName !== block.name;
@@ -2160,6 +2287,50 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
               <span class="label-xs">Split Mode</span>
               <div class="seg" id="splitModeSeg">
                 ${modes.map((name, idx) => `<button type="button" data-sm="${idx}" class="${mVal === idx ? "active" : ""}">${name}</button>`).join("")}
+              </div>
+            </div>`;
+          })()
+        : ""
+    }
+
+    ${
+      isConvReverb && rt?.ir_preview
+        ? (() => {
+            const pv = rt.ir_preview!;
+            const pdNorm = block.params?.["2"] ?? 0.06;
+            const lenNorm = block.params?.["3"] ?? 1.0;
+            const revOn = (block.params?.["7"] ?? 0) >= 0.5;
+            const effDur = pv.duration_secs * (0.1 + lenNorm * 0.9);
+            const pdMs = Math.round(pdNorm * 250);
+            const srLabel =
+              pv.source_sample_rate && pv.source_sample_rate !== pv.sample_rate
+                ? `${(pv.source_sample_rate / 1000).toFixed(1)}→${(pv.sample_rate / 1000).toFixed(0)} kHz`
+                : `${(pv.sample_rate / 1000).toFixed(0)} kHz`;
+            const chLabel = pv.channels >= 4 ? "4ch Stereo" : pv.channels === 2 ? "Stereo" : "Mono";
+            const totalAxis = pv.duration_secs + pdNorm * 0.25;
+            return `<div class="space-ir-card">
+              <div class="space-ir-head">
+                <div class="space-ir-title-wrap">
+                  <span class="pill reverb">${pv.is_external ? "IR File" : "Built-In Space"}</span>
+                  <span class="space-ir-name" title="${escapeHtml(block.file_path || pv.source_name)}">${escapeHtml(pv.source_name)}</span>
+                  <span class="space-ir-meta" id="spaceIrLiveStats">${effDur.toFixed(2)} s · Pre ${pdMs} ms · ${chLabel} · ${srLabel}${revOn ? " · REV" : ""}</span>
+                </div>
+                <div class="space-ir-actions">
+                  <button type="button" class="btn" id="prevCapBtn" style="padding:4px 8px" title="Previous reverb IR in folder">‹</button>
+                  <button type="button" class="btn" id="nextCapBtn" style="padding:4px 8px" title="Next reverb IR in folder">›</button>
+                  ${pv.is_external ? `<button type="button" class="btn" id="clearReverbIrBtn" style="padding:4px 9px;font-size:12px" title="Switch back to Built-In Spaces">Built-In Space</button>` : ""}
+                  <button type="button" class="btn primary" id="browseIrBtn" style="padding:4px 10px;font-size:12px">Browse Reverb IRs…</button>
+                </div>
+              </div>
+              <div class="space-ir-canvas-wrap" id="spaceIrSvgHost">
+                ${renderSpaceIrSvg(pv, pdNorm, lenNorm, revOn)}
+              </div>
+              <div class="space-ir-ruler" id="spaceIrRuler">
+                <span>0.0s</span>
+                <span>${(totalAxis * 0.25).toFixed(2)}s</span>
+                <span>${(totalAxis * 0.5).toFixed(2)}s</span>
+                <span>${(totalAxis * 0.75).toFixed(2)}s</span>
+                <span>${totalAxis.toFixed(2)}s</span>
               </div>
             </div>`;
           })()
@@ -2280,7 +2451,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           offLabel: p.value_strings?.[0] || "Off",
           onLabel: p.value_strings?.[1] || "On",
           mode,
-          onChange: (n) => sendParamThrottled(slot, p.index, n),
+          onChange: (n) => {
+            block.params[String(p.index)] = n;
+            if (isConvReverb && rt?.ir_preview && p.index === 7) {
+              updateSpaceVisualizerLive(el, rt.ir_preview, block);
+            }
+            sendParamThrottled(slot, p.index, n);
+          },
           ...commonTools,
         });
       } else if (isChoiceKind) {
@@ -2291,7 +2468,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           options: p.value_strings!,
           norms: p.value_norms,
           mode,
-          onChange: (n) => sendParamThrottled(slot, p.index, n),
+          onChange: (n) => {
+            block.params[String(p.index)] = n;
+            if (isConvReverb && rt?.ir_preview && p.index === 7) {
+              updateSpaceVisualizerLive(el, rt.ir_preview, block);
+            }
+            sendParamThrottled(slot, p.index, n);
+          },
           ...commonTools,
         });
       } else {
@@ -2303,6 +2486,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           defaultNorm: p.default_value,
           formatValue: (n) => {
             if (isSplitBlock && p.index === 0) return splitModeLabels[Math.round(n * 3)] || "Y-Split";
+            if (isConvReverb && p.index === 4) {
+              return `${Math.round(20 * Math.pow(50, n))} Hz`;
+            }
+            if (isConvReverb && p.index === 5) {
+              const hz = 1000 * Math.pow(20, n);
+              return hz >= 1000 ? `${(hz / 1000).toFixed(1)} kHz` : `${Math.round(hz)} Hz`;
+            }
             if (isPanParam) {
               const pan = Math.round((n * 2 - 1) * 100);
               return pan === 0 ? "C" : pan < 0 ? `L${-pan}` : `R${pan}`;
@@ -2320,6 +2510,10 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
           mode,
           onChange: (n) => {
             lastRichDisp = null;
+            block.params[String(p.index)] = n;
+            if (isConvReverb && rt?.ir_preview && (p.index === 2 || p.index === 3)) {
+              updateSpaceVisualizerLive(el, rt.ir_preview, block);
+            }
             sendParamThrottled(slot, p.index, n);
           },
           ...commonTools,
@@ -2532,22 +2726,30 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     apiPost("/api/chain/slot/strip", { slot, strip });
   });
 
+  const capKind: CaptureKind =
+    block.plugin_uid === "builtin:nam"
+      ? "nam"
+      : block.plugin_uid === "builtin:conv_reverb"
+        ? "reverb"
+        : "wav";
   el.querySelector("#prevCapBtn")?.addEventListener("click", () => {
-    const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
-    stepSlotCapture(slot, kind, block.file_path || null, -1);
+    stepSlotCapture(slot, capKind, block.file_path || null, -1);
   });
   el.querySelector("#nextCapBtn")?.addEventListener("click", () => {
-    const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
-    stepSlotCapture(slot, kind, block.file_path || null, 1);
+    stepSlotCapture(slot, capKind, block.file_path || null, 1);
+  });
+  el.querySelector("#clearReverbIrBtn")?.addEventListener("click", () => {
+    apiPost("/api/chain/slot/file", { slot, path: "" }).then(() =>
+      showToast("Switched to Built-In Space", true),
+    );
   });
   el.querySelector("#loadSlotFile")?.addEventListener("click", () => {
     const path = (el.querySelector("#slotFilePath") as HTMLInputElement)?.value.trim();
     if (path) apiPost("/api/chain/slot/file", { slot, path }).then(() => showToast("Loaded audio file", true));
   });
   el.querySelector("#browseIrBtn")?.addEventListener("click", () => {
-    const kind = block.plugin_uid === "builtin:nam" ? "nam" : "wav";
-    delete captureListCache[kind];
-    openCaptureBrowserModal(slot, kind, block.file_path || null);
+    delete captureListCache[capKind];
+    openCaptureBrowserModal(slot, capKind, block.file_path || null);
   });
 }
 

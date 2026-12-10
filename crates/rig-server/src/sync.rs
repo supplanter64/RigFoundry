@@ -329,7 +329,7 @@ pub fn validate_portable_resource_rel(rel: &str) -> Result<String> {
             comps.push(os.to_string_lossy().to_string());
         }
     }
-    if comps.len() < 2 || (comps[0] != "nam" && comps[0] != "irs") {
+    if comps.len() < 2 || (comps[0] != "nam" && comps[0] != "irs" && comps[0] != "reverbs") {
         return Err(anyhow!("Invalid resource path '{}'", rel));
     }
     let fname = comps.last().unwrap();
@@ -340,12 +340,28 @@ pub fn validate_portable_resource_rel(rel: &str) -> Result<String> {
     if comps[0] == "irs" && !lower.ends_with(".wav") {
         return Err(anyhow!("IR resource must end with .wav: '{}'", rel));
     }
+    if comps[0] == "reverbs"
+        && !(lower.ends_with(".wav")
+            || lower.ends_with(".aif")
+            || lower.ends_with(".aiff")
+            || lower.ends_with(".aifc")
+            || lower.ends_with(".sdir"))
+    {
+        return Err(anyhow!("Reverb IR resource must be .wav/.aif/.aiff/.sdir: '{}'", rel));
+    }
     Ok(comps.join("/"))
 }
 
 fn collect_local_resources(storage: &Storage) -> Vec<SyncResourceMeta> {
     let mut out = Vec::new();
-    fn walk(storage: &Storage, dir: &Path, kind: &str, ext: &str, depth: usize, out: &mut Vec<SyncResourceMeta>) {
+    fn walk(
+        storage: &Storage,
+        dir: &Path,
+        kind: &str,
+        exts: &[&str],
+        depth: usize,
+        out: &mut Vec<SyncResourceMeta>,
+    ) {
         if depth > 8 || out.len() >= 10_000 {
             return;
         }
@@ -358,11 +374,11 @@ fn collect_local_resources(storage: &Storage) -> Vec<SyncResourceMeta> {
                 continue;
             }
             if p.is_dir() {
-                walk(storage, &p, kind, ext, depth + 1, out);
+                walk(storage, &p, kind, exts, depth + 1, out);
             } else if p
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case(ext))
+                .map(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
                 .unwrap_or(false)
             {
                 if let Some(rel) = storage.to_portable_resource_path(&p) {
@@ -378,8 +394,16 @@ fn collect_local_resources(storage: &Storage) -> Vec<SyncResourceMeta> {
             }
         }
     }
-    walk(storage, &storage.nam_dir(), "nam", "nam", 0, &mut out);
-    walk(storage, &storage.irs_dir(), "wav", "wav", 0, &mut out);
+    walk(storage, &storage.nam_dir(), "nam", &["nam"], 0, &mut out);
+    walk(storage, &storage.irs_dir(), "wav", &["wav"], 0, &mut out);
+    walk(
+        storage,
+        &storage.reverbs_dir(),
+        "reverb",
+        &["wav", "aif", "aiff", "aifc", "sdir"],
+        0,
+        &mut out,
+    );
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
@@ -390,7 +414,9 @@ fn normalize_export_path(storage: &Storage, stored: &str, uid_hint: &str) -> (St
         return (String::new(), None);
     }
     let norm = trimmed.replace('\\', "/");
-    if (norm.starts_with("nam/") || norm.starts_with("irs/")) && !norm.contains("..") {
+    if (norm.starts_with("nam/") || norm.starts_with("irs/") || norm.starts_with("reverbs/"))
+        && !norm.contains("..")
+    {
         let abs = storage.resolve_resource_path(&norm);
         return (norm, if abs.is_file() { Some(abs) } else { None });
     }
@@ -410,6 +436,10 @@ fn normalize_export_path(storage: &Storage, stored: &str, uid_hint: &str) -> (St
             .unwrap_or_default();
         let prefix = if uid_hint == "builtin:nam" || ext == "nam" {
             "nam"
+        } else if uid_hint == "builtin:conv_reverb"
+            || matches!(ext.as_str(), "sdir" | "aif" | "aiff" | "aifc")
+        {
+            "reverbs"
         } else {
             "irs"
         };
@@ -417,7 +447,12 @@ fn normalize_export_path(storage: &Storage, stored: &str, uid_hint: &str) -> (St
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("nam") && !n.eq_ignore_ascii_case("irs"))
+            .filter(|n| {
+                !n.is_empty()
+                    && !n.eq_ignore_ascii_case("nam")
+                    && !n.eq_ignore_ascii_case("irs")
+                    && !n.eq_ignore_ascii_case("reverbs")
+            })
             .unwrap_or("Imported");
         return (format!("{}/{}/{}", prefix, parent_sub, fname), Some(resolved));
     }

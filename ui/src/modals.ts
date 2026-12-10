@@ -19,6 +19,7 @@ import {
   uploadCaptureFile,
   uploadTestWav,
   type CaptureFileEntry,
+  type CaptureKind,
   type CaptureLibraryRoot,
   type DiFileEntry,
 } from "./api/client";
@@ -2519,7 +2520,7 @@ interface CapTreeNode {
   children: Map<string, CapTreeNode>;
 }
 
-export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav", currentPath: string | null) {
+export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, currentPath: string | null) {
   let allFiles: CaptureFileEntry[] = [];
   let roots: CaptureLibraryRoot[] = [];
   let defaultDir = "";
@@ -2607,7 +2608,10 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
   const loadLibrary = async (selectSubfolder?: string) => {
     try {
       const res = await getIrFiles(kind);
-      allFiles = (res.files || []).filter((f) => f.kind === kind);
+      allFiles =
+        kind === "reverb"
+          ? res.files || []
+          : (res.files || []).filter((f) => f.kind === kind);
       roots = res.roots || [];
       defaultDir = res.dir || "";
       externalRefCount = res.external_ref_count || 0;
@@ -2657,8 +2661,12 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
   const title =
     kind === "nam"
       ? "Neural Amp Modeler Library (.nam)"
-      : "Cabinet Impulse Response Library (.wav)";
-  const accent = kind === "nam" ? "#ef4444" : "#f97316";
+      : kind === "reverb"
+        ? "Space Convolution Reverb IR Library (.SDIR / .wav / .aif)"
+        : "Cabinet Impulse Response Library (.wav)";
+  const accent = kind === "nam" ? "#ef4444" : kind === "reverb" ? "#38bdf8" : "#f97316";
+  const kindExtLabel = kind === "reverb" ? "reverb IR" : `.${kind}`;
+  const uploadAccept = kind === "reverb" ? ".wav,.aif,.aiff,.sdir,.SDIR" : `.${kind}`;
 
   openModalShell(
     title,
@@ -2799,15 +2807,18 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
               const sub = f.rel_dir
                 ? `${f.root_label || ""} / ${f.rel_dir}`
                 : f.root_label || f.folder;
+              const isLocalDeletable =
+                f.path.startsWith("nam/") || f.path.startsWith("irs/") || f.path.startsWith("reverbs/");
+              const badgeExt = (f.kind || kind).toUpperCase();
               return `<div class="cap-file-row ${isLoaded ? "loaded" : ""}" role="button" tabindex="0" data-cap-idx="${idx}" style="--cat:${accent}">
                 <span class="cap-file-meta">
                   <span class="cap-file-name">${escapeHtml(f.name)}</span>
                   <span class="cap-file-sub">${escapeHtml(sub)}</span>
                 </span>
                 <span class="cap-file-acts">
-                  ${isLoaded ? `<span class="pill builtin">Loaded</span>` : isRecent && filterTab === "recent" ? `<span class="pill recent">Recent</span>` : `<span class="pill">${kind.toUpperCase()}</span>`}
+                  ${isLoaded ? `<span class="pill builtin">Loaded</span>` : isRecent && filterTab === "recent" ? `<span class="pill recent">Recent</span>` : `<span class="pill">${escapeHtml(badgeExt)}</span>`}
                   <button type="button" class="fav-star ${isFav ? "on" : ""}" data-cap-fav="${idx}" title="${isFav ? "Remove from Favorites" : "Add to Favorites"}">${isFav ? "★" : "☆"}</button>
-                  <button type="button" class="btn danger" data-cap-del="${idx}" style="padding:2px 6px;font-size:11px" title="Delete from RigBuilder local library">🗑</button>
+                  ${isLocalDeletable ? `<button type="button" class="btn danger" data-cap-del="${idx}" style="padding:2px 6px;font-size:11px" title="Delete from RigBuilder local library">🗑</button>` : ""}
                 </span>
               </div>`;
             })
@@ -2894,10 +2905,10 @@ export async function openCaptureBrowserModal(slot: number, kind: "nam" | "wav",
                 <button type="button" data-cap-tab="favorites" class="${filterTab === "favorites" ? "active" : ""}">★ Favorites (${favCount})</button>
                 <button type="button" data-cap-tab="recent" class="${filterTab === "recent" ? "active" : ""}">Recent (${recentCount})</button>
               </div>
-              <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} local .${kind} files…" style="flex:1;min-width:min(160px,100%)" />
-              <button type="button" class="btn primary" id="capUploadBtn" title="Upload .${kind} files directly into RigBuilder's local library (works on Mac, Linux &amp; iPad)">⬆ Upload…</button>
-              <input type="file" id="capUploadInput" accept=".${kind}" multiple hidden />
-              <button type="button" class="btn" id="capImportDirBtn" title="Copy a folder of .${kind} files (including subfolders) into RigBuilder's local library">📂 Import Folder…</button>
+              <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} ${kindExtLabel} files…" style="flex:1;min-width:min(160px,100%)" />
+              <button type="button" class="btn primary" id="capUploadBtn" title="Upload ${kindExtLabel} files directly into RigBuilder's local library (works on Mac, Linux &amp; iPad)">⬆ Upload…</button>
+              <input type="file" id="capUploadInput" accept="${uploadAccept}" multiple hidden />
+              <button type="button" class="btn" id="capImportDirBtn" title="Copy a folder of ${kindExtLabel} files (including subfolders) into RigBuilder's local library">📂 Import Folder…</button>
               <button type="button" class="btn ${showPathImport ? "active-pill" : ""}" id="capTogglePathBtn" title="Import a folder by typing or pasting its path (supports ~)">+ Path</button>
               <button type="button" class="btn ${needsConsolidate ? "warn-pill" : ""}" id="capConsolidateBtn" title="Copy any external/iCloud captures referenced by rigs or legacy folders into RigBuilder's local library and rewrite paths to portable relative form">📦 Consolidate${needsConsolidate ? ` (${externalRefCount + legacyDirCount})` : ""}</button>
               <button type="button" class="btn" id="capRefreshBtn" title="Rescan local library">↻</button>

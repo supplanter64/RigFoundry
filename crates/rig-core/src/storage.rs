@@ -28,6 +28,7 @@ impl Storage {
         fs::create_dir_all(root.join("setlists"))?;
         fs::create_dir_all(root.join("block_presets"))?;
         fs::create_dir_all(root.join("irs"))?;
+        fs::create_dir_all(root.join("reverbs"))?;
         fs::create_dir_all(root.join("nam"))?;
         fs::create_dir_all(root.join("di"))?;
         fs::create_dir_all(root.join("plugins").join("vst3"))?;
@@ -41,6 +42,10 @@ impl Storage {
 
     pub fn irs_dir(&self) -> PathBuf {
         self.root.join("irs")
+    }
+
+    pub fn reverbs_dir(&self) -> PathBuf {
+        self.root.join("reverbs")
     }
 
     pub fn nam_dir(&self) -> PathBuf {
@@ -351,22 +356,26 @@ impl Storage {
                 _ => return None,
             }
         }
-        if comps.len() >= 2 && (comps[0] == "nam" || comps[0] == "irs") {
+        if comps.len() >= 2
+            && (comps[0] == "nam" || comps[0] == "irs" || comps[0] == "reverbs")
+        {
             Some(comps.join("/"))
         } else {
             None
         }
     }
 
-    /// Returns true if `stored` is already a portable relative local resource (`nam/...` or `irs/...`)
-    /// or an absolute path located inside this storage's `nam/` or `irs/` folders.
+    /// Returns true if `stored` is already a portable relative local resource (`nam/...`, `irs/...`, or `reverbs/...`)
+    /// or an absolute path located inside this storage's local resource folders.
     pub fn is_local_resource_path(&self, stored: &str) -> bool {
         let trimmed = stored.trim();
         if trimmed.is_empty() {
             return false;
         }
         let norm = trimmed.replace('\\', "/");
-        if (norm.starts_with("nam/") || norm.starts_with("irs/")) && !norm.contains("..") {
+        if (norm.starts_with("nam/") || norm.starts_with("irs/") || norm.starts_with("reverbs/"))
+            && !norm.contains("..")
+        {
             return true;
         }
         let p = PathBuf::from(trimmed);
@@ -406,7 +415,7 @@ impl Storage {
             return PathBuf::new();
         }
         let norm = trimmed.replace('\\', "/");
-        if norm.starts_with("nam/") || norm.starts_with("irs/") {
+        if norm.starts_with("nam/") || norm.starts_with("irs/") || norm.starts_with("reverbs/") {
             let clean = Self::sanitize_rel_subpath(&norm);
             return self.root.join(clean);
         }
@@ -427,14 +436,16 @@ impl Storage {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            let search_dir = if ext == "nam" {
-                Some(self.nam_dir())
+            let search_dirs: Vec<PathBuf> = if ext == "nam" {
+                vec![self.nam_dir()]
+            } else if matches!(ext.as_str(), "sdir" | "aif" | "aiff" | "aifc") {
+                vec![self.reverbs_dir()]
             } else if ext == "wav" {
-                Some(self.irs_dir())
+                vec![self.irs_dir(), self.reverbs_dir()]
             } else {
-                None
+                Vec::new()
             };
-            if let Some(dir) = search_dir {
+            for dir in search_dirs {
                 if let Some(found) = Self::find_file_by_name_in(&dir, fname, 0) {
                     return found;
                 }
@@ -447,6 +458,7 @@ impl Storage {
         match kind.to_ascii_lowercase().as_str() {
             "nam" => Ok(("nam", self.nam_dir())),
             "wav" | "ir" => Ok(("irs", self.irs_dir())),
+            "reverb" | "sdir" | "aif" | "aiff" => Ok(("reverbs", self.reverbs_dir())),
             other => anyhow::bail!("Unsupported capture kind '{}'", other),
         }
     }
@@ -459,7 +471,6 @@ impl Storage {
         bytes: &[u8],
     ) -> Result<(String, bool)> {
         let (prefix, base_dir) = self.resource_dest_root(kind)?;
-        let expected_ext = if prefix == "nam" { "nam" } else { "wav" };
 
         // Clean filename (basename only, no path separators)
         let raw_name = Path::new(filename)
@@ -475,14 +486,34 @@ impl Storage {
             .and_then(|s| s.to_str())
             .unwrap_or("capture")
             .trim();
-        let ext = Path::new(raw_name)
+        let raw_ext = Path::new(raw_name)
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext != expected_ext {
-            anyhow::bail!("Expected a .{} file, got '{}'", expected_ext, raw_name);
-        }
+            .unwrap_or("");
+        let ext = raw_ext.to_ascii_lowercase();
+        let out_ext: String = if prefix == "nam" {
+            if ext != "nam" {
+                anyhow::bail!("Expected a .nam file, got '{}'", raw_name);
+            }
+            "nam".into()
+        } else if prefix == "reverbs" {
+            if !matches!(ext.as_str(), "wav" | "aif" | "aiff" | "aifc" | "sdir") {
+                anyhow::bail!(
+                    "Expected a .wav, .aif, .aiff, or .SDIR reverb IR file, got '{}'",
+                    raw_name
+                );
+            }
+            if ext == "sdir" {
+                "SDIR".into()
+            } else {
+                ext.clone()
+            }
+        } else {
+            if ext != "wav" {
+                anyhow::bail!("Expected a .wav file, got '{}'", raw_name);
+            }
+            "wav".into()
+        };
 
         let sub = subfolder.map(Self::sanitize_rel_subpath).unwrap_or_default();
         let target_dir = if sub.as_os_str().is_empty() {
@@ -495,9 +526,9 @@ impl Storage {
         // Check exact name first; deduplicate if different content exists
         for idx in 1..=999usize {
             let candidate_name = if idx == 1 {
-                format!("{}.{}", stem, expected_ext)
+                format!("{}.{}", stem, out_ext)
             } else {
-                format!("{}_{}.{}", stem, idx, expected_ext)
+                format!("{}_{}.{}", stem, idx, out_ext)
             };
             let candidate = target_dir.join(&candidate_name);
             if candidate.exists() {
@@ -573,13 +604,14 @@ impl Storage {
         if resolved.is_file() {
             fs::remove_file(&resolved)?;
         }
-        // Clean up empty nested subfolders inside nam/ or irs/
+        // Clean up empty nested subfolders inside nam/, irs/, or reverbs/
         let stop_nam = fs::canonicalize(self.nam_dir()).unwrap_or_else(|_| self.nam_dir());
         let stop_irs = fs::canonicalize(self.irs_dir()).unwrap_or_else(|_| self.irs_dir());
+        let stop_reverbs = fs::canonicalize(self.reverbs_dir()).unwrap_or_else(|_| self.reverbs_dir());
         let mut parent = resolved.parent().map(|p| p.to_path_buf());
         while let Some(dir) = parent {
             let dir_c = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            if dir_c == stop_nam || dir_c == stop_irs {
+            if dir_c == stop_nam || dir_c == stop_irs || dir_c == stop_reverbs {
                 break;
             }
             if fs::read_dir(&dir).map(|mut it| it.next().is_none()).unwrap_or(false) {

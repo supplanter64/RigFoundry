@@ -194,6 +194,11 @@ impl SmoothedBiquad {
         self.settled = false;
     }
 
+    pub fn reset(&mut self) {
+        self.cur.reset();
+        self.target.reset();
+    }
+
     #[inline(always)]
     pub fn process(&mut self, x: f32, slew: f32) -> f32 {
         if !self.settled {

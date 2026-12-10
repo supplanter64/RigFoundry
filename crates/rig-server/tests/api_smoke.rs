@@ -1585,6 +1585,76 @@ fn test_slot_custom_label_rename_footswitch_sync_and_reset() {
 }
 
 #[test]
+fn test_space_convolution_reverb_preview_library_and_sync() {
+    let dir = std::env::temp_dir().join(format!("rigbuilder-space-conv-{}", Uuid::new_v4()));
+    let storage = Storage::new(dir.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    engine.create_new_rig("Space Designer Rig".into()).unwrap();
+    engine.load_plugin_into_slot(0, "builtin:conv_reverb", Some(0)).unwrap();
+
+    let st = engine.full_state();
+    let rt = st.slot_runtimes[0].as_ref().expect("slot 0 runtime");
+    assert_eq!(rt.params.len(), 9);
+    let pv = rt.ir_preview.as_ref().expect("Space Convolution should expose ir_preview");
+    assert!(!pv.is_external);
+    assert!(pv.source_name.contains("Large Hall"));
+    assert_eq!(pv.peaks_l.len(), 128);
+
+    // Switch built-in space to Combo Spring (index 3 / 5) -> preview updates immediately
+    engine.set_slot_param(0, 0, 3.0 / 5.0).unwrap();
+    let pv2 = engine.full_state().slot_runtimes[0]
+        .as_ref()
+        .unwrap()
+        .ir_preview
+        .clone()
+        .unwrap();
+    assert!(pv2.source_name.contains("Combo Spring"));
+
+    // Upload a reverb IR into reverbs/, verify library & sync manifest discover it, and load it
+    let wav = make_tiny_mono_wav_bytes();
+    let up = engine
+        .upload_capture_file("reverb", "HallTail.wav".into(), Some("Halls".into()), &wav)
+        .unwrap();
+    let rel_path = up["path"].as_str().unwrap().to_string();
+    assert_eq!(rel_path, "reverbs/Halls/HallTail.wav");
+
+    let lib = engine.list_capture_library(Some("reverb"));
+    assert!(
+        lib["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"].as_str() == Some("reverbs/Halls/HallTail.wav"))
+    );
+    let manifest = engine.build_sync_manifest();
+    assert!(manifest.resources.iter().any(|r| r.path == "reverbs/Halls/HallTail.wav"));
+
+    let stored = engine.set_slot_file(0, rel_path.clone()).unwrap();
+    assert_eq!(stored, "reverbs/Halls/HallTail.wav");
+    let pv_ext = engine.full_state().slot_runtimes[0]
+        .as_ref()
+        .unwrap()
+        .ir_preview
+        .clone()
+        .unwrap();
+    assert!(pv_ext.is_external);
+    assert_eq!(pv_ext.source_name, "HallTail.wav");
+
+    // Clearing file returns cleanly to Built-In Space
+    engine.set_slot_file(0, String::new()).unwrap();
+    let pv_back = engine.full_state().slot_runtimes[0]
+        .as_ref()
+        .unwrap()
+        .ir_preview
+        .clone()
+        .unwrap();
+    assert!(!pv_back.is_external);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

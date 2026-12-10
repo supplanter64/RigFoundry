@@ -73,7 +73,9 @@ export interface CaptureLibraryRoot {
   file_count: number;
 }
 
-export const getIrFiles = (kind?: "nam" | "wav") =>
+export type CaptureKind = "nam" | "wav" | "reverb";
+
+export const getIrFiles = (kind?: CaptureKind) =>
   apiGet<{
     files: CaptureFileEntry[];
     roots?: CaptureLibraryRoot[];
@@ -83,13 +85,13 @@ export const getIrFiles = (kind?: "nam" | "wav") =>
     local_plugins_dir?: string;
   }>(kind ? `/api/ir-files?kind=${kind}` : "/api/ir-files");
 
-export const addLibraryDir = (kind: "nam" | "wav", path: string) =>
+export const addLibraryDir = (kind: CaptureKind, path: string) =>
   apiPost<{ ok: boolean; path: string }>("/api/files/library/add", { kind, path });
 
-export const removeLibraryDir = (kind: "nam" | "wav", path: string) =>
+export const removeLibraryDir = (kind: CaptureKind, path: string) =>
   apiPost<{ ok: boolean }>("/api/files/library/remove", { kind, path });
 
-export const importCaptureFolder = (kind: "nam" | "wav", source_path: string, subfolder?: string) =>
+export const importCaptureFolder = (kind: CaptureKind, source_path: string, subfolder?: string) =>
   apiPost<{ ok: boolean; imported: number; skipped: number; target_folder: string }>("/api/files/import-folder", {
     kind,
     source_path,
@@ -97,7 +99,7 @@ export const importCaptureFolder = (kind: "nam" | "wav", source_path: string, su
   });
 
 export async function uploadCaptureFile(
-  kind: "nam" | "wav",
+  kind: CaptureKind,
   file: File,
   subfolder?: string,
 ): Promise<{ ok: boolean; path: string; name: string; created: boolean }> {

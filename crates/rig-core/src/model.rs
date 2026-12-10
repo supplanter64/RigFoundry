@@ -148,6 +148,21 @@ pub struct PluginPresetInfo {
     pub preset_number: i32,
 }
 
+/// Compact stereo waveform & metadata preview for convolution IR blocks (Space Designer–style UI).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrPreviewInfo {
+    pub source_name: String,
+    pub is_external: bool,
+    pub duration_secs: f32,
+    pub sample_rate: u32,
+    pub source_sample_rate: u32,
+    pub channels: u16,
+    /// 128 normalized envelope peak values (0.0..=1.0) for the left channel.
+    pub peaks_l: Vec<f32>,
+    /// 128 normalized envelope peak values (0.0..=1.0) for the right channel.
+    pub peaks_r: Vec<f32>,
+}
+
 /// Signal chain routing topology (12 slots total, 0-indexed 0..12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
