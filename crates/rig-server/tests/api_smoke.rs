@@ -1616,8 +1616,8 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
     assert!(pv.source_name.contains("Large Hall"));
     assert_eq!(pv.peaks_l.len(), 128);
 
-    // Switch built-in space to Combo Spring (index 3 / 5) -> preview updates immediately
-    engine.set_slot_param(0, 0, 3.0 / 5.0).unwrap();
+    // Switch built-in space to Combo Spring (index 3 / 6) -> preview updates immediately
+    engine.set_slot_param(0, 0, 3.0 / 6.0).unwrap();
     let pv2 = engine.full_state().slot_runtimes[0]
         .as_ref()
         .unwrap()
@@ -1625,6 +1625,17 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
         .clone()
         .unwrap();
     assert!(pv2.source_name.contains("Combo Spring"));
+
+    // Switch built-in space to Another World (index 6 / 6) -> preview updates immediately
+    engine.set_slot_param(0, 0, 1.0).unwrap();
+    let pv_aw = engine.full_state().slot_runtimes[0]
+        .as_ref()
+        .unwrap()
+        .ir_preview
+        .clone()
+        .unwrap();
+    assert!(pv_aw.source_name.contains("Another World"));
+    assert!(pv_aw.duration_secs > 8.0);
 
     // Upload a reverb IR into reverbs/, verify library & sync manifest discover it, and load it
     let wav = make_tiny_mono_wav_bytes();

@@ -42,6 +42,7 @@ pub const BUILTIN_SPACES: &[&str] = &[
     "Combo Spring",
     "Cathedral",
     "Ambient Chamber",
+    "Another World",
 ];
 
 #[inline]
@@ -693,16 +694,18 @@ fn load_reverb_ir_file(path: &Path, target_sr: u32) -> Result<LoadedIr> {
     })
 }
 
-/// Generate a realistic, deterministic stereo synthetic IR for one of the 6 built-in studio spaces.
+/// Generate a realistic, deterministic stereo synthetic IR for one of the built-in studio spaces.
 fn synthesize_builtin_space(space_idx: usize, sr: u32) -> LoadedIr {
     let idx = space_idx.min(BUILTIN_SPACES.len() - 1);
+    let cosmic_mode = idx == 6;
     let (dur_secs, er_ms, damp_hz, spring_mode, bloom_ms): (f32, f32, f32, bool, f32) = match idx {
-        0 => (2.8, 42.0, 5200.0, false, 18.0), // Large Hall
-        1 => (0.95, 22.0, 6800.0, false, 6.0), // Studio Room
-        2 => (2.2, 12.0, 7800.0, false, 4.0),  // Vintage Plate
-        3 => (2.4, 30.0, 4400.0, true, 5.0),   // Combo Spring
-        4 => (4.6, 65.0, 4100.0, false, 45.0), // Cathedral
-        _ => (3.4, 36.0, 5800.0, false, 28.0), // Ambient Chamber
+        0 => (2.8, 42.0, 5200.0, false, 18.0),   // Large Hall
+        1 => (0.95, 22.0, 6800.0, false, 6.0),   // Studio Room
+        2 => (2.2, 12.0, 7800.0, false, 4.0),    // Vintage Plate
+        3 => (2.4, 30.0, 4400.0, true, 5.0),     // Combo Spring
+        4 => (4.6, 65.0, 4100.0, false, 45.0),   // Cathedral
+        5 => (3.4, 36.0, 5800.0, false, 28.0),   // Ambient Chamber
+        _ => (8.5, 110.0, 3400.0, false, 260.0), // Another World (deep-space cascading bloom)
     };
 
     let len = ((dur_secs * sr as f32) as usize).max(HEAD_BLOCK * 4);
@@ -719,22 +722,56 @@ fn synthesize_builtin_space(space_idx: usize, sr: u32) -> LoadedIr {
         ((seed >> 40) as f32 / ((1u64 << 24) as f32)) * 2.0 - 1.0
     };
 
-    // 1. Distinct stereo early reflections
-    let er_taps: &[(f32, f32, f32)] = &[
-        (0.08, 0.55, 0.25),
-        (0.16, -0.22, 0.52),
-        (0.27, 0.44, -0.35),
-        (0.39, -0.38, 0.41),
-        (0.54, 0.34, 0.31),
-        (0.68, -0.29, -0.33),
-        (0.83, 0.26, -0.24),
-        (0.97, -0.21, 0.27),
-    ];
-    for &(frac, gl, gr) in er_taps {
-        let pos = ((frac * er_ms * 0.001) * sr as f32) as usize;
-        if pos < len {
-            l[pos] += gl * 0.65;
-            r[pos] += gr * 0.65;
+    // 1. Distinct stereo early reflections (or warped cascading echo clusters for Another World)
+    if cosmic_mode {
+        // Warped cascading stereo echo swells (slow-attack multi-tap cloud inspired by deep-space feedback networks)
+        let clusters: &[(f32, f32, f32, f32)] = &[
+            (0.115, 0.055, 0.52, 0.24),
+            (0.245, 0.075, 0.28, 0.62),
+            (0.410, 0.095, 0.68, 0.36),
+            (0.620, 0.120, 0.40, 0.72),
+            (0.890, 0.155, 0.66, 0.52),
+            (1.240, 0.195, 0.50, 0.64),
+            (1.680, 0.240, 0.54, 0.48),
+            (2.220, 0.300, 0.42, 0.46),
+        ];
+        let mut c_lp_l = 0.0_f32;
+        let mut c_lp_r = 0.0_f32;
+        let c_alpha = (2.0 * PI * 3200.0 / sr as f32).clamp(0.02, 0.85);
+        for &(center_s, width_s, gl, gr) in clusters {
+            let center = (center_s * sr as f32) as usize;
+            let half_w = ((width_s * sr as f32) as usize).max(64);
+            let start = center.saturating_sub(half_w);
+            let end = (center + half_w).min(len);
+            let span = (end.saturating_sub(start)).max(1) as f32;
+            for pos in start..end {
+                let u = (pos - start) as f32 / span;
+                let win = 0.5 * (1.0 - (2.0 * PI * u).cos()); // smooth Hann cloud
+                let nl = next_noise();
+                let nr = next_noise();
+                c_lp_l += c_alpha * (nl - c_lp_l);
+                c_lp_r += c_alpha * (nr - c_lp_r);
+                l[pos] += c_lp_l * win * gl * 0.42;
+                r[pos] += c_lp_r * win * gr * 0.42;
+            }
+        }
+    } else {
+        let er_taps: &[(f32, f32, f32)] = &[
+            (0.08, 0.55, 0.25),
+            (0.16, -0.22, 0.52),
+            (0.27, 0.44, -0.35),
+            (0.39, -0.38, 0.41),
+            (0.54, 0.34, 0.31),
+            (0.68, -0.29, -0.33),
+            (0.83, 0.26, -0.24),
+            (0.97, -0.21, 0.27),
+        ];
+        for &(frac, gl, gr) in er_taps {
+            let pos = ((frac * er_ms * 0.001) * sr as f32) as usize;
+            if pos < len {
+                l[pos] += gl * 0.65;
+                r[pos] += gr * 0.65;
+            }
         }
     }
 
@@ -749,7 +786,13 @@ fn synthesize_builtin_space(space_idx: usize, sr: u32) -> LoadedIr {
 
     for i in 0..len {
         let t = i as f32 / sr as f32;
-        let atk = (i as f32 / bloom_samples).min(1.0);
+        let atk_lin = (i as f32 / bloom_samples).min(1.0);
+        // Smooth S-curve bloom for Another World so chords swell effortlessly into deep space
+        let atk = if cosmic_mode {
+            atk_lin * atk_lin * (3.0 - 2.0 * atk_lin)
+        } else {
+            atk_lin
+        };
         let env = atk * (-decay_k * t).exp();
 
         // Progressive high-frequency air absorption along the tail
@@ -758,9 +801,9 @@ fn synthesize_builtin_space(space_idx: usize, sr: u32) -> LoadedIr {
 
         let nl = next_noise();
         let nr = next_noise();
-        // Slight decorrelated stereo cross-feed
-        let raw_l = nl * 0.88 + nr * 0.12;
-        let raw_r = nr * 0.88 - nl * 0.12;
+        // Slight decorrelated stereo cross-feed (extra wide decorrelated cloud for Another World)
+        let raw_l = if cosmic_mode { nl * 0.94 + nr * 0.06 } else { nl * 0.88 + nr * 0.12 };
+        let raw_r = if cosmic_mode { nr * 0.94 - nl * 0.06 } else { nr * 0.88 - nl * 0.12 };
 
         lp_l += alpha * (raw_l - lp_l);
         lp_r += alpha * (raw_r - lp_r);
@@ -778,6 +821,12 @@ fn synthesize_builtin_space(space_idx: usize, sr: u32) -> LoadedIr {
             let flutter = 1.0 + 0.14 * (2.0 * PI * 27.5 * t).sin() * (-1.4 * t).exp();
             sl = sl * flutter + chirp * 0.85;
             sr_v = sr_v * flutter - chirp * 0.75;
+        } else if cosmic_mode {
+            // Gentle slow stereo chorus-like swelling motion (0.42 Hz & 0.27 Hz quadrature drift)
+            let swirl_l = 1.0 + 0.16 * (2.0 * PI * 0.42 * t).sin() + 0.10 * (2.0 * PI * 0.27 * t + 0.8).cos();
+            let swirl_r = 1.0 + 0.16 * (2.0 * PI * 0.42 * t + 1.57).sin() + 0.10 * (2.0 * PI * 0.27 * t + 2.3).cos();
+            sl *= swirl_l;
+            sr_v *= swirl_r;
         }
 
         l[i] += sl;
@@ -1532,8 +1581,15 @@ mod tests {
         assert!(energy > 1e-3 && energy.is_finite(), "Expected lush wet tail energy, got {}", energy);
 
         // Switch to Combo Spring + Reverse + 30% Length + Shimmer + Wet EQ shelves
-        rev.set_param(0, 3.0 / 5.0);
+        rev.set_param(0, 3.0 / 6.0);
         assert!(rev.ir_preview().unwrap().source_name.contains("Combo Spring"));
+
+        // Switch to Another World (index 6 -> norm 1.0) and verify 8.5s deep-space bloom
+        rev.set_param(0, 1.0);
+        let aw_pv = rev.ir_preview().unwrap();
+        assert!(aw_pv.source_name.contains("Another World"));
+        assert!(aw_pv.duration_secs > 8.0 && aw_pv.duration_secs <= 9.0);
+
         rev.set_param(7, 1.0); // Reverse ON
         rev.set_param(3, 0.25); // Short length
         rev.set_param(9, 0.35); // Low shelf cut
