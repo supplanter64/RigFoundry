@@ -20,6 +20,11 @@ export class TunerOverlay {
   open() {
     if (this.el) return;
     apiPost("/api/audio/tuner", { active: true, mute: this.muted }).catch(() => {});
+    this.mountOverlay();
+  }
+
+  private mountOverlay() {
+    if (this.el) return;
     const el = document.createElement("div");
     el.className = "tuner-overlay";
     el.innerHTML = `
@@ -70,9 +75,23 @@ export class TunerOverlay {
 
   close() {
     if (!this.el) return;
+    this.unmountOverlay();
+    apiPost("/api/audio/tuner", { active: false, mute: this.muted }).catch(() => {});
+  }
+
+  private unmountOverlay() {
+    if (!this.el) return;
     this.el.remove();
     this.el = null;
-    apiPost("/api/audio/tuner", { active: false, mute: this.muted }).catch(() => {});
+  }
+
+  /** Sync overlay visibility from server state (e.g., toggled via MIDI or another LAN client). */
+  syncFromServer(active: boolean) {
+    if (active && !this.el) {
+      this.mountOverlay();
+    } else if (!active && this.el) {
+      this.unmountOverlay();
+    }
   }
 
   isOpen(): boolean {

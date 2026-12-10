@@ -1017,6 +1017,9 @@ function render() {
   if (!state) return;
   closeSlotContextMenu();
   const s = state;
+  // Sync full-screen Chromatic Tuner overlay when toggled via MIDI or another LAN client
+  tuner.syncFromServer(Boolean(s.tuner_active));
+  const isLearningTuner = s.midi_learn_target?.type === "tuner_toggle";
   const rig = s.rig;
   const activeSetlist = s.setlists.find((sl) => sl.id === s.active_setlist_id);
   const themeLabel = s.config.theme === "contrast" ? "Contrast" : s.config.theme === "sunlight" ? "Sunlight" : "Dark";
@@ -1103,7 +1106,7 @@ function render() {
         <button type="button" class="btn" id="assignBtn">Assign / MIDI</button>
         <button type="button" class="btn btn-truncate ${s.config.output_device ? "" : "warn-pill"}" id="settingsBtn" title="${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}">${s.config.output_device ? `Audio · ${escapeHtml(s.config.output_device)}` : "Select Audio Interface"}</button>
         <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="eqBtn" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
-        <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn">Tuner</button>
+        <button type="button" class="btn ${isLearningTuner ? "warn-pill" : tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn" title="Chromatic Tuner (T) · Right-click to MIDI Learn">${isLearningTuner ? "Tuner (MIDI…)" : "Tuner"}</button>
 
         <div class="pop-wrap">
           <button type="button" class="tempo-btn" id="tempoBtn" title="Tap tempo / BPM">
@@ -1174,7 +1177,7 @@ function render() {
           </div>
         </div>`
             : `
-        <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn">Tuner</button>
+        <button type="button" class="btn ${isLearningTuner ? "warn-pill" : tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn" title="Chromatic Tuner (T) · Right-click to MIDI Learn">${isLearningTuner ? "Tuner (MIDI…)" : "Tuner"}</button>
         <div class="pop-wrap">
           <button type="button" class="btn ${openPop === "appMenu" ? "active-pill" : ""} ${s.config.output_device ? "" : "warn-pill"}" id="appMenuBtn" title="Settings, Audio, EQ, MIDI, Tempo &amp; UI Mode">
             ⚙ Menu
@@ -2663,7 +2666,25 @@ function wireHeaderEvents(s: FullStateDto) {
     if (openPop) { setOpenPop(null); render(); }
     openGlobalEqModal(s);
   });
-  document.getElementById("tunerBtn")?.addEventListener("click", () => { tuner.toggle(); render(); });
+  const tunerBtn = document.getElementById("tunerBtn");
+  tunerBtn?.addEventListener("click", () => {
+    if (state?.midi_learn_target?.type === "tuner_toggle") {
+      apiPost("/api/midi/learn/cancel", {}).then(() => showToast("MIDI Learn cancelled", true)).catch(() => {});
+      return;
+    }
+    tuner.toggle();
+    render();
+  });
+  tunerBtn?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (state?.midi_learn_target?.type === "tuner_toggle") {
+      apiPost("/api/midi/learn/cancel", {}).then(() => showToast("MIDI Learn cancelled", true)).catch(() => {});
+      return;
+    }
+    apiPost("/api/midi/learn/start", { target: { type: "tuner_toggle" } })
+      .then(() => showToast("MIDI Learn armed — press a MIDI switch to toggle Tuner (Esc to cancel)…", true))
+      .catch(() => {});
+  });
 
   // Tap Tempo
   document.getElementById("tapPad")?.addEventListener("click", () => {

@@ -81,6 +81,9 @@ function expReadout(ep: ExpressionPedalAssignment): string {
 function render() {
   if (!state) return;
   const s = state;
+  // Sync full-screen Chromatic Tuner overlay when toggled via MIDI or another LAN client
+  tuner.syncFromServer(Boolean(s.tuner_active));
+  const isLearningTuner = s.midi_learn_target?.type === "tuner_toggle";
   const rig = s.rig;
   const pedals = rig.expression_pedals || [];
   const activeSl = s.setlists.find((x) => x.id === s.active_setlist_id);
@@ -103,7 +106,7 @@ function render() {
           <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="perfEq" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
           <span class="btn" style="cursor:default;font-variant-numeric:tabular-nums">${rig.tempo_bpm.toFixed(1)} BPM</span>
           <button type="button" class="btn" id="perfTheme">◐</button>
-          <button type="button" class="btn ${tuner.isOpen() ? "active-pill" : ""}" id="perfTuner">Tuner</button>
+          <button type="button" class="btn ${isLearningTuner ? "warn-pill" : tuner.isOpen() ? "active-pill" : ""}" id="perfTuner" title="Chromatic Tuner (T) · Right-click to MIDI Learn">${isLearningTuner ? "Tuner (MIDI…)" : "Tuner"}</button>
           <span class="conn-pill ${wsConnected ? "" : "off"}" id="perfConn">
             <span class="dot"></span>
             <span id="perfLiveText">${escapeHtml(lastPerfLiveText)}</span>
@@ -200,7 +203,23 @@ function render() {
   document.getElementById("perfNext")?.addEventListener("click", () => stepPerfRig(1));
   document.getElementById("perfAssign")?.addEventListener("click", () => openAssignModal(s));
   document.getElementById("perfEq")?.addEventListener("click", () => openGlobalEqModal(s));
-  document.getElementById("perfTuner")?.addEventListener("click", () => { tuner.toggle(); render(); });
+  const perfTunerBtn = document.getElementById("perfTuner");
+  perfTunerBtn?.addEventListener("click", () => {
+    if (state?.midi_learn_target?.type === "tuner_toggle") {
+      apiPost("/api/midi/learn/cancel", {}).catch(() => {});
+      return;
+    }
+    tuner.toggle();
+    render();
+  });
+  perfTunerBtn?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (state?.midi_learn_target?.type === "tuner_toggle") {
+      apiPost("/api/midi/learn/cancel", {}).catch(() => {});
+      return;
+    }
+    apiPost("/api/midi/learn/start", { target: { type: "tuner_toggle" } }).catch(() => {});
+  });
   document.getElementById("perfTheme")?.addEventListener("click", () => {
     const order = ["dark", "contrast", "sunlight"];
     const next = order[(order.indexOf(s.config.theme || "dark") + 1) % order.length];

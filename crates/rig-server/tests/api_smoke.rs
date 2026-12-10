@@ -1401,6 +1401,30 @@ fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16
     let after_en = engine.full_state().rig.slots[2].as_ref().unwrap().enabled;
     assert_ne!(before_en, after_en);
 
+    // 5. Verify MIDI Learn & Toggle for Tuner updates tuner_active cleanly (show -> hide)
+    assert!(!engine.full_state().tuner_active);
+    engine.start_midi_learn(rig_core::MidiTarget::TunerToggle);
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 60 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC60".into(),
+    });
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 60 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC60".into(),
+    });
+    assert!(engine.full_state().tuner_active, "MIDI CC 60 should open Tuner");
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 60 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC60".into(),
+    });
+    assert!(!engine.full_state().tuner_active, "Second MIDI CC 60 press should close Tuner");
+
     let _ = std::fs::remove_dir_all(dir);
 }
 

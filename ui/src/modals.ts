@@ -1736,9 +1736,9 @@ export function openAssignModal(initialState: FullStateDto) {
           auto_engage_delay_ms: 300,
         };
 
-  const findBindingBadge = (matchType: string, idx: number): string | null => {
+  const findBindingBadge = (matchType: string, idx?: number): string | null => {
     const b = state.config.midi_bindings.find(
-      (x) => x.target?.type === matchType && x.target?.index === idx,
+      (x) => x.target?.type === matchType && (idx === undefined || x.target?.index === idx),
     );
     if (!b) return null;
     if (b.trigger.kind === "cc") return `CC ${b.trigger.controller}`;
@@ -2029,12 +2029,20 @@ export function openAssignModal(initialState: FullStateDto) {
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
-              <button type="button" class="btn" data-learn='{"type":"rig_prev"}'>Learn: Prev Rig</button>
-              <button type="button" class="btn" data-learn='{"type":"rig_next"}'>Learn: Next Rig</button>
-              <button type="button" class="btn" data-learn='{"type":"tuner_toggle"}'>Learn: Tuner</button>
-              ${switches.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"footswitch","index":${i}}'>Learn: FS ${i + 1}</button>`).join("")}
-              ${pedals.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"expression_pedal","index":${i}}'>Learn: EXP ${i + 1}</button>`).join("")}
-              <button type="button" class="btn" data-learn='{"type":"output_level","min_db":-24,"max_db":6}'>Learn: Master Vol</button>
+              ${(() => {
+                const prevBadge = findBindingBadge("rig_prev");
+                const nextBadge = findBindingBadge("rig_next");
+                const tunerBadge = findBindingBadge("tuner_toggle");
+                const volBadge = findBindingBadge("output_level");
+                return `
+                  <button type="button" class="btn ${prevBadge ? "active-pill" : ""}" data-learn='{"type":"rig_prev"}'>Learn: Prev Rig${prevBadge ? ` (${escapeHtml(prevBadge)})` : ""}</button>
+                  <button type="button" class="btn ${nextBadge ? "active-pill" : ""}" data-learn='{"type":"rig_next"}'>Learn: Next Rig${nextBadge ? ` (${escapeHtml(nextBadge)})` : ""}</button>
+                  <button type="button" class="btn ${tunerBadge ? "active-pill" : ""}" data-learn='{"type":"tuner_toggle"}'>Learn: Tuner${tunerBadge ? ` (${escapeHtml(tunerBadge)})` : ""}</button>
+                  ${switches.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"footswitch","index":${i}}'>Learn: FS ${i + 1}</button>`).join("")}
+                  ${pedals.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"expression_pedal","index":${i}}'>Learn: EXP ${i + 1}</button>`).join("")}
+                  <button type="button" class="btn ${volBadge ? "active-pill" : ""}" data-learn='{"type":"output_level","min_db":-24,"max_db":6}'>Learn: Master Vol${volBadge ? ` (${escapeHtml(volBadge)})` : ""}</button>
+                `;
+              })()}
             </div>
 
             <div style="display:flex;flex-direction:column;gap:5px">
