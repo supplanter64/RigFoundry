@@ -313,12 +313,12 @@ fn resolve_plugin_in_catalog<'a>(
     PluginResolution::Missing
 }
 
-/// Validates and resolves a portable relative resource path (`nam/...` or `irs/...`).
+/// Validates and resolves a portable relative resource path (`nam/...`, `irs/...`, or `reverbs/...`).
 pub fn validate_portable_resource_rel(rel: &str) -> Result<String> {
     let norm = rel.trim().replace('\\', "/");
-    if !(norm.starts_with("nam/") || norm.starts_with("irs/")) {
+    if !(norm.starts_with("nam/") || norm.starts_with("irs/") || norm.starts_with("reverbs/")) {
         return Err(anyhow!(
-            "Resource path must start with 'nam/' or 'irs/': '{}'",
+            "Resource path must start with 'nam/', 'irs/', or 'reverbs/': '{}'",
             rel
         ));
     }

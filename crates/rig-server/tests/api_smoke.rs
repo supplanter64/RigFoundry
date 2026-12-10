@@ -1647,6 +1647,38 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
 
     let stored = engine.set_slot_file(0, rel_path.clone()).unwrap();
     assert_eq!(stored, "reverbs/Halls/HallTail.wav");
+    engine.save_current_rig().unwrap();
+
+    // Verify full bundle export/import & direct resource streaming for reverbs/
+    let streamed = engine.read_sync_resource(&rel_path).unwrap();
+    assert_eq!(streamed, wav);
+    let bundle = engine
+        .export_rig_bundle(rig_server::sync::SyncExportOpts {
+            rig_ids: Some(vec![engine.full_state().rig.id]),
+            include_setlists: false,
+            include_block_presets: false,
+            include_global_eq: false,
+            include_resources: true,
+        })
+        .unwrap();
+    assert!(
+        bundle.resources.iter().any(|r| r.path == "reverbs/Halls/HallTail.wav"),
+        "reverbs/ resource must be embedded in exported bundle"
+    );
+    let dir_peer = std::env::temp_dir().join(format!("rigbuilder-space-peer-{}", Uuid::new_v4()));
+    let peer = RigEngine::new(Storage::new(dir_peer.clone()).unwrap()).unwrap();
+    let imp = peer
+        .import_rig_bundle(rig_server::sync::SyncImportRequest {
+            bundle,
+            auto_map_plugins: true,
+            overwrite_existing: true,
+            substitutions: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(imp.rigs_added, 1);
+    assert_eq!(imp.resources_written, 1);
+    let _ = std::fs::remove_dir_all(dir_peer);
+
     let pv_ext = engine.full_state().slot_runtimes[0]
         .as_ref()
         .unwrap()
