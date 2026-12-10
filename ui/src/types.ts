@@ -195,6 +195,7 @@ export interface RigSummaryDto {
   tempo_bpm: number;
   routing: RoutingTopology;
   slot_count: number;
+  has_draft?: boolean;
 }
 
 export interface HistoryEntry {
@@ -209,6 +210,8 @@ export interface HistorySummaryDto {
   can_redo: boolean;
   dirty: boolean;
   comparing_original: boolean;
+  draft_saved_at?: string | null;
+  restored_from_draft?: boolean;
   entries: HistoryEntry[];
 }
 

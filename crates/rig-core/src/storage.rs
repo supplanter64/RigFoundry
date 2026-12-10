@@ -3,8 +3,8 @@ use crate::model::{
     Rig, RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip,
 };
 use anyhow::{Context, Result};
-use chrono::Utc;
-use std::collections::HashMap;
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -24,6 +24,7 @@ impl Storage {
 
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("rigs"))?;
+        fs::create_dir_all(root.join("drafts"))?;
         fs::create_dir_all(root.join("setlists"))?;
         fs::create_dir_all(root.join("block_presets"))?;
         fs::create_dir_all(root.join("irs"))?;
@@ -64,6 +65,10 @@ impl Storage {
 
     fn rigs_dir(&self) -> PathBuf {
         self.root.join("rigs")
+    }
+
+    pub fn drafts_dir(&self) -> PathBuf {
+        self.root.join("drafts")
     }
 
     fn setlists_dir(&self) -> PathBuf {
@@ -148,7 +153,81 @@ impl Storage {
         if path.exists() {
             fs::remove_file(path)?;
         }
+        let _ = self.delete_rig_draft(id);
         Ok(())
+    }
+
+    fn validate_rig_id(id: &str) -> Result<&str> {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+        {
+            anyhow::bail!("Invalid rig id");
+        }
+        Ok(trimmed)
+    }
+
+    fn draft_path(&self, id: &str) -> Result<PathBuf> {
+        let id = Self::validate_rig_id(id)?;
+        Ok(self.drafts_dir().join(format!("{}.draft.json", id)))
+    }
+
+    /// Atomically persist an autosaved draft for a rig without modifying its committed `.rig.json`.
+    pub fn save_rig_draft(&self, rig: &Rig) -> Result<DateTime<Utc>> {
+        let mut copy = rig.clone();
+        copy.normalize();
+        let ts = Utc::now();
+        copy.updated_at = ts;
+        let dir = self.drafts_dir();
+        fs::create_dir_all(&dir)?;
+        let path = self.draft_path(&copy.id)?;
+        let tmp = dir.join(format!("{}.draft.json.tmp", copy.id));
+        let json = serde_json::to_string_pretty(&copy)?;
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &path)?;
+        Ok(ts)
+    }
+
+    /// Load an autosaved draft for `id` if one exists on disk.
+    pub fn load_rig_draft(&self, id: &str) -> Result<Option<Rig>> {
+        let path = self.draft_path(id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read rig draft {}", path.display()))?;
+        let mut rig: Rig = serde_json::from_str(&content)?;
+        rig.normalize();
+        Ok(Some(rig))
+    }
+
+    /// Remove an autosaved draft for `id` if present.
+    pub fn delete_rig_draft(&self, id: &str) -> Result<()> {
+        let path = self.draft_path(id)?;
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Return the set of rig IDs that currently have an autosaved draft on disk.
+    pub fn list_draft_rig_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        let Ok(entries) = fs::read_dir(self.drafts_dir()) else {
+            return ids;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(id) = s.strip_suffix(".draft.json") {
+                if !id.is_empty() {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+        ids
     }
 
     pub fn list_setlists(&self) -> Result<Vec<Setlist>> {

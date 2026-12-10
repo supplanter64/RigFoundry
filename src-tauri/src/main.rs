@@ -4,8 +4,9 @@ use rig_core::Storage;
 use rig_server::{serve_with_listener, RigEngine};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::Manager;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -81,10 +82,52 @@ fn main() {
     let engine = RigEngine::new(storage).expect("Failed to initialize RigBuilder engine");
 
     let engine_for_setup = engine.clone();
+    let engine_for_close = engine.clone();
+    let engine_for_exit = engine.clone();
+    let allow_close = Arc::new(AtomicBool::new(false));
+    let allow_close_for_setup = allow_close.clone();
+    let allow_close_for_event = allow_close.clone();
+    let last_close_prompt = Arc::new(std::sync::Mutex::new(None::<Instant>));
 
     tauri::Builder::default()
         .manage(actual_port)
         .invoke_handler(tauri::generate_handler![get_server_port])
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                engine_for_close.flush_pending_draft(true);
+                if allow_close_for_event.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !engine_for_close.is_dirty() {
+                    return;
+                }
+                // Only prompt inside the Editor view (not Performance Mode), and allow a second
+                // close click within 4 seconds to force-close in case the webview is unresponsive.
+                let on_perform = window
+                    .get_webview_window(window.label())
+                    .and_then(|wv| wv.url().ok())
+                    .map(|u| u.path().starts_with("/perform"))
+                    .unwrap_or(false);
+                if on_perform {
+                    return;
+                }
+                let mut last = last_close_prompt.lock().unwrap();
+                if let Some(prev) = *last {
+                    if prev.elapsed() < Duration::from_secs(4) {
+                        return;
+                    }
+                }
+                *last = Some(Instant::now());
+                drop(last);
+
+                api.prevent_close();
+                if let Some(wv) = window.get_webview_window(window.label()) {
+                    let _ = wv.eval(
+                        "if (window.__rigbuilderRequestClose) { window.__rigbuilderRequestClose(); } else { fetch('/api/app/confirm-close', { method: 'POST' }); }",
+                    );
+                }
+            }
+        })
         .setup(move |app| {
             let app_handle = app.handle().clone();
             // Wire macOS AppKit main-thread dispatcher for native AU plugin GUI windows.
@@ -92,6 +135,21 @@ fn main() {
                 if let Err(e) = app_handle.run_on_main_thread(task) {
                     error!("Failed to dispatch plugin GUI to main thread: {}", e);
                 }
+            }));
+
+            // Wire window-close callback used after the user confirms Save/Keep Draft/Discard on quit.
+            let close_app_handle = app.handle().clone();
+            let allow_close_cb = allow_close_for_setup.clone();
+            engine_for_setup.set_close_window_handler(Arc::new(move || {
+                allow_close_cb.store(true, Ordering::SeqCst);
+                let h = close_app_handle.clone();
+                let _ = close_app_handle.run_on_main_thread(move || {
+                    if let Some(win) = h.get_webview_window("main") {
+                        let _ = win.close();
+                    } else {
+                        h.exit(0);
+                    }
+                });
             }));
 
             // Locate built UI dist directory for both desktop WebView and LAN remote (/ and /perform).
@@ -171,6 +229,11 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running RigBuilder desktop app");
+        .build(tauri::generate_context!())
+        .expect("error while building RigBuilder desktop app")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                engine_for_exit.flush_pending_draft(true);
+            }
+        });
 }

@@ -2,7 +2,7 @@ import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEng
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
-import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, updateGlobalEqSpectrum } from "./modals";
+import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import type { FullStateDto, SlotBlock, TelemetryFrame, UiMode, UiVisibilityConfig } from "./types";
 
@@ -15,6 +15,87 @@ let drawerOpen = false;
 let openPop: null | "history" | "rigMenu" | "tempo" | "lan" | "cpu" | "meters" | "appMenu" = null;
 let wsConnected = false;
 let tapTimes: number[] = [];
+let dismissedDraftBannerRigId: string | null = null;
+let allowUnloadWithoutPrompt = false;
+let unsavedModalOpen = false;
+
+function formatDraftTime(iso?: string | null): string {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function guardUnsavedNavigation(
+  actionVerb: string,
+  targetLabel: string,
+  proceed: (discardCurrentDraft: boolean) => void | Promise<void>,
+) {
+  const s = state;
+  if (!s || !s.history.dirty) {
+    void proceed(false);
+    return;
+  }
+  if (unsavedModalOpen) return;
+  unsavedModalOpen = true;
+  openUnsavedChangesModal({
+    rigName: s.rig.name,
+    draftSavedAt: s.history.draft_saved_at,
+    actionVerb,
+    targetLabel,
+    onSaveAndProceed: async () => {
+      unsavedModalOpen = false;
+      try {
+        await apiPost("/api/rigs/save", {});
+      } catch {
+        return;
+      }
+      await proceed(false);
+    },
+    onKeepDraftAndProceed: async () => {
+      unsavedModalOpen = false;
+      await proceed(false);
+    },
+    onDiscardAndProceed: async () => {
+      unsavedModalOpen = false;
+      await proceed(true);
+    },
+    onCancel: () => {
+      unsavedModalOpen = false;
+    },
+  });
+}
+
+function runGuardedRigSwitch(
+  path: string,
+  body: Record<string, unknown>,
+  targetLabel: string,
+) {
+  guardUnsavedNavigation("Switch", targetLabel, (discardCurrentDraft) => {
+    const pick = document.getElementById("openDrawer");
+    if (pick) pick.style.opacity = "0.55";
+    return apiPost(path, { ...body, discard_current_draft: discardCurrentDraft })
+      .then(() => undefined)
+      .catch(() => {})
+      .finally(() => {
+        const p = document.getElementById("openDrawer");
+        if (p) p.style.opacity = "";
+      });
+  });
+}
+
+function runGuardedNewRig() {
+  guardUnsavedNavigation("Create", "creating a new rig", (discardCurrentDraft) => {
+    openPromptModal(
+      "Create New Rig",
+      { label: "Rig name", defaultValue: "My New Rig", confirmText: "Create" },
+      (name) =>
+        apiPost("/api/rigs/new", { name, discard_current_draft: discardCurrentDraft }).then(
+          () => undefined,
+        ),
+    );
+  });
+}
 const CPU_UI_REFRESH_MS = 500;
 const METER_TEXT_REFRESH_MS = 160;
 const PEAK_HOLD_MS = 1400;
@@ -72,7 +153,7 @@ function switchUiMode(nextMode: UiMode) {
   setOpenPop(null);
   render();
   apiPost("/api/config/ui", { ui_mode: nextMode }).catch(() => {});
-  showToast(`Switched to ${nextMode === "simple" ? "Simple" : "Advanced"} UI`, true);
+  showToast(`Switched to ${nextMode === "simple" ? "Basic" : "Advanced"} UI`, true);
 }
 
 function toggleMetersEnabled() {
@@ -1057,7 +1138,15 @@ function render() {
         </button>
         <button type="button" class="step-btn" id="nextRig" title="Next rig (→)">›</button>
 
-        ${s.history.dirty ? `<span class="dirty-badge">● edited</span>` : ""}
+        ${
+          s.history.dirty
+            ? `<span class="dirty-badge" title="${
+                s.history.draft_saved_at
+                  ? `Unsaved changes · Autosaved draft at ${escapeHtml(formatDraftTime(s.history.draft_saved_at))}`
+                  : "Unsaved changes (autosaving draft…)"
+              }">● Unsaved${s.history.draft_saved_at ? `<span class="draft-tag">· Draft saved</span>` : ""}</span>`
+            : ""
+        }
 
         <div class="undo-group">
           <button type="button" id="undoBtn" ${s.history.can_undo ? "" : "disabled"} title="Undo (⌘Z)">↶</button>
@@ -1080,13 +1169,14 @@ function render() {
           </div>
         </div>
 
-        <button type="button" class="btn" id="saveRig">Save</button>
+        <button type="button" class="btn ${s.history.dirty ? "primary" : ""}" id="saveRig" title="Save Rig (⌘S)">Save</button>
         ${!vis.compact_top_menu ? `<button type="button" class="btn" id="saveRigAs">Save as…</button>` : ""}
 
         <div class="pop-wrap">
           <button type="button" class="btn" id="rigMenuBtn" title="More rig actions">⋯</button>
-          <div class="popover left" id="rigMenuPop" ${openPop === "rigMenu" ? "" : "hidden"} style="min-width:195px;display:${openPop === "rigMenu" ? "flex" : "none"};flex-direction:column;gap:5px">
+          <div class="popover left" id="rigMenuPop" ${openPop === "rigMenu" ? "" : "hidden"} style="min-width:210px;display:${openPop === "rigMenu" ? "flex" : "none"};flex-direction:column;gap:5px">
             ${vis.compact_top_menu ? `<button type="button" class="btn" id="saveRigAs">Save Rig As…</button>` : ""}
+            ${s.history.dirty ? `<button type="button" class="btn danger" id="actDiscardDraft">↺ Revert to Saved</button>` : ""}
             <button type="button" class="btn" id="actNewRig">+ New Rig</button>
             <button type="button" class="btn" id="actRenameRig">Rename Rig…</button>
             <button type="button" class="btn" id="actExportRig">Export Rig (.rig.json)</button>
@@ -1099,7 +1189,7 @@ function render() {
       </div>
 
       <div class="top-right">
-        <a href="/perform" class="btn">Perform</a>
+        <a href="/perform" class="btn" id="performNavLink">Perform</a>
         ${
           !vis.compact_top_menu
             ? `
@@ -1175,9 +1265,12 @@ function render() {
               </div>
             </div>
           </div>
-        </div>`
+        </div>
+        <button type="button" class="btn" id="uiModeQuickBtn" title="${uiMode === "simple" ? "Click to switch to Advanced UI" : "Click to switch to Basic UI · Right-click or use ⚙ for UI Layout &amp; Profiles"}">${uiMode === "simple" ? "Basic" : "Advanced"}</button>
+        ${uiMode !== "simple" ? `<button type="button" class="btn" id="uiLayoutBtn" title="UI Layout &amp; Profiles" style="padding:6px 8px">⚙</button>` : ""}`
             : `
         <button type="button" class="btn ${isLearningTuner ? "warn-pill" : tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn" title="Chromatic Tuner (T) · Right-click to MIDI Learn">${isLearningTuner ? "Tuner (MIDI…)" : "Tuner"}</button>
+        <button type="button" class="btn" id="uiModeQuickBtn" title="${uiMode === "simple" ? "Click to switch to Advanced UI" : "Click to switch to Basic UI"}">${uiMode === "simple" ? "Basic" : "Advanced"}</button>
         <div class="pop-wrap">
           <button type="button" class="btn ${openPop === "appMenu" ? "active-pill" : ""} ${s.config.output_device ? "" : "warn-pill"}" id="appMenuBtn" title="Settings, Audio, EQ, MIDI, Tempo &amp; UI Mode">
             ⚙ Menu
@@ -1187,7 +1280,7 @@ function render() {
               <div class="app-menu-row">
                 <span class="label-xs">Interface Mode</span>
                 <div class="seg" id="menuUiModeSeg">
-                  <button type="button" data-uimode="simple" class="${uiMode === "simple" ? "active" : ""}">Simple</button>
+                  <button type="button" data-uimode="simple" class="${uiMode === "simple" ? "active" : ""}">Basic</button>
                   <button type="button" data-uimode="advanced" class="${uiMode === "advanced" ? "active" : ""}">Advanced</button>
                 </div>
               </div>
@@ -1240,6 +1333,24 @@ function render() {
         }
       </div>
     </header>
+
+    ${
+      s.history.restored_from_draft && s.history.dirty && dismissedDraftBannerRigId !== rig.id
+        ? `<div class="draft-banner" id="draftRecoveryBanner">
+            <div class="draft-banner-msg">
+              <span class="draft-banner-dot"></span>
+              <span><strong>Autosaved draft restored</strong> for <strong>${escapeHtml(rig.name)}</strong>${
+                s.history.draft_saved_at ? ` <span style="color:var(--muted)">(saved ${escapeHtml(formatDraftTime(s.history.draft_saved_at))})</span>` : ""
+              }</span>
+            </div>
+            <div class="draft-banner-actions">
+              <button type="button" class="btn primary" id="draftBannerSave">Save Rig</button>
+              <button type="button" class="btn danger" id="draftBannerDiscard">Discard &amp; Revert</button>
+              <button type="button" class="btn" id="draftBannerDismiss" title="Dismiss banner">✕</button>
+            </div>
+          </div>`
+        : ""
+    }
 
     <main class="editor-main">
       <section class="panel">
@@ -1414,9 +1525,7 @@ function render() {
             <button type="button" data-cm="knobs" class="${ctrlMode === "knobs" ? "active" : ""}">Knobs</button>
             <button type="button" data-cm="sliders" class="${ctrlMode === "sliders" ? "active" : ""}">Sliders</button>
           </div>
-          <button type="button" class="btn" id="themeBtn">◐ ${themeLabel}</button>
-          <button type="button" class="btn" id="uiModeQuickBtn" title="Click to toggle Simple/Advanced UI · Right-click or use ⚙ to customize">${uiMode === "simple" ? "Simple UI" : "Advanced UI"}</button>
-          <button type="button" class="btn" id="uiLayoutBtn" title="Customize Simple &amp; Advanced UI layout profiles" style="padding:6px 8px">⚙</button>`
+          <button type="button" class="btn" id="themeBtn">◐ ${themeLabel}</button>`
               : ""
           }
         </div>`
@@ -1586,7 +1695,7 @@ function renderDrawerHtml(s: FullStateDto): string {
             (r) => `<li class="rig-row ${r.id === s.rig.id ? "current" : ""}" data-rig-id="${r.id}" style="--rig-c:${escapeHtml(r.color)}">
               <span class="color-dot" style="background:${escapeHtml(r.color)};color:${escapeHtml(r.color)}"></span>
               <div style="flex:1;min-width:0">
-                <div style="font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)}</div>
+                <div style="font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)}${r.has_draft ? `<span class="rig-draft-pill">draft</span>` : ""}</div>
                 <div style="font-size:11px;color:var(--muted)">${r.slot_count} blocks · ${r.tempo_bpm.toFixed(0)} BPM</div>
               </div>
             </li>`,
@@ -2473,17 +2582,6 @@ function wireHeaderEvents(s: FullStateDto) {
     }
   });
 
-  const triggerRigSwitch = (path: string, body: unknown) => {
-    const pick = document.getElementById("openDrawer");
-    if (pick) pick.style.opacity = "0.55";
-    apiPost(path, body)
-      .catch(() => {})
-      .finally(() => {
-        const p = document.getElementById("openDrawer");
-        if (p) p.style.opacity = "";
-      });
-  };
-
   const openRigRename = () => {
     openPop = null;
     openRenameRigModal(
@@ -2495,8 +2593,30 @@ function wireHeaderEvents(s: FullStateDto) {
     );
   };
 
-  document.getElementById("prevRig")?.addEventListener("click", () => triggerRigSwitch("/api/rigs/step", { delta: -1 }));
-  document.getElementById("nextRig")?.addEventListener("click", () => triggerRigSwitch("/api/rigs/step", { delta: 1 }));
+  document.getElementById("prevRig")?.addEventListener("click", () =>
+    runGuardedRigSwitch("/api/rigs/step", { delta: -1 }, "switching to the previous rig"),
+  );
+  document.getElementById("nextRig")?.addEventListener("click", () =>
+    runGuardedRigSwitch("/api/rigs/step", { delta: 1 }, "switching to the next rig"),
+  );
+  document.getElementById("performNavLink")?.addEventListener("click", () => {
+    allowUnloadWithoutPrompt = true;
+  });
+  document.getElementById("draftBannerSave")?.addEventListener("click", () => {
+    apiPost("/api/rigs/save", {});
+  });
+  document.getElementById("draftBannerDiscard")?.addEventListener("click", () => {
+    openConfirmModal(
+      "Discard Autosaved Draft",
+      `Discard unsaved edits in "${s.rig.name}" and revert to the last saved version?`,
+      { confirmText: "Discard & Revert", danger: true },
+      () => apiPost("/api/rigs/discard-draft", { revert: true }).then(() => undefined),
+    );
+  });
+  document.getElementById("draftBannerDismiss")?.addEventListener("click", () => {
+    dismissedDraftBannerRigId = s.rig.id;
+    render();
+  });
 
   // Single click opens Rigs & Setlists drawer; double-click or press-and-hold opens Rename & Color dialog
   const openDrawerBtn = document.getElementById("openDrawer");
@@ -2601,14 +2721,20 @@ function wireHeaderEvents(s: FullStateDto) {
     );
   });
 
+  document.getElementById("actDiscardDraft")?.addEventListener("click", () => {
+    openPop = null;
+    render();
+    openConfirmModal(
+      "Revert to Saved Rig",
+      `Discard unsaved edits and autosaved draft for "${s.rig.name}"?`,
+      { confirmText: "Revert to Saved", danger: true },
+      () => apiPost("/api/rigs/discard-draft", { revert: true }).then(() => undefined),
+    );
+  });
   document.getElementById("actNewRig")?.addEventListener("click", () => {
     openPop = null;
     render();
-    openPromptModal(
-      "Create New Rig",
-      { label: "Rig name", defaultValue: "My New Rig", confirmText: "Create" },
-      (name) => apiPost("/api/rigs/new", { name }).then(() => undefined),
-    );
+    runGuardedNewRig();
   });
   document.getElementById("actRenameRig")?.addEventListener("click", () => {
     openPop = null;
@@ -2628,10 +2754,24 @@ function wireHeaderEvents(s: FullStateDto) {
     (document.getElementById("importRigFile") as HTMLInputElement)?.click();
   });
   document.getElementById("importRigFile")?.addEventListener("change", async (e) => {
-    const file = (e.target as HTMLInputElement).files?.[0];
+    const inp = e.target as HTMLInputElement;
+    const file = inp.files?.[0];
     if (!file) return;
     const txt = await file.text();
-    apiPost("/api/rigs/import", JSON.parse(txt));
+    inp.value = "";
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(txt);
+    } catch {
+      showToast("Invalid rig JSON file", false);
+      return;
+    }
+    guardUnsavedNavigation("Import", `importing "${file.name}"`, (discardCurrentDraft) =>
+      apiPost(
+        `/api/rigs/import${discardCurrentDraft ? "?discard_current_draft=true" : ""}`,
+        parsed,
+      ).then(() => undefined),
+    );
   });
   document.getElementById("actSyncModal")?.addEventListener("click", () => {
     setOpenPop(null);
@@ -2827,11 +2967,7 @@ function wireHeaderEvents(s: FullStateDto) {
   document.getElementById("drawerNewRig")?.addEventListener("click", () => {
     drawerOpen = false;
     render();
-    openPromptModal(
-      "Create New Rig",
-      { label: "Rig name", defaultValue: "My New Rig", confirmText: "Create" },
-      (name) => apiPost("/api/rigs/new", { name }).then(() => undefined),
-    );
+    runGuardedNewRig();
   });
   document.getElementById("setlistSel")?.addEventListener("change", (e) => {
     const v = (e.target as HTMLSelectElement).value;
@@ -2850,9 +2986,16 @@ function wireHeaderEvents(s: FullStateDto) {
   });
   document.querySelectorAll<HTMLElement>("[data-rig-id]").forEach((row) => {
     row.addEventListener("click", () => {
+      const targetId = row.dataset.rigId!;
       drawerOpen = false;
       render();
-      triggerRigSwitch("/api/rigs/load", { id: row.dataset.rigId! });
+      if (targetId === s.rig.id) return;
+      const targetName = s.rigs.find((r) => r.id === targetId)?.name;
+      runGuardedRigSwitch(
+        "/api/rigs/load",
+        { id: targetId },
+        targetName ? `switching to "${targetName}"` : "switching to another rig",
+      );
     });
   });
 }
@@ -2890,6 +3033,9 @@ document.addEventListener("keydown", (e) => {
     }
     if (tuner.isOpen()) { tuner.close(); render(); return; }
     if (drawerOpen || openPop) { drawerOpen = false; setOpenPop(null); render(); }
+  } else if (mod && keyLow === "s") {
+    e.preventDefault();
+    apiPost("/api/rigs/save", {});
   } else if (mod && keyLow === "z") {
     e.preventDefault();
     apiPost(e.shiftKey ? "/api/history/redo" : "/api/history/undo");
@@ -2940,11 +3086,70 @@ document.addEventListener("keydown", (e) => {
     tuner.toggle();
     render();
   } else if (!mod && e.key === "ArrowLeft") {
-    apiPost("/api/rigs/step", { delta: -1 });
+    runGuardedRigSwitch("/api/rigs/step", { delta: -1 }, "switching to the previous rig");
   } else if (!mod && e.key === "ArrowRight") {
-    apiPost("/api/rigs/step", { delta: 1 });
+    runGuardedRigSwitch("/api/rigs/step", { delta: 1 }, "switching to the next rig");
   }
 });
+
+// Warn before closing/reloading browser tab while rig has unsaved edits, and flush any debounced draft.
+window.addEventListener("beforeunload", (e) => {
+  if (state?.history.dirty) {
+    try {
+      navigator.sendBeacon?.("/api/rigs/flush-draft", "{}");
+    } catch {
+      // best effort
+    }
+    if (!allowUnloadWithoutPrompt) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  }
+});
+
+// Desktop app window-close confirmation hook invoked by Tauri CloseRequested when rig is dirty.
+(window as unknown as { __rigbuilderRequestClose?: () => void }).__rigbuilderRequestClose = () => {
+  const s = state;
+  if (!s || !s.history.dirty) {
+    allowUnloadWithoutPrompt = true;
+    apiPost("/api/app/confirm-close", {}).catch(() => {});
+    return;
+  }
+  if (unsavedModalOpen) return;
+  unsavedModalOpen = true;
+  openUnsavedChangesModal({
+    rigName: s.rig.name,
+    draftSavedAt: s.history.draft_saved_at,
+    actionVerb: "Quit",
+    targetLabel: "closing RigBuilder",
+    onSaveAndProceed: async () => {
+      unsavedModalOpen = false;
+      allowUnloadWithoutPrompt = true;
+      try {
+        await apiPost("/api/rigs/save", {});
+      } catch {
+        allowUnloadWithoutPrompt = false;
+        return;
+      }
+      await apiPost("/api/app/confirm-close", {}).catch(() => {});
+    },
+    onKeepDraftAndProceed: async () => {
+      unsavedModalOpen = false;
+      allowUnloadWithoutPrompt = true;
+      await apiPost("/api/rigs/flush-draft", {}).catch(() => {});
+      await apiPost("/api/app/confirm-close", {}).catch(() => {});
+    },
+    onDiscardAndProceed: async () => {
+      unsavedModalOpen = false;
+      allowUnloadWithoutPrompt = true;
+      await apiPost("/api/rigs/discard-draft", { revert: false }).catch(() => {});
+      await apiPost("/api/app/confirm-close", {}).catch(() => {});
+    },
+    onCancel: () => {
+      unsavedModalOpen = false;
+    },
+  });
+};
 
 connectWs({
   onStateChanged: () => {

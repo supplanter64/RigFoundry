@@ -65,11 +65,14 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/rigs/load", post(load_rig))
         .route("/api/rigs/save", post(save_rig))
         .route("/api/rigs/save-as", post(save_rig_as))
+        .route("/api/rigs/discard-draft", post(discard_draft))
+        .route("/api/rigs/flush-draft", post(flush_draft))
         .route("/api/rigs/new", post(new_rig))
         .route("/api/rigs/rename", post(rename_rig))
         .route("/api/rigs/delete", post(delete_rig))
         .route("/api/rigs/step", post(step_rig))
         .route("/api/rigs/import", post(import_rig))
+        .route("/api/app/confirm-close", post(confirm_app_close))
         .route("/api/rigs/color", post(set_rig_color))
         .route("/api/rigs/spillover", post(set_rig_spillover))
         .route("/api/rigs/tempo", post(set_tempo))
@@ -217,7 +220,11 @@ pub async fn serve_with_listener(
         loop {
             tick.tick().await;
             let eng_blocking = watch_eng.clone();
-            let _ = tokio::task::spawn_blocking(move || eng_blocking.check_and_recover_faulted_audio()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                eng_blocking.flush_pending_draft(false);
+                eng_blocking.check_and_recover_faulted_audio();
+            })
+            .await;
         }
     });
 
@@ -477,9 +484,19 @@ async fn pick_folder(Json(req): Json<PickFolderReq>) -> ApiResult {
 #[derive(Deserialize)]
 struct IdReq { id: String }
 
-async fn load_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -> ApiResult {
+#[derive(Deserialize)]
+struct LoadRigReq {
+    id: String,
+    #[serde(default)]
+    discard_current_draft: bool,
+}
+
+async fn load_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<LoadRigReq>) -> ApiResult {
     let eng_clone = eng.clone();
-    tokio::task::spawn_blocking(move || eng_clone.load_rig_by_id(&req.id)).await??;
+    tokio::task::spawn_blocking(move || {
+        eng_clone.load_rig_with_options(&req.id, req.discard_current_draft)
+    })
+    .await??;
     eng.spawn_setlist_prewarm();
     Ok(Json(json!({ "ok": true })))
 }
@@ -489,8 +506,59 @@ async fn save_rig(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize, Default)]
+struct DiscardDraftReq {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default = "default_true")]
+    revert: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn discard_draft(
+    State(eng): State<Arc<RigEngine>>,
+    body: Option<Json<DiscardDraftReq>>,
+) -> ApiResult {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(id) = req.id {
+            if req.revert && eng_clone.full_state().rig.id == id {
+                eng_clone.discard_active_draft()
+            } else {
+                eng_clone.clear_draft_for_rig(&id)
+            }
+        } else if req.revert {
+            eng_clone.discard_active_draft()
+        } else {
+            let active_id = eng_clone.full_state().rig.id;
+            eng_clone.clear_draft_for_rig(&active_id)
+        }
+    })
+    .await??;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn flush_draft(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let eng_clone = eng.clone();
+    tokio::task::spawn_blocking(move || eng_clone.flush_pending_draft(true)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn confirm_app_close(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    let closed = eng.trigger_close_window();
+    Ok(Json(json!({ "ok": true, "closed": closed })))
+}
+
 #[derive(Deserialize)]
-struct NameReq { name: String }
+struct NameReq {
+    name: String,
+    #[serde(default)]
+    discard_current_draft: bool,
+}
 
 async fn save_rig_as(State(eng): State<Arc<RigEngine>>, Json(req): Json<NameReq>) -> ApiResult {
     let rig = eng.save_rig_as(req.name)?;
@@ -498,7 +566,11 @@ async fn save_rig_as(State(eng): State<Arc<RigEngine>>, Json(req): Json<NameReq>
 }
 
 async fn new_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<NameReq>) -> ApiResult {
-    let rig = eng.create_new_rig(req.name)?;
+    let eng_clone = eng.clone();
+    let rig = tokio::task::spawn_blocking(move || {
+        eng_clone.create_new_rig_with_options(req.name, req.discard_current_draft)
+    })
+    .await??;
     Ok(Json(serde_json::to_value(rig)?))
 }
 
@@ -523,17 +595,38 @@ async fn delete_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<IdReq>) -
 }
 
 #[derive(Deserialize)]
-struct StepReq { delta: isize }
+struct StepReq {
+    delta: isize,
+    #[serde(default)]
+    discard_current_draft: bool,
+}
 
 async fn step_rig(State(eng): State<Arc<RigEngine>>, Json(req): Json<StepReq>) -> ApiResult {
     let eng_clone = eng.clone();
-    tokio::task::spawn_blocking(move || eng_clone.step_rig(req.delta)).await??;
+    tokio::task::spawn_blocking(move || {
+        eng_clone.step_rig_with_options(req.delta, req.discard_current_draft)
+    })
+    .await??;
     eng.spawn_setlist_prewarm();
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn import_rig(State(eng): State<Arc<RigEngine>>, Json(rig): Json<Rig>) -> ApiResult {
-    let saved = eng.import_rig(rig)?;
+#[derive(Deserialize, Default)]
+struct ImportRigQuery {
+    #[serde(default)]
+    discard_current_draft: bool,
+}
+
+async fn import_rig(
+    State(eng): State<Arc<RigEngine>>,
+    Query(q): Query<ImportRigQuery>,
+    Json(rig): Json<Rig>,
+) -> ApiResult {
+    let eng_clone = eng.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        eng_clone.import_rig_with_options(rig, q.discard_current_draft)
+    })
+    .await??;
     Ok(Json(serde_json::to_value(saved)?))
 }
 

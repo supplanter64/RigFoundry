@@ -150,6 +150,10 @@ pub struct HistorySummaryDto {
     pub can_redo: bool,
     pub dirty: bool,
     pub comparing_original: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_saved_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub restored_from_draft: bool,
     pub entries: Vec<HistoryEntry>,
 }
 
@@ -211,6 +215,8 @@ pub struct RigSummaryDto {
     pub tempo_bpm: f32,
     pub routing: RoutingTopology,
     pub slot_count: usize,
+    #[serde(default)]
+    pub has_draft: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +240,9 @@ pub struct RigEngine {
     pub(crate) active_rig: Mutex<Rig>,
     active_setlist_id: Mutex<Option<String>>,
     history: Mutex<RigHistory>,
+    draft_pending_since: Mutex<Option<std::time::Instant>>,
+    active_draft_saved_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    active_restored_from_draft: AtomicBool,
     slot_processors: Mutex<Vec<Option<SharedProcessor>>>,
     slot_meta: Mutex<Vec<Option<SlotMeta>>>,
     warm_plugin_pool: Mutex<VecDeque<WarmPluginEntry>>,
@@ -252,6 +261,7 @@ pub struct RigEngine {
     last_midi: Arc<Mutex<Option<MidiEventMsg>>>,
     events_tx: broadcast::Sender<ServerEvent>,
     main_thread_runner: Mutex<Option<MainThreadRunner>>,
+    close_window_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     recent_host_param_writes: Mutex<HashMap<(usize, usize), std::time::Instant>>,
     di_recording_buf: Mutex<Option<(u32, Vec<f32>, Vec<f32>)>>,
     exp_parked_since: Mutex<[Option<std::time::Instant>; MAX_EXPRESSION_PEDALS]>,
@@ -282,13 +292,30 @@ impl RigEngine {
             .and_then(|id| rigs.iter().find(|r| r.id == id).cloned())
             .unwrap_or(starter_rig);
 
+        let (live_initial_rig, initial_history, initial_draft_saved_at, initial_restored_from_draft) =
+            match storage.load_rig_draft(&initial_rig.id) {
+                Ok(Some(draft_rig)) => {
+                    info!(
+                        "Restored autosaved draft for rig '{}' ({})",
+                        draft_rig.name, draft_rig.id
+                    );
+                    let ts = draft_rig.updated_at;
+                    let hist = RigHistory::from_draft(initial_rig.clone(), draft_rig.clone());
+                    (draft_rig, hist, Some(ts), true)
+                }
+                _ => {
+                    let hist = RigHistory::new(initial_rig.clone());
+                    (initial_rig.clone(), hist, None, false)
+                }
+            };
+
         let initial_setlist = cfg
             .last_setlist_id
             .clone()
             .filter(|id| setlists.iter().any(|s| &s.id == id))
             .or_else(|| setlists.first().map(|s| s.id.clone()));
 
-        cfg.last_rig_id = Some(initial_rig.id.clone());
+        cfg.last_rig_id = Some(live_initial_rig.id.clone());
         cfg.last_setlist_id = initial_setlist.clone();
 
         let audio_cfg = AudioStreamConfig {
@@ -316,9 +343,12 @@ impl RigEngine {
             midi: Mutex::new(MidiManager::default()),
             rigs: Mutex::new(rigs),
             setlists: Mutex::new(setlists),
-            active_rig: Mutex::new(initial_rig.clone()),
+            active_rig: Mutex::new(live_initial_rig.clone()),
             active_setlist_id: Mutex::new(initial_setlist),
-            history: Mutex::new(RigHistory::new(initial_rig.clone())),
+            history: Mutex::new(initial_history),
+            draft_pending_since: Mutex::new(None),
+            active_draft_saved_at: Mutex::new(initial_draft_saved_at),
+            active_restored_from_draft: AtomicBool::new(initial_restored_from_draft),
             slot_processors: Mutex::new(vec![None; MAX_SLOTS]),
             slot_meta: Mutex::new(vec![None; MAX_SLOTS]),
             warm_plugin_pool: Mutex::new(VecDeque::new()),
@@ -337,6 +367,7 @@ impl RigEngine {
             last_midi: Arc::new(Mutex::new(None)),
             events_tx,
             main_thread_runner: Mutex::new(None),
+            close_window_handler: Mutex::new(None),
             recent_host_param_writes: Mutex::new(HashMap::new()),
             di_recording_buf: Mutex::new(None),
             exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
@@ -346,8 +377,8 @@ impl RigEngine {
             discovered_peers: Mutex::new(HashMap::new()),
         });
 
-        // Apply initial rig, meters flag, & global EQ to DSP graph
-        engine.apply_rig_to_dsp(&initial_rig);
+        // Apply initial rig (or restored draft), meters flag, & global EQ to DSP graph
+        engine.apply_rig_to_dsp(&live_initial_rig);
         {
             let eff_meters = cfg.meters_enabled && cfg.active_ui_visibility().show_meters;
             let h = engine.audio.lock().handle.clone();
@@ -431,6 +462,21 @@ impl RigEngine {
 
     pub fn set_main_thread_runner(&self, runner: MainThreadRunner) {
         *self.main_thread_runner.lock() = Some(runner);
+    }
+
+    pub fn set_close_window_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        *self.close_window_handler.lock() = Some(handler);
+    }
+
+    pub fn trigger_close_window(&self) -> bool {
+        self.flush_pending_draft(true);
+        let handler = self.close_window_handler.lock().clone();
+        if let Some(h) = handler {
+            h();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
@@ -626,19 +672,36 @@ impl RigEngine {
             return;
         }
 
-        {
+        let (snap, first_slot_name) = {
             let mut rig = self.active_rig.lock();
+            let mut name = String::new();
             for (slot, updates) in &all_deltas {
                 if let Some(Some(b)) = rig.slots.get_mut(*slot) {
+                    if name.is_empty() {
+                        name = b.name.clone();
+                    }
                     for &(idx, val) in updates {
                         b.params.insert(idx, val);
                     }
                 }
             }
-        }
+            (rig.clone(), name)
+        };
+
+        let was_dirty = self.history.lock().is_dirty();
+        let first_slot = all_deltas[0].0;
+        let label = if first_slot_name.is_empty() {
+            format!("Plugin UI edit (Slot {})", first_slot + 1)
+        } else {
+            format!("{} UI edit", first_slot_name)
+        };
+        self.record_rig_edit(label, Some(format!("ext_gui:{}", first_slot)), snap);
 
         for (slot, updates) in all_deltas {
             let _ = self.events_tx.send(ServerEvent::ParamSync { slot, updates });
+        }
+        if !was_dirty {
+            self.emit_state_changed();
         }
     }
 
@@ -768,6 +831,7 @@ impl RigEngine {
             })
             .collect();
 
+        let draft_ids = self.storage.list_draft_rig_ids();
         let rigs: Vec<RigSummaryDto> = self
             .rigs
             .lock()
@@ -779,6 +843,7 @@ impl RigEngine {
                 tempo_bpm: r.tempo_bpm,
                 routing: r.routing,
                 slot_count: r.slots.iter().filter(|s| s.is_some()).count(),
+                has_draft: draft_ids.contains(&r.id),
             })
             .collect();
 
@@ -788,6 +853,8 @@ impl RigEngine {
             can_redo: hist.can_redo(),
             dirty: hist.is_dirty(),
             comparing_original: hist.is_comparing_original(),
+            draft_saved_at: *self.active_draft_saved_at.lock(),
+            restored_from_draft: self.active_restored_from_draft.load(Ordering::Relaxed),
             entries: hist.entries(),
         };
         drop(hist);
@@ -1480,16 +1547,155 @@ impl RigEngine {
         }
     }
 
-    pub fn load_rig_by_id(&self, id: &str) -> Result<()> {
-        let rig = self.storage.load_rig(id)?;
+    pub fn is_dirty(&self) -> bool {
+        self.history.lock().is_dirty()
+    }
+
+    /// Record a rig edit in undo/redo history and autosave a recovery draft without
+    /// overwriting the committed `.rig.json`. Discrete edits flush immediately; continuous
+    /// knob/slider drags debounce after the first draft write so disk I/O stays quiet.
+    fn record_rig_edit(&self, label: impl Into<String>, coalesce_key: Option<String>, snap: Rig) {
+        let immediate = coalesce_key.is_none() || self.active_draft_saved_at.lock().is_none();
+        self.history.lock().push(label, coalesce_key, snap);
+        if immediate {
+            self.persist_active_draft_now();
+        } else {
+            *self.draft_pending_since.lock() = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Immediately write the current edited rig to `drafts/<rig_id>.draft.json` if dirty,
+    /// or remove any stale draft if the rig is clean. Never locks RT plugin processors.
+    pub fn persist_active_draft_now(&self) {
+        let (is_dirty, draft_rig) = {
+            let hist = self.history.lock();
+            (hist.is_dirty(), hist.current_edited_rig())
+        };
+        *self.draft_pending_since.lock() = None;
+        if !is_dirty {
+            let _ = self.storage.delete_rig_draft(&draft_rig.id);
+            *self.active_draft_saved_at.lock() = None;
+            self.active_restored_from_draft.store(false, Ordering::Relaxed);
+            return;
+        }
+        match self.storage.save_rig_draft(&draft_rig) {
+            Ok(ts) => {
+                *self.active_draft_saved_at.lock() = Some(ts);
+            }
+            Err(e) => {
+                warn!("Failed to autosave draft for rig '{}': {}", draft_rig.name, e);
+            }
+        }
+    }
+
+    /// Flush any debounced draft edit to disk (called periodically by the server and
+    /// forcibly before rig switching or application exit).
+    pub fn flush_pending_draft(&self, force: bool) {
+        let should_flush = {
+            let pending = self.draft_pending_since.lock();
+            match *pending {
+                Some(since) => force || since.elapsed() >= std::time::Duration::from_millis(600),
+                None => force && self.history.lock().is_dirty() && self.active_draft_saved_at.lock().is_none(),
+            }
+        };
+        if should_flush {
+            self.persist_active_draft_now();
+        }
+    }
+
+    fn sync_draft_after_history_nav(&self) {
+        let is_dirty = self.history.lock().is_dirty();
+        if is_dirty {
+            self.persist_active_draft_now();
+        } else {
+            let id = self.active_rig.lock().id.clone();
+            let _ = self.storage.delete_rig_draft(&id);
+            *self.draft_pending_since.lock() = None;
+            *self.active_draft_saved_at.lock() = None;
+            self.active_restored_from_draft.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Discard unsaved edits and any autosaved draft for the active rig, reverting DSP & UI
+    /// cleanly back to the last committed `.rig.json`.
+    pub fn discard_active_draft(&self) -> Result<()> {
+        let curr_id = self.active_rig.lock().id.clone();
+        let _ = self.storage.delete_rig_draft(&curr_id);
+        *self.draft_pending_since.lock() = None;
+        *self.active_draft_saved_at.lock() = None;
+        self.active_restored_from_draft.store(false, Ordering::Relaxed);
+
+        let saved = self
+            .storage
+            .load_rig(&curr_id)
+            .unwrap_or_else(|_| self.history.lock().original_rig());
         *self.exp_parked_since.lock() = [None; MAX_EXPRESSION_PEDALS];
-        self.apply_rig_to_dsp(&rig);
-        *self.active_rig.lock() = rig.clone();
-        *self.history.lock() = RigHistory::new(rig.clone());
+        self.apply_rig_to_dsp(&saved);
+        *self.active_rig.lock() = saved.clone();
+        *self.history.lock() = RigHistory::new(saved.clone());
+        *self.active_scene.lock() = None;
+        self.emit_state_changed();
+        self.emit_toast(format!("Reverted \"{}\" to last saved version", saved.name), true);
+        Ok(())
+    }
+
+    /// Delete the autosaved draft file for `id` without reloading DSP (used when discarding
+    /// edits immediately before exiting or switching).
+    pub fn clear_draft_for_rig(&self, id: &str) -> Result<()> {
+        self.storage.delete_rig_draft(id)?;
+        if self.active_rig.lock().id == id {
+            *self.draft_pending_since.lock() = None;
+            *self.active_draft_saved_at.lock() = None;
+            self.active_restored_from_draft.store(false, Ordering::Relaxed);
+        }
+        self.emit_state_changed();
+        Ok(())
+    }
+
+    pub fn load_rig_by_id(&self, id: &str) -> Result<()> {
+        self.load_rig_with_options(id, false)
+    }
+
+    pub fn load_rig_with_options(&self, id: &str, discard_current_draft: bool) -> Result<()> {
+        let outgoing_id = self.active_rig.lock().id.clone();
+        if outgoing_id != id {
+            if discard_current_draft {
+                let _ = self.storage.delete_rig_draft(&outgoing_id);
+                *self.draft_pending_since.lock() = None;
+                *self.active_draft_saved_at.lock() = None;
+                self.active_restored_from_draft.store(false, Ordering::Relaxed);
+            } else {
+                self.flush_pending_draft(true);
+            }
+        } else if discard_current_draft {
+            return self.discard_active_draft();
+        }
+
+        let saved_rig = self.storage.load_rig(id)?;
+        let restored_draft = self.storage.load_rig_draft(id).ok().flatten();
+        let (live_rig, next_history, draft_ts, restored) = match restored_draft {
+            Some(draft) => {
+                let ts = draft.updated_at;
+                let hist = RigHistory::from_draft(saved_rig, draft.clone());
+                (draft, hist, Some(ts), true)
+            }
+            None => {
+                let hist = RigHistory::new(saved_rig.clone());
+                (saved_rig, hist, None, false)
+            }
+        };
+
+        *self.exp_parked_since.lock() = [None; MAX_EXPRESSION_PEDALS];
+        self.apply_rig_to_dsp(&live_rig);
+        *self.active_rig.lock() = live_rig.clone();
+        *self.history.lock() = next_history;
+        *self.draft_pending_since.lock() = None;
+        *self.active_draft_saved_at.lock() = draft_ts;
+        self.active_restored_from_draft.store(restored, Ordering::Relaxed);
         *self.active_scene.lock() = None;
         {
             let mut cfg = self.config.lock();
-            cfg.last_rig_id = Some(rig.id.clone());
+            cfg.last_rig_id = Some(live_rig.id.clone());
             let _ = self.storage.save_config(&cfg);
         }
         self.emit_state_changed();
@@ -1497,6 +1703,10 @@ impl RigEngine {
     }
 
     pub fn step_rig(&self, delta: isize) -> Result<()> {
+        self.step_rig_with_options(delta, false)
+    }
+
+    pub fn step_rig_with_options(&self, delta: isize, discard_current_draft: bool) -> Result<()> {
         let ordered_ids = self.current_ordered_rig_ids();
         if ordered_ids.is_empty() {
             return Ok(());
@@ -1505,7 +1715,7 @@ impl RigEngine {
         let pos = ordered_ids.iter().position(|id| id == &curr_id).unwrap_or(0) as isize;
         let len = ordered_ids.len() as isize;
         let next = (pos + delta).rem_euclid(len) as usize;
-        self.load_rig_by_id(&ordered_ids[next])
+        self.load_rig_with_options(&ordered_ids[next], discard_current_draft)
     }
 
     fn current_ordered_rig_ids(&self) -> Vec<String> {
@@ -1545,9 +1755,20 @@ impl RigEngine {
     }
 
     pub fn save_current_rig(&self) -> Result<()> {
-        let mut rig = self.active_rig.lock().clone();
+        let mut rig = {
+            let hist = self.history.lock();
+            if hist.is_comparing_original() {
+                hist.current_edited_rig()
+            } else {
+                self.active_rig.lock().clone()
+            }
+        };
         self.capture_live_states_into_rig(&mut rig);
         self.storage.save_rig(&mut rig)?;
+        let _ = self.storage.delete_rig_draft(&rig.id);
+        *self.draft_pending_since.lock() = None;
+        *self.active_draft_saved_at.lock() = None;
+        self.active_restored_from_draft.store(false, Ordering::Relaxed);
         *self.active_rig.lock() = rig.clone();
         self.history.lock().mark_saved(rig.clone());
         *self.rigs.lock() = self.storage.list_rigs()?;
@@ -1561,11 +1782,23 @@ impl RigEngine {
         if name.is_empty() {
             return Err(anyhow!("Rig name cannot be empty"));
         }
-        let mut rig = self.active_rig.lock().clone();
+        let mut rig = {
+            let hist = self.history.lock();
+            if hist.is_comparing_original() {
+                hist.current_edited_rig()
+            } else {
+                self.active_rig.lock().clone()
+            }
+        };
+        let prev_id = rig.id.clone();
         self.capture_live_states_into_rig(&mut rig);
         rig.id = Uuid::new_v4().to_string();
         rig.name = name.to_string();
         self.storage.save_rig(&mut rig)?;
+        let _ = self.storage.delete_rig_draft(&prev_id);
+        *self.draft_pending_since.lock() = None;
+        *self.active_draft_saved_at.lock() = None;
+        self.active_restored_from_draft.store(false, Ordering::Relaxed);
         *self.active_rig.lock() = rig.clone();
         *self.history.lock() = RigHistory::new(rig.clone());
         *self.rigs.lock() = self.storage.list_rigs()?;
@@ -1585,6 +1818,10 @@ impl RigEngine {
     }
 
     pub fn create_new_rig(&self, name: String) -> Result<Rig> {
+        self.create_new_rig_with_options(name, false)
+    }
+
+    pub fn create_new_rig_with_options(&self, name: String, discard_current_draft: bool) -> Result<Rig> {
         let clean = if name.trim().is_empty() {
             "New Rig".to_string()
         } else {
@@ -1594,7 +1831,7 @@ impl RigEngine {
         self.storage.save_rig(&mut rig)?;
         *self.rigs.lock() = self.storage.list_rigs()?;
         let added_to = self.append_rig_to_active_setlist(&rig.id);
-        self.load_rig_by_id(&rig.id)?;
+        self.load_rig_with_options(&rig.id, discard_current_draft)?;
         let msg = match added_to {
             Some(sl_name) => format!("Created \"{}\" (added to {})", rig.name, sl_name),
             None => format!("Created \"{}\"", rig.name),
@@ -1624,7 +1861,7 @@ impl RigEngine {
             rig.clear_spillover = cs;
         }
         self.storage.save_rig(&mut rig)?;
-        {
+        let is_active = {
             let mut active = self.active_rig.lock();
             if active.id == id {
                 active.name = clean.to_string();
@@ -1634,7 +1871,25 @@ impl RigEngine {
                 if let Some(cs) = clear_spillover {
                     active.clear_spillover = cs;
                 }
+                true
+            } else {
+                false
             }
+        };
+        if is_active {
+            self.history.lock().update_metadata(clean, clean_color.as_deref(), clear_spillover);
+            if self.history.lock().is_dirty() {
+                self.persist_active_draft_now();
+            }
+        } else if let Ok(Some(mut draft)) = self.storage.load_rig_draft(id) {
+            draft.name = clean.to_string();
+            if let Some(ref c) = clean_color {
+                draft.color = c.clone();
+            }
+            if let Some(cs) = clear_spillover {
+                draft.clear_spillover = cs;
+            }
+            let _ = self.storage.save_rig_draft(&draft);
         }
         *self.rigs.lock() = self.storage.list_rigs()?;
         self.emit_state_changed();
@@ -1647,7 +1902,7 @@ impl RigEngine {
             rig.clear_spillover = clear_spillover;
             rig.clone()
         };
-        self.history.lock().push(
+        self.record_rig_edit(
             if clear_spillover {
                 "Spillover: Cut Previous Tails"
             } else {
@@ -1687,13 +1942,17 @@ impl RigEngine {
         Ok(())
     }
 
-    pub fn import_rig(&self, mut rig: Rig) -> Result<Rig> {
+    pub fn import_rig(&self, rig: Rig) -> Result<Rig> {
+        self.import_rig_with_options(rig, false)
+    }
+
+    pub fn import_rig_with_options(&self, mut rig: Rig, discard_current_draft: bool) -> Result<Rig> {
         rig.id = Uuid::new_v4().to_string();
         rig.normalize();
         self.storage.save_rig(&mut rig)?;
         *self.rigs.lock() = self.storage.list_rigs()?;
         let added_to = self.append_rig_to_active_setlist(&rig.id);
-        self.load_rig_by_id(&rig.id)?;
+        self.load_rig_with_options(&rig.id, discard_current_draft)?;
         let msg = match added_to {
             Some(sl_name) => format!("Imported \"{}\" (added to {})", rig.name, sl_name),
             None => format!("Imported \"{}\"", rig.name),
@@ -1937,7 +2196,7 @@ impl RigEngine {
         }
 
         let snap = self.active_rig.lock().clone();
-        self.history.lock().push(format!("Add {} (Slot {})", desc.name, slot + 1), None, snap);
+        self.record_rig_edit(format!("Add {} (Slot {})", desc.name, slot + 1), None, snap);
         self.emit_state_changed();
         Ok(())
     }
@@ -1976,7 +2235,7 @@ impl RigEngine {
         let snap = rig.clone();
         drop(rig);
 
-        self.history.lock().push(format!("Remove {} (Slot {})", old_name, slot + 1), None, snap);
+        self.record_rig_edit(format!("Remove {} (Slot {})", old_name, slot + 1), None, snap);
         self.emit_state_changed();
         Ok(())
     }
@@ -2050,7 +2309,7 @@ impl RigEngine {
                 .and_then(|s| s.as_ref())
                 .map(|b| b.name.clone())
                 .unwrap_or_else(|| format!("Slot {}", dst + 1));
-            self.history.lock().push(
+            self.record_rig_edit(
                 format!(
                     "Move {} → Slot {} (Path {})",
                     moved_name,
@@ -2111,7 +2370,7 @@ impl RigEngine {
         }
 
         let snap = self.active_rig.lock().clone();
-        self.history.lock().push(
+        self.record_rig_edit(
             if from == to {
                 format!("Move Slot {} to Path {}", to + 1, if target_lane.unwrap_or(0) == 1 { "B" } else { "A" })
             } else {
@@ -2139,7 +2398,7 @@ impl RigEngine {
         drop(rig);
 
         self.audio.lock().handle.send(DspCommand::SetSlotLane { slot, lane: l });
-        self.history.lock().push(format!("{} → Path {}", name, if l == 1 { "B" } else { "A" }), None, snap);
+        self.record_rig_edit(format!("{} → Path {}", name, if l == 1 { "B" } else { "A" }), None, snap);
         self.emit_state_changed();
         Ok(())
     }
@@ -2171,7 +2430,7 @@ impl RigEngine {
 
         // Re-sync slot positions cleanly to DSP graph
         self.sync_slot_layout_to_dsp(&snap);
-        self.history.lock().push(format!("Add Slot {} ({} total)", idx + 1, snap.slots.len()), None, snap);
+        self.record_rig_edit(format!("Add Slot {} ({} total)", idx + 1, snap.slots.len()), None, snap);
         self.emit_state_changed();
         Ok(idx)
     }
@@ -2276,9 +2535,7 @@ impl RigEngine {
         };
 
         self.sync_slot_layout_to_dsp(&snap);
-        self.history
-            .lock()
-            .push(format!("Duplicate {} to Slot {}", dup_name, dst + 1), None, snap);
+        self.record_rig_edit(format!("Duplicate {} to Slot {}", dup_name, dst + 1), None, snap);
         self.emit_state_changed();
         Ok(dst)
     }
@@ -2474,9 +2731,7 @@ impl RigEngine {
                             slot,
                             strip: copied.strip,
                         });
-                        self.history
-                            .lock()
-                            .push(format!("{} Settings to {}", history_verb, name), None, snap);
+                        self.record_rig_edit(format!("{} Settings to {}", history_verb, name), None, snap);
                         self.emit_state_changed();
                         return Ok((slot, name, "settings"));
                     }
@@ -2556,9 +2811,7 @@ impl RigEngine {
                 rig.clone()
             };
             self.sync_slot_layout_to_dsp(&snap);
-            self.history
-                .lock()
-                .push(format!("{} {} after Slot {}", history_verb, name, slot + 1), None, snap);
+            self.record_rig_edit(format!("{} {} after Slot {}", history_verb, name, slot + 1), None, snap);
             self.emit_state_changed();
             Ok((dst, name, "insert"))
         } else {
@@ -2578,9 +2831,7 @@ impl RigEngine {
                     self.park_warm_plugin(old_m, prev);
                 }
             }
-            self.history
-                .lock()
-                .push(format!("{} {} into Slot {}", history_verb, name, slot + 1), None, snap);
+            self.record_rig_edit(format!("{} {} into Slot {}", history_verb, name, slot + 1), None, snap);
             self.emit_state_changed();
             Ok((slot, name, "replace"))
         }
@@ -2636,7 +2887,7 @@ impl RigEngine {
             Some(b) => format!("Delete Slot {} ({}) ({} total)", slot + 1, b.name, count),
             None => format!("Delete Slot {} ({} total)", slot + 1, count),
         };
-        self.history.lock().push(label, None, snap);
+        self.record_rig_edit(label, None, snap);
         self.emit_state_changed();
         Ok(count)
     }
@@ -2710,7 +2961,7 @@ impl RigEngine {
 
         let new_len = snap.slots.len();
         self.sync_slot_layout_to_dsp(&snap);
-        self.history.lock().push(
+        self.record_rig_edit(
             format!("Trim {} Empty Slot{} ({} total)", removed, if removed == 1 { "" } else { "s" }, new_len),
             None,
             snap,
@@ -2859,7 +3110,7 @@ impl RigEngine {
         let snap = rig.clone();
         drop(rig);
 
-        self.history.lock().push(
+        self.record_rig_edit(
             format!("{} {}", if enabled { "Enable" } else { "Bypass" }, name),
             None,
             snap,
@@ -2911,7 +3162,7 @@ impl RigEngine {
         let snap = rig.clone();
         drop(rig);
 
-        self.history.lock().push(
+        self.record_rig_edit(
             label,
             Some(format!("param:{}:{}", slot, param_index)),
             snap,
@@ -2957,7 +3208,7 @@ impl RigEngine {
         let snap = rig.clone();
         drop(rig);
 
-        self.history.lock().push(
+        self.record_rig_edit(
             format!("Slot {} Mix/EQ", slot + 1),
             Some(format!("strip:{}", slot)),
             snap,
@@ -2970,11 +3221,18 @@ impl RigEngine {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
         }
-        let mut rig = self.active_rig.lock();
-        if let Some(b) = rig.slots[slot].as_mut() {
-            b.pinned_params = pinned;
+        let snap = {
+            let mut rig = self.active_rig.lock();
+            if let Some(b) = rig.slots[slot].as_mut() {
+                b.pinned_params = pinned;
+                Some(rig.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = snap {
+            self.record_rig_edit(format!("Pin params (Slot {})", slot + 1), None, snap);
         }
-        drop(rig);
         self.emit_state_changed();
         Ok(())
     }
@@ -3008,7 +3266,7 @@ impl RigEngine {
         };
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push(
+        self.record_rig_edit(
             action_label,
             Some(format!("param_label:{}:{}", slot, param_index)),
             snap,
@@ -3117,7 +3375,7 @@ impl RigEngine {
             let _ = self.storage.save_config(&cfg);
         }
 
-        self.history.lock().push(action_label, None, snap);
+        self.record_rig_edit(action_label, None, snap);
         self.emit_state_changed();
         Ok(())
     }
@@ -3150,7 +3408,7 @@ impl RigEngine {
         let snap = rig.clone();
         drop(rig);
 
-        self.history.lock().push(
+        self.record_rig_edit(
             format!("Preset {}", preset_name.unwrap_or_else(|| format!("#{}", preset_number))),
             None,
             snap,
@@ -3263,7 +3521,7 @@ impl RigEngine {
             let _ = self.storage.save_config(&cfg);
         }
 
-        self.history.lock().push(format!("Load file (Slot {})", slot + 1), None, snap);
+        self.record_rig_edit(format!("Load file (Slot {})", slot + 1), None, snap);
         self.emit_state_changed();
         Ok(stored_path)
     }
@@ -3354,7 +3612,7 @@ impl RigEngine {
         rig.routing = topology;
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push(format!("Routing {:?}", topology), None, snap);
+        self.record_rig_edit(format!("Routing {:?}", topology), None, snap);
         self.emit_state_changed();
     }
 
@@ -3364,7 +3622,7 @@ impl RigEngine {
         rig.input = input;
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push("Input / Gate", Some("input".into()), snap);
+        self.record_rig_edit("Input / Gate", Some("input".into()), snap);
         self.emit_state_changed();
     }
 
@@ -3374,7 +3632,7 @@ impl RigEngine {
         rig.mix = mix;
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push("Split Mix", Some("mix".into()), snap);
+        self.record_rig_edit("Split Mix", Some("mix".into()), snap);
         self.emit_state_changed();
     }
 
@@ -3384,7 +3642,7 @@ impl RigEngine {
         rig.output = output;
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push("Output", Some("output".into()), snap);
+        self.record_rig_edit("Output", Some("output".into()), snap);
         self.emit_state_changed();
     }
 
@@ -3506,7 +3764,7 @@ impl RigEngine {
         rig.tempo_bpm = (clamped * 10.0).round() / 10.0;
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push(format!("Tempo {:.1} BPM", clamped), Some("tempo".into()), snap);
+        self.record_rig_edit(format!("Tempo {:.1} BPM", clamped), Some("tempo".into()), snap);
         self.emit_state_changed();
     }
 
@@ -3515,7 +3773,7 @@ impl RigEngine {
         rig.color = color;
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push("Rig color", None, snap);
+        self.record_rig_edit("Rig color", None, snap);
         self.emit_state_changed();
     }
 
@@ -3556,7 +3814,7 @@ impl RigEngine {
         }
         let snap = rig.clone();
         drop(rig);
-        self.history.lock().push("Perform / MIDI assignments", None, snap);
+        self.record_rig_edit("Perform / MIDI assignments", None, snap);
         self.emit_state_changed();
     }
 
@@ -3771,25 +4029,31 @@ impl RigEngine {
     // ---- History (Undo / Redo / A-B Compare) ----
 
     pub fn undo(&self) {
-        if let Some(rig) = self.history.lock().undo() {
+        let rig = self.history.lock().undo();
+        if let Some(rig) = rig {
             self.apply_rig_to_dsp_inner(&rig, true);
             *self.active_rig.lock() = rig;
+            self.sync_draft_after_history_nav();
             self.emit_state_changed();
         }
     }
 
     pub fn redo(&self) {
-        if let Some(rig) = self.history.lock().redo() {
+        let rig = self.history.lock().redo();
+        if let Some(rig) = rig {
             self.apply_rig_to_dsp_inner(&rig, true);
             *self.active_rig.lock() = rig;
+            self.sync_draft_after_history_nav();
             self.emit_state_changed();
         }
     }
 
     pub fn jump_history(&self, index: usize) {
-        if let Some(rig) = self.history.lock().jump(index) {
+        let rig = self.history.lock().jump(index);
+        if let Some(rig) = rig {
             self.apply_rig_to_dsp_inner(&rig, true);
             *self.active_rig.lock() = rig;
+            self.sync_draft_after_history_nav();
             self.emit_state_changed();
         }
     }
@@ -4630,10 +4894,9 @@ impl RigEngine {
         fs.target_slot = Some(slot);
         fs.label = block_name.clone();
         let snap = rig.clone();
-        let _ = self.storage.save_rig(&mut rig);
         drop(rig);
 
-        self.history.lock().push(
+        self.record_rig_edit(
             format!("MIDI FS {} → {}", chosen_idx + 1, block_name),
             None,
             snap,

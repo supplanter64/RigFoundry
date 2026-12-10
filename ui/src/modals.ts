@@ -342,6 +342,83 @@ export function openConfirmModal(
   );
 }
 
+export interface UnsavedChangesModalOptions {
+  rigName: string;
+  draftSavedAt?: string | null;
+  actionVerb: string;
+  targetLabel: string;
+  onSaveAndProceed: () => void | Promise<void>;
+  onKeepDraftAndProceed: () => void | Promise<void>;
+  onDiscardAndProceed: () => void | Promise<void>;
+  onCancel?: () => void;
+}
+
+export function openUnsavedChangesModal(opts: UnsavedChangesModalOptions) {
+  let settled = false;
+  const finish = () => {
+    settled = true;
+  };
+  let draftLine = "An autosaved draft is protecting your edits.";
+  if (opts.draftSavedAt) {
+    const dt = new Date(opts.draftSavedAt);
+    if (!Number.isNaN(dt.getTime())) {
+      draftLine = `An autosaved recovery draft was saved at ${dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}.`;
+    }
+  }
+  const verb = escapeHtml(opts.actionVerb);
+  openModalShell(
+    "Unsaved Rig Changes",
+    (body, close) => {
+      body.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:14px">
+          <p style="margin:0;color:var(--text);font-size:14px;line-height:1.5">
+            <strong>${escapeHtml(opts.rigName)}</strong> has unsaved edits before ${escapeHtml(opts.targetLabel)}.
+          </p>
+          <p style="margin:0;color:var(--muted);font-size:12px;line-height:1.45;padding:8px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px">
+            ${escapeHtml(draftLine)} Choose whether to save permanently, keep the autosaved draft for later, or discard your edits.
+          </p>
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:4px">
+            <button type="button" class="btn" data-cancel>Cancel</button>
+            <button type="button" class="btn danger" data-discard>Discard &amp; ${verb}</button>
+            <button type="button" class="btn" data-keep>Keep Draft &amp; ${verb}</button>
+            <button type="button" class="btn primary" data-save>Save &amp; ${verb}</button>
+          </div>
+        </div>
+      `;
+      body.querySelector("[data-cancel]")?.addEventListener("click", () => {
+        finish();
+        close();
+        opts.onCancel?.();
+      });
+      body.querySelector("[data-discard]")?.addEventListener("click", async () => {
+        finish();
+        close();
+        await opts.onDiscardAndProceed();
+      });
+      body.querySelector("[data-keep]")?.addEventListener("click", async () => {
+        finish();
+        close();
+        await opts.onKeepDraftAndProceed();
+      });
+      body.querySelector("[data-save]")?.addEventListener("click", async () => {
+        finish();
+        close();
+        await opts.onSaveAndProceed();
+      });
+      requestAnimationFrame(() => {
+        (body.querySelector("[data-save]") as HTMLButtonElement | null)?.focus();
+      });
+    },
+    false,
+    undefined,
+    () => {
+      if (!settled) {
+        opts.onCancel?.();
+      }
+    },
+  );
+}
+
 // ---- 1. Plugin & Built-in Block Picker ----
 export async function openPluginPicker(
   slot: number,
@@ -4091,7 +4168,7 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
                 <div style="font-size:12px;color:var(--muted)">Switch anytime with zero changes to your rigs or audio routing.</div>
               </div>
               <div class="seg" id="uiModeSeg">
-                <button type="button" data-mode="simple" class="${activeMode === "simple" ? "active" : ""}">Simple UI</button>
+                <button type="button" data-mode="simple" class="${activeMode === "simple" ? "active" : ""}">Basic UI</button>
                 <button type="button" data-mode="advanced" class="${activeMode === "advanced" ? "active" : ""}">Advanced UI</button>
               </div>
             </div>
@@ -4099,11 +4176,11 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
             <div class="ui-prof-tabs">
               <span class="label-xs">Customize Profile:</span>
               <div class="seg" id="uiEditSeg">
-                <button type="button" data-edit="simple" class="${editingProfile === "simple" ? "active" : ""}">Simple Defaults</button>
+                <button type="button" data-edit="simple" class="${editingProfile === "simple" ? "active" : ""}">Basic Defaults</button>
                 <button type="button" data-edit="advanced" class="${editingProfile === "advanced" ? "active" : ""}">Advanced Defaults</button>
               </div>
               <span style="flex:1"></span>
-              <button type="button" class="btn" id="uiResetProfileBtn" style="font-size:12px;padding:4px 9px">Reset ${editingProfile === "simple" ? "Simple" : "Advanced"} Defaults</button>
+              <button type="button" class="btn" id="uiResetProfileBtn" style="font-size:12px;padding:4px 9px">Reset ${editingProfile === "simple" ? "Basic" : "Advanced"} Defaults</button>
             </div>
 
             <div class="ui-prof-list">
@@ -4160,7 +4237,7 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
         body.querySelector("#uiSaveBtn")?.addEventListener("click", async () => {
           await apiPost("/api/config/ui", { ui_mode: activeMode, ui_profiles: profiles });
           showToast(
-            `Switched to ${activeMode === "simple" ? "Simple" : "Advanced"} UI layout`,
+            `Switched to ${activeMode === "simple" ? "Basic" : "Advanced"} UI layout`,
             true,
           );
           close();

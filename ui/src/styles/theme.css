@@ -119,7 +119,34 @@ header.topbar {
   box-shadow: 0 0 12px color-mix(in srgb, var(--sw) 35%, transparent);
 }
 .label-xs { font-size: 10px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); font-weight: 600; }
-.dirty-badge { color: var(--warn); font-size: 12px; font-weight: 600; }
+.dirty-badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  color: var(--warn); font-size: 11px; font-weight: 600;
+  padding: 3px 8px; border-radius: 999px;
+  border: 1px solid rgba(242,184,75,.38);
+  background: rgba(242,184,75,.11);
+  white-space: nowrap;
+}
+.dirty-badge .draft-tag {
+  color: var(--muted); font-weight: 500;
+}
+.rig-draft-pill {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--warn); background: rgba(242,184,75,.14); border: 1px solid rgba(242,184,75,.35);
+  vertical-align: middle;
+}
+.draft-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 8px 16px;
+  background: linear-gradient(90deg, rgba(242,184,75,.14), rgba(242,184,75,.06));
+  border-bottom: 1px solid rgba(242,184,75,.32);
+  font-size: 12px;
+}
+.draft-banner-msg { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.draft-banner-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); flex: none; }
+.draft-banner-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.draft-banner-actions .btn { padding: 4px 10px; font-size: 12px; }
 
 .undo-group {
   display: inline-flex; align-items: center; background: var(--panel-2);

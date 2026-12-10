@@ -1429,6 +1429,110 @@ fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16
 }
 
 #[test]
+fn test_draft_autosave_recovery_and_discard() {
+    let dir = std::env::temp_dir().join(format!("rigbuilder-draft-test-{}", Uuid::new_v4()));
+    let storage = Storage::new(dir.clone()).unwrap();
+    let engine = RigEngine::new(storage.clone()).unwrap();
+
+    // Create two clean rigs so we can test switching back and forth.
+    let rig_a = engine.create_new_rig("Draft Rig A".into()).unwrap();
+    let rig_b = engine.create_new_rig("Draft Rig B".into()).unwrap();
+    engine.load_rig_by_id(&rig_a.id).unwrap();
+
+    let st0 = engine.full_state();
+    assert!(!st0.history.dirty);
+    assert!(st0.history.draft_saved_at.is_none());
+    assert!(!st0.history.restored_from_draft);
+    assert!(storage.load_rig_draft(&rig_a.id).unwrap().is_none());
+
+    // 1. Editing Rig A marks dirty and immediately autosaves a draft WITHOUT mutating committed .rig.json.
+    engine.load_plugin_into_slot(0, "builtin:ir_cab", Some(0)).unwrap();
+    engine.set_tempo(142.0);
+    engine.flush_pending_draft(true);
+
+    let st_dirty = engine.full_state();
+    assert!(st_dirty.history.dirty);
+    assert!(st_dirty.history.draft_saved_at.is_some());
+    assert!(
+        st_dirty.rigs.iter().find(|r| r.id == rig_a.id).unwrap().has_draft,
+        "Rig summary should flag has_draft"
+    );
+
+    let committed = storage.load_rig(&rig_a.id).unwrap();
+    assert!(committed.slots[0].is_none(), "Committed .rig.json must remain untouched until explicit Save");
+    assert!((committed.tempo_bpm - 120.0).abs() < 0.01);
+
+    let draft_on_disk = storage.load_rig_draft(&rig_a.id).unwrap().expect("Draft file must exist");
+    assert_eq!(draft_on_disk.slots[0].as_ref().unwrap().plugin_uid, "builtin:ir_cab");
+    assert!((draft_on_disk.tempo_bpm - 142.0).abs() < 0.01);
+
+    // 2. Restarting RigEngine automatically recovers the draft with Undo/A-B pointing at saved original.
+    drop(engine);
+    let engine2 = RigEngine::new(storage.clone()).unwrap();
+    let st_rec = engine2.full_state();
+    assert_eq!(st_rec.rig.id, rig_a.id);
+    assert!(st_rec.history.dirty);
+    assert!(st_rec.history.restored_from_draft);
+    assert!(st_rec.history.can_undo);
+    assert_eq!(st_rec.rig.slots[0].as_ref().unwrap().plugin_uid, "builtin:ir_cab");
+    assert!((st_rec.rig.tempo_bpm - 142.0).abs() < 0.01);
+
+    // 3. Keeping draft while switching to Rig B preserves Rig A's draft, and switching back restores it.
+    engine2.load_rig_with_options(&rig_b.id, false).unwrap();
+    assert_eq!(engine2.full_state().rig.id, rig_b.id);
+    assert!(!engine2.full_state().history.dirty);
+    assert!(storage.load_rig_draft(&rig_a.id).unwrap().is_some());
+
+    engine2.load_rig_with_options(&rig_a.id, false).unwrap();
+    assert!(engine2.full_state().history.dirty);
+    assert!(engine2.full_state().history.restored_from_draft);
+    assert!((engine2.full_state().rig.tempo_bpm - 142.0).abs() < 0.01);
+
+    // 4. Undoing all the way back to saved original clears dirty & removes draft file.
+    engine2.undo();
+    assert!(!engine2.full_state().history.dirty);
+    assert!(storage.load_rig_draft(&rig_a.id).unwrap().is_none());
+
+    // Redo restores dirty and re-persists draft; then Discard & Switch to Rig B deletes Rig A's draft.
+    engine2.redo();
+    assert!(engine2.full_state().history.dirty);
+    assert!(storage.load_rig_draft(&rig_a.id).unwrap().is_some());
+
+    engine2.load_rig_with_options(&rig_b.id, true).unwrap();
+    assert!(
+        storage.load_rig_draft(&rig_a.id).unwrap().is_none(),
+        "Discard & Switch must delete outgoing draft"
+    );
+
+    // 5. Edit Rig B, then discard_active_draft reverts DSP & deletes draft.
+    engine2.set_tempo(155.0);
+    engine2.flush_pending_draft(true);
+    assert!(engine2.full_state().history.dirty);
+    assert!(storage.load_rig_draft(&rig_b.id).unwrap().is_some());
+
+    engine2.discard_active_draft().unwrap();
+    let st_rev = engine2.full_state();
+    assert!(!st_rev.history.dirty);
+    assert!(!st_rev.history.restored_from_draft);
+    assert!((st_rev.rig.tempo_bpm - 120.0).abs() < 0.01);
+    assert!(storage.load_rig_draft(&rig_b.id).unwrap().is_none());
+
+    // 6. Edit Rig B and Save commits .rig.json and deletes draft.
+    engine2.set_tempo(134.0);
+    engine2.flush_pending_draft(true);
+    assert!(storage.load_rig_draft(&rig_b.id).unwrap().is_some());
+
+    engine2.save_current_rig().unwrap();
+    let st_saved = engine2.full_state();
+    assert!(!st_saved.history.dirty);
+    assert!(st_saved.history.draft_saved_at.is_none());
+    assert!(storage.load_rig_draft(&rig_b.id).unwrap().is_none());
+    assert!((storage.load_rig(&rig_b.id).unwrap().tempo_bpm - 134.0).abs() < 0.01);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();
