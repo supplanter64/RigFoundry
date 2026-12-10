@@ -17,6 +17,7 @@ export interface ChainCallbacks {
   onAddSlot: () => void;
   onDeleteSlot: (slot: number) => void;
   onSlotContextMenu?: (slot: number, anchorEl: HTMLElement) => void;
+  onQuickMidiLearn?: (slot: number) => void;
 }
 
 // Track last click across DOM re-renders so double-click to bypass ALWAYS works cleanly.
@@ -53,6 +54,7 @@ export function isSlotInsideSplit(rig: Rig, slotIdx: number): boolean {
 
 export interface ChainRenderOptions {
   showSlotBadges?: boolean;
+  midiLearnTarget?: Record<string, unknown> | null;
 }
 
 export function renderSignalChain(
@@ -441,6 +443,23 @@ export function renderSignalChain(
       `;
     }
 
+    const isRouting = block.plugin_uid === "builtin:split" || block.plugin_uid === "builtin:mix";
+    const isLearningThisSlot =
+      !isRouting &&
+      options?.midiLearnTarget?.type === "quick_slot_footswitch" &&
+      options?.midiLearnTarget?.slot === slotIdx;
+
+    let fsCornerHtml = "";
+    if (isLearningThisSlot) {
+      fsCornerHtml = `<button type="button" class="fs-badge learning" data-fs-learn title="Listening for MIDI switch… Click to cancel">M…</button>`;
+    } else if (badges && badges.length > 0) {
+      if (showSlotBadges) {
+        fsCornerHtml = `<span class="fs-badge assigned" title="Assigned to ${escapeHtml(badges.join(", "))} — right-click slot or open Assign / MIDI to change">${badges.join(" ")}</span>`;
+      }
+    } else if (!isRouting && cb.onQuickMidiLearn) {
+      fsCornerHtml = `<button type="button" class="fs-badge learn-slot" data-fs-learn title="Click to MIDI Learn bypass footswitch">M</button>`;
+    }
+
     el.innerHTML = `
       <div class="sq${mixMiniHtml ? " has-mix-mini" : ""}">
         ${blockGlyphSvg(block.plugin_uid, block.category)}
@@ -448,7 +467,7 @@ export function renderSignalChain(
         ${showSlotBadges ? `<span class="fmt-badge ${block.format}">${fmtLabel}</span>` : ""}
         ${showSlotBadges ? qualBadgeHtml : ""}
         <button type="button" class="pwr-led ${block.enabled ? "on" : "off"}" data-pwr title="${block.enabled ? "Click to bypass" : "Click to enable"}"></button>
-        ${showSlotBadges && badges ? `<span class="fs-badge">${badges.join(" ")}</span>` : ""}
+        ${fsCornerHtml}
       </div>
       <div class="b-name">${escapeHtml(block.name)}</div>
     `;
@@ -460,6 +479,16 @@ export function renderSignalChain(
       e.stopPropagation();
       cb.onToggleBypass(slotIdx, !block.enabled);
     });
+
+    // 1-click bottom-right corner MIDI Learn button (only rendered when unassigned or actively learning)
+    const fsLearnBtn = el.querySelector<HTMLButtonElement>("[data-fs-learn]");
+    if (fsLearnBtn) {
+      fsLearnBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+      fsLearnBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        cb.onQuickMidiLearn?.(slotIdx);
+      });
+    }
 
     // Right-click desktop context menu on occupied block
     el.addEventListener("contextmenu", (e) => {

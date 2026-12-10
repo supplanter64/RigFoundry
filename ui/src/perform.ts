@@ -50,8 +50,8 @@ function padGridCols(count: number): number {
   if (count <= 1) return 1;
   if (count === 2) return 2;
   if (count === 3 || count === 6) return 3;
-  if (count === 4 || count === 7 || count === 8) return 4;
-  return 5; // 5, 9, 10
+  if (count === 4 || count === 7 || count === 8 || count === 12 || count === 16) return 4;
+  return 5; // 5, 9, 10, 11, 13, 14, 15
 }
 
 function expTargetSubtitle(s: FullStateDto, ep: ExpressionPedalAssignment): string {

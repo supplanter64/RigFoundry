@@ -1782,7 +1782,7 @@ export function openAssignModal(initialState: FullStateDto) {
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px">
                 <span class="label-xs">Switches</span>
                 <select class="select-field" id="fsCountSel" style="padding:4px 8px;font-size:12px">
-                  ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                  ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
                     .map((n) => `<option value="${n}" ${switches.length === n ? "selected" : ""}>${n}</option>`)
                     .join("")}
                 </select>
@@ -2068,7 +2068,7 @@ export function openAssignModal(initialState: FullStateDto) {
 
         // Switch count 1..10
         body.querySelector<HTMLSelectElement>("#fsCountSel")?.addEventListener("change", (e) => {
-          const nextCount = Math.max(1, Math.min(10, parseInt((e.target as HTMLSelectElement).value, 10) || 6));
+          const nextCount = Math.max(1, Math.min(16, parseInt((e.target as HTMLSelectElement).value, 10) || 6));
           while (switches.length < nextCount) switches.push(makeDefaultSwitch(switches.length));
           if (switches.length > nextCount) switches = switches.slice(0, nextCount);
           saveAll();

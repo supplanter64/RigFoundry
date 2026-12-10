@@ -729,6 +729,22 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       }
       ${
         !isRouting
+          ? (() => {
+              const assignedFs = s.rig.footswitches.find((f) => f.mode === "stomp" && f.target_slot === slot);
+              if (assignedFs) {
+                return `<div class="slot-ctx-row">
+                  <button type="button" class="slot-ctx-item compact" data-act="midi-learn-fs" title="Press a MIDI controller switch to re-assign FS ${assignedFs.index + 1}">M Re-learn FS ${assignedFs.index + 1}</button>
+                  <button type="button" class="slot-ctx-item compact danger" data-act="unassign-fs" title="Remove FS ${assignedFs.index + 1} assignment from this slot">✕ Unassign FS ${assignedFs.index + 1}</button>
+                </div>`;
+              }
+              return `<button type="button" class="slot-ctx-item" data-act="midi-learn-fs" title="Assign an available footswitch (auto-expands up to 16) and MIDI Learn bypass">
+                <span class="slot-ctx-ic">M</span>MIDI Learn Footswitch…
+              </button>`;
+            })()
+          : ""
+      }
+      ${
+        !isRouting
           ? `<div class="slot-ctx-row">
               <button type="button" class="slot-ctx-item compact" data-act="copy" title="Copy plugin and live settings (⌘/Ctrl+C)">⎘ Copy</button>
               <button type="button" class="slot-ctx-item compact" data-act="duplicate" ${canAddSlot ? "" : "disabled"} title="Clone this plugin and its settings into the next slot (⌘/Ctrl+D)">⧉ Duplicate</button>
@@ -864,6 +880,17 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
         .catch(() => {});
     } else if (act === "open-gui") {
       apiPost("/api/chain/slot/gui", { slot });
+    } else if (act === "midi-learn-fs" && block) {
+      startQuickSlotMidiLearn(slot);
+    } else if (act === "unassign-fs" && block) {
+      const nextFs = s.rig.footswitches.map((f) =>
+        f.mode === "stomp" && f.target_slot === slot
+          ? { ...f, mode: "none" as const, target_slot: null, label: `FS ${f.index + 1}` }
+          : f,
+      );
+      apiPost("/api/footswitches/save", { footswitches: nextFs })
+        .then(() => showToast(`Unassigned footswitch from ${block.name}`, true))
+        .catch(() => {});
     } else if (act === "change" || act === "add-plugin") {
       openPluginPicker(slot, () => refresh(), block?.lane ?? 0, s.config.recent_plugins || [], {
         onDeleteSlot: canDeleteSlot ? () => deleteSlot(slot) : undefined,
@@ -891,6 +918,24 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
   }
   menu.style.left = `${Math.round(left)}px`;
   menu.style.top = `${Math.round(top)}px`;
+}
+
+function startQuickSlotMidiLearn(slot: number) {
+  if (!state) return;
+  const cur = state.midi_learn_target;
+  if (cur && cur.type === "quick_slot_footswitch" && cur.slot === slot) {
+    apiPost("/api/midi/learn/cancel", {})
+      .then(() => showToast("MIDI Learn cancelled", true))
+      .catch(() => {});
+    return;
+  }
+  const blk = state.rig.slots[slot];
+  if (!blk || blk.plugin_uid === "builtin:split" || blk.plugin_uid === "builtin:mix") return;
+  apiPost("/api/midi/learn/start", { target: { type: "quick_slot_footswitch", slot } })
+    .then(() =>
+      showToast(`MIDI Learn armed — press a MIDI switch for ${blk.name} (Esc to cancel)…`, true),
+    )
+    .catch(() => {});
 }
 
 function promptSaveBlockPreset(slot: number, block: SlotBlock) {
@@ -1479,7 +1524,10 @@ function render() {
     onSlotContextMenu: (slot, anchorEl) => {
       openSlotContextMenu(slot, anchorEl);
     },
-  }, { showSlotBadges: vis.show_slot_badges });
+    onQuickMidiLearn: (slot) => {
+      startQuickSlotMidiLearn(slot);
+    },
+  }, { showSlotBadges: vis.show_slot_badges, midiLearnTarget: s.midi_learn_target });
 
   // Render Block / IO Editor panel
   renderBlockEditor(document.getElementById("blockEditor") as HTMLElement, s);
@@ -2815,6 +2863,10 @@ document.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (activeSlotCtxMenu) { closeSlotContextMenu(); return; }
+    if (state?.midi_learn_target) {
+      apiPost("/api/midi/learn/cancel", {}).then(() => showToast("MIDI Learn cancelled", true)).catch(() => {});
+      return;
+    }
     if (tuner.isOpen()) { tuner.close(); render(); return; }
     if (drawerOpen || openPop) { drawerOpen = false; setOpenPop(null); render(); }
   } else if (mod && keyLow === "z") {

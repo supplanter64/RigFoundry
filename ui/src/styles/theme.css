@@ -615,6 +615,39 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
 .c-block .fs-badge {
   position: absolute; bottom: -7px; right: -6px; font-size: 8px; font-weight: 800;
   padding: 1px 4px; border-radius: 4px; background: var(--accent-dim); color: var(--accent);
+  border: 1px solid transparent; line-height: 1.25;
+}
+.c-block .fs-badge.learn-slot {
+  background: var(--panel);
+  color: var(--muted);
+  border-color: var(--line);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+.c-block:hover .fs-badge.learn-slot,
+.c-block.selected .fs-badge.learn-slot,
+.c-block .fs-badge.learn-slot:focus-visible {
+  opacity: 0.78;
+}
+.c-block .fs-badge.learn-slot:hover {
+  opacity: 1;
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  transform: scale(1.1);
+}
+.c-block .fs-badge.learning {
+  cursor: pointer;
+  background: rgba(245, 158, 11, 0.24);
+  color: #fbbf24;
+  border-color: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.55);
+  animation: midiLearnPulse 0.9s ease-in-out infinite;
+}
+@keyframes midiLearnPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.12); opacity: 0.75; }
 }
 .c-block .qual-badge {
   position: absolute; bottom: -7px; left: -6px; font-size: 8px; font-weight: 800; letter-spacing: .04em;

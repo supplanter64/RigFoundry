@@ -1306,6 +1306,105 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
 }
 
 #[test]
+fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16() {
+    let dir = std::env::temp_dir().join(format!("rigbuilder-quickfs-{}", Uuid::new_v4()));
+    let storage = Storage::new(dir.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // Start with a fresh rig where all 6 default footswitches are unassigned ("none")
+    engine.create_new_rig("Quick FS Rig".to_string()).unwrap();
+
+    // Load plugins into slots 0, 1, 2
+    engine.load_plugin_into_slot(0, "builtin:compressor", Some(0)).unwrap();
+    engine.load_plugin_into_slot(1, "builtin:overdrive", Some(0)).unwrap();
+    engine.load_plugin_into_slot(2, "builtin:chorus", Some(0)).unwrap();
+
+    // Pre-populate a global MIDI binding CC 24 -> FS 4 (index 3)
+    engine.add_midi_binding(
+        rig_core::MidiTrigger::Cc { channel: 1, controller: 24 },
+        rig_core::MidiTarget::Footswitch { index: 3 },
+    );
+
+    // 1. Quick-learn slot 0 with a brand-new CC 21 -> picks FS 1 (index 0) and binds CC 21 -> FS 1
+    engine.start_midi_learn(rig_core::MidiTarget::QuickSlotFootswitch { slot: 0 });
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 21 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC21".into(),
+    });
+    let st1 = engine.full_state();
+    assert!(st1.midi_learn_target.is_none());
+    assert_eq!(st1.rig.footswitches[0].mode, "stomp");
+    assert_eq!(st1.rig.footswitches[0].target_slot, Some(0));
+    assert!(st1.config.midi_bindings.iter().any(|b| {
+        b.trigger == rig_core::MidiTrigger::Cc { channel: 1, controller: 21 }
+            && b.target == rig_core::MidiTarget::Footswitch { index: 0 }
+    }));
+
+    // 2. Quick-learn slot 1 with CC 24 (already globally bound to FS 4) -> reuses FS 4 without breaking global binding!
+    engine.start_midi_learn(rig_core::MidiTarget::QuickSlotFootswitch { slot: 1 });
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 24 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC24".into(),
+    });
+    let st2 = engine.full_state();
+    assert_eq!(st2.rig.footswitches[3].mode, "stomp");
+    assert_eq!(st2.rig.footswitches[3].target_slot, Some(1));
+    assert_eq!(st2.rig.footswitches[0].target_slot, Some(0));
+
+    // 3. Fill all 6 default footswitches and quick-learn slot 2 with CC 30 -> auto-expands to 7 (up to 16!)
+    let mut full6 = st2.rig.footswitches.clone();
+    for fs in &mut full6 {
+        if fs.mode == "none" {
+            fs.mode = "stomp".into();
+            fs.target_slot = Some(0);
+        }
+    }
+    engine.set_footswitches_and_pedals(full6, None);
+    assert_eq!(engine.full_state().rig.footswitches.len(), 6);
+
+    engine.start_midi_learn(rig_core::MidiTarget::QuickSlotFootswitch { slot: 2 });
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC30".into(),
+    });
+    let st3 = engine.full_state();
+    assert_eq!(st3.rig.footswitches.len(), 7);
+    assert_eq!(st3.rig.footswitches[6].mode, "stomp");
+    assert_eq!(st3.rig.footswitches[6].target_slot, Some(2));
+
+    // 4. Verify up to 16 footswitches are supported and clamped at MAX_FOOTSWITCHES (16)
+    let bank16 = rig_core::FootswitchAssignment::default_bank(16);
+    engine.set_footswitches_and_pedals(bank16, None);
+    assert_eq!(engine.full_state().rig.footswitches.len(), 16);
+
+    // Triggering CC 30 toggles slot 2 bypass live!
+    let before_en = engine.full_state().rig.slots[2].as_ref().unwrap().enabled;
+    engine.start_midi_learn(rig_core::MidiTarget::QuickSlotFootswitch { slot: 2 });
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC30".into(),
+    });
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
+        raw_value: 127,
+        value: 1.0,
+        description: "Ch1 CC30".into(),
+    });
+    let after_en = engine.full_state().rig.slots[2].as_ref().unwrap().enabled;
+    assert_ne!(before_en, after_en);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

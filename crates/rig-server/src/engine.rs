@@ -4494,6 +4494,7 @@ impl RigEngine {
             MidiTarget::Footswitch { index } => format!("FS {}", index + 1),
             MidiTarget::ExpressionPedal { index } => format!("EXP {}", index + 1),
             MidiTarget::SlotBypass { slot } => format!("Slot {} Bypass", slot + 1),
+            MidiTarget::QuickSlotFootswitch { slot } => format!("Slot {} Footswitch", slot + 1),
             MidiTarget::SlotParam { slot, param_index, .. } => {
                 format!("Slot {} Param {}", slot + 1, param_index + 1)
             }
@@ -4532,12 +4533,148 @@ impl RigEngine {
         binding
     }
 
+    fn complete_quick_slot_footswitch_learn(&self, slot: usize, ev: &MidiEventMsg) {
+        let block_name = {
+            let rig = self.active_rig.lock();
+            match rig.slots.get(slot).and_then(|s| s.as_ref()) {
+                Some(b) => b.name.clone(),
+                None => {
+                    self.emit_toast(format!("Slot {} is empty — MIDI Learn cancelled", slot + 1), false);
+                    self.emit_state_changed();
+                    return;
+                }
+            }
+        };
+
+        // 1. Check whether this exact MIDI trigger is already globally bound to a footswitch (FS N).
+        // If so, reuse FS N on this rig so multi-rig Graviton/controller layouts stay consistent!
+        let (existing_fs_for_trigger, globally_bound_fs): (Option<usize>, std::collections::HashSet<usize>) = {
+            let cfg = self.config.lock();
+            let mut existing = None;
+            let mut bound = std::collections::HashSet::new();
+            for b in &cfg.midi_bindings {
+                if let MidiTarget::Footswitch { index } = b.target {
+                    bound.insert(index);
+                    if b.trigger == ev.trigger && index < MAX_FOOTSWITCHES {
+                        existing = Some(index);
+                    }
+                }
+            }
+            (existing, bound)
+        };
+
+        let mut rig = self.active_rig.lock();
+        let prev_slot_fs = rig
+            .footswitches
+            .iter()
+            .position(|fs| fs.mode == "stomp" && fs.target_slot == Some(slot));
+
+        let chosen_idx = if let Some(idx) = existing_fs_for_trigger {
+            if let Some(prev) = prev_slot_fs {
+                if prev != idx {
+                    rig.footswitches[prev].mode = "none".into();
+                    rig.footswitches[prev].target_slot = None;
+                    rig.footswitches[prev].label = format!("FS {}", prev + 1);
+                }
+            }
+            if rig.footswitches.len() <= idx {
+                let expanded = FootswitchAssignment::default_bank(idx + 1);
+                for i in rig.footswitches.len()..=idx {
+                    rig.footswitches.push(expanded[i].clone());
+                }
+            }
+            idx
+        } else if let Some(prev) = prev_slot_fs {
+            // Re-learning MIDI for a slot that already has a footswitch (from context menu)
+            prev
+        } else {
+            // Pick first unassigned footswitch on this rig (preferring one without an existing
+            // global MIDI binding so other rigs' switches aren't repurposed unnecessarily).
+            let is_unassigned = |fs: &FootswitchAssignment| {
+                fs.mode == "none" || (fs.mode == "stomp" && fs.target_slot.is_none())
+            };
+            let free_unbound = rig
+                .footswitches
+                .iter()
+                .enumerate()
+                .find(|(i, fs)| is_unassigned(fs) && !globally_bound_fs.contains(i))
+                .map(|(i, _)| i);
+            let free_any = rig
+                .footswitches
+                .iter()
+                .enumerate()
+                .find(|(_, fs)| is_unassigned(fs))
+                .map(|(i, _)| i);
+
+            if let Some(i) = free_unbound.or(free_any) {
+                i
+            } else if rig.footswitches.len() < MAX_FOOTSWITCHES {
+                let next_idx = rig.footswitches.len();
+                let expanded = FootswitchAssignment::default_bank(next_idx + 1);
+                rig.footswitches.push(expanded[next_idx].clone());
+                next_idx
+            } else {
+                drop(rig);
+                self.emit_toast(
+                    format!("All {} footswitches are assigned — edit in Assign / MIDI", MAX_FOOTSWITCHES),
+                    false,
+                );
+                self.emit_state_changed();
+                return;
+            }
+        };
+
+        let fs = &mut rig.footswitches[chosen_idx];
+        fs.index = chosen_idx;
+        fs.mode = "stomp".into();
+        fs.target_slot = Some(slot);
+        fs.label = block_name.clone();
+        let snap = rig.clone();
+        let _ = self.storage.save_rig(&mut rig);
+        drop(rig);
+
+        self.history.lock().push(
+            format!("MIDI FS {} → {}", chosen_idx + 1, block_name),
+            None,
+            snap,
+        );
+
+        let toast_msg = if existing_fs_for_trigger == Some(chosen_idx) {
+            format!("Assigned FS {} ({}) → {}", chosen_idx + 1, ev.description, block_name)
+        } else {
+            let binding = MidiBinding {
+                id: Uuid::new_v4().to_string(),
+                label: format!("{} → FS {}", ev.description, chosen_idx + 1),
+                trigger: ev.trigger.clone(),
+                target: MidiTarget::Footswitch { index: chosen_idx },
+            };
+            let mut cfg = self.config.lock();
+            cfg.midi_bindings.retain(|b| b.trigger != binding.trigger);
+            cfg.midi_bindings.push(binding);
+            let _ = self.storage.save_config(&cfg);
+            format!(
+                "MIDI Learned: {} → FS {} ({})",
+                ev.description,
+                chosen_idx + 1,
+                block_name
+            )
+        };
+
+        info!("{}", toast_msg);
+        self.emit_toast(toast_msg, true);
+        self.emit_state_changed();
+    }
+
     pub fn handle_midi_event(&self, ev: MidiEventMsg) {
         *self.last_midi.lock() = Some(ev.clone());
         let _ = self.events_tx.send(ServerEvent::MidiEvent(ev.clone()));
 
         // If MIDI Learn is armed, capture this trigger!
         if let Some(target) = self.midi_learn_target.lock().take() {
+            if let MidiTarget::QuickSlotFootswitch { slot } = target {
+                self.complete_quick_slot_footswitch_learn(slot, &ev);
+                return;
+            }
             let target_desc = self.describe_midi_target(&target);
             let binding = MidiBinding {
                 id: Uuid::new_v4().to_string(),

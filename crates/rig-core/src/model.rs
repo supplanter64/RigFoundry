@@ -539,10 +539,10 @@ pub enum SceneSlotState {
 }
 
 pub const MIN_FOOTSWITCHES: usize = 1;
-pub const MAX_FOOTSWITCHES: usize = 10;
+pub const MAX_FOOTSWITCHES: usize = 16;
 pub const MAX_EXPRESSION_PEDALS: usize = 2;
 
-/// Footswitch / Scene pad assignment (1 to 10 pads in Performance Mode).
+/// Footswitch / Scene pad assignment (1 to 16 pads in Performance Mode).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FootswitchAssignment {
     pub index: usize,
@@ -563,7 +563,7 @@ impl FootswitchAssignment {
         let count = count.clamp(MIN_FOOTSWITCHES, MAX_FOOTSWITCHES);
         let palette = [
             "#3ddc97", "#3b82f6", "#f59e0b", "#ec4899", "#a855f7", "#ef4444", "#06b6d4", "#84cc16",
-            "#14b8a6", "#f97316",
+            "#14b8a6", "#f97316", "#6366f1", "#eab308", "#f43f5e", "#10b981", "#0ea5e9", "#d946ef",
         ];
         (0..count)
             .map(|i| Self {
@@ -677,6 +677,9 @@ pub enum MidiTarget {
     Footswitch { index: usize },
     ExpressionPedal { index: usize },
     SlotBypass { slot: usize },
+    /// Quick-learn target: assigns an available (or auto-added, up to 16) rig footswitch to toggle
+    /// `slot` and binds (or reuses) the learned MIDI trigger -> `Footswitch { index }`.
+    QuickSlotFootswitch { slot: usize },
     SlotParam { slot: usize, param_index: usize, min: f32, max: f32 },
     TapTempo,
     TunerToggle,
