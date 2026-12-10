@@ -920,6 +920,46 @@ impl RigEngine {
         }
     }
 
+    /// Load a plugin processor, marshaling macOS AU/VST3 instantiation onto the AppKit main thread
+    /// when a `main_thread_runner` is registered and we are currently on a background thread.
+    ///
+    /// JUCE-based macOS VST3/AU plugins (e.g. Convology XT, Valhalla, Neural DSP) bind
+    /// `juce::MessageManager::messageThreadId` to whichever thread first initializes the plugin module.
+    /// Loading on a Tokio worker thread causes subsequent modal dialogs or
+    /// `MessageManager::callFunctionOnMessageThread()` calls on the real main thread to self-deadlock.
+    fn load_processor_safe(
+        &self,
+        uid: &str,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Result<(PluginDescriptor, Box<dyn rig_dsp::AudioProcessor>)> {
+        #[cfg(target_os = "macos")]
+        {
+            let needs_main = uid.starts_with("vst3:") || uid.starts_with("au:");
+            if needs_main {
+                extern "C" {
+                    fn pthread_main_np() -> libc::c_int;
+                }
+                let on_main = unsafe { pthread_main_np() != 0 };
+                if !on_main {
+                    if let Some(runner) = self.main_thread_runner.lock().clone() {
+                        let host = self.plugin_host.clone();
+                        let uid_owned = uid.to_string();
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        runner(Box::new(move || {
+                            let res = host.load_processor(&uid_owned, sample_rate, max_block_size);
+                            let _ = tx.send(res);
+                        }));
+                        return rx
+                            .recv()
+                            .map_err(|_| anyhow!("Main thread closed while loading plugin {}", uid))?;
+                    }
+                }
+            }
+        }
+        self.plugin_host.load_processor(uid, sample_rate, max_block_size)
+    }
+
     fn park_warm_plugin(&self, meta: SlotMeta, processor: SharedProcessor) {
         if !should_pool_uid(&meta.uid) {
             return;
@@ -1171,8 +1211,7 @@ impl RigEngine {
             let resolved: Result<(SlotMeta, SharedProcessor, bool, bool)> = match fallback_reuse {
                 Some(hit) => Ok(hit),
                 None => self
-                    .plugin_host
-                    .load_processor(&block.plugin_uid, sr, max_bs)
+                    .load_processor_safe(&block.plugin_uid, sr, max_bs)
                     .map(|(_, proc)| {
                         cold_count += 1;
                         (
@@ -1439,7 +1478,7 @@ impl RigEngine {
                     return;
                 }
                 let t0 = std::time::Instant::now();
-                if let Ok((_, mut proc)) = self.plugin_host.load_processor(&blk.plugin_uid, sr, max_bs) {
+                if let Ok((_, mut proc)) = self.load_processor_safe(&blk.plugin_uid, sr, max_bs) {
                     let mut state_restored = false;
                     if let Some(ref st) = blk.state_b64 {
                         if proc.set_state_b64(st).is_ok() {
@@ -2012,7 +2051,7 @@ impl RigEngine {
                 pooled_meta.state_hash = None;
                 (d, pooled_proc, pooled_meta)
             } else {
-                let (d, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+                let (d, proc) = self.load_processor_safe(uid, sr, max_bs)?;
                 (
                     d,
                     Arc::new(Mutex::new(proc)),
@@ -2027,7 +2066,7 @@ impl RigEngine {
                 )
             }
         } else {
-            let (d, proc) = self.plugin_host.load_processor(uid, sr, max_bs)?;
+            let (d, proc) = self.load_processor_safe(uid, sr, max_bs)?;
             (
                 d,
                 Arc::new(Mutex::new(proc)),
@@ -2477,7 +2516,7 @@ impl RigEngine {
             pooled_meta.state_hash = None;
             (pooled_proc, pooled_meta)
         } else {
-            let (_, proc) = self.plugin_host.load_processor(&orig.plugin_uid, sr, max_bs)?;
+            let (_, proc) = self.load_processor_safe(&orig.plugin_uid, sr, max_bs)?;
             (
                 Arc::new(Mutex::new(proc)),
                 SlotMeta {
@@ -2755,7 +2794,7 @@ impl RigEngine {
             pooled_meta.state_hash = None;
             (pooled_proc, pooled_meta)
         } else {
-            let (_, proc) = self.plugin_host.load_processor(&copied.plugin_uid, sr, max_bs)?;
+            let (_, proc) = self.load_processor_safe(&copied.plugin_uid, sr, max_bs)?;
             (
                 Arc::new(Mutex::new(proc)),
                 SlotMeta {
@@ -3583,7 +3622,7 @@ impl RigEngine {
             .lock()
             .slots[slot]
             .as_ref()
-            .map(|b| format!("{} — Slot {}", b.name, slot + 1))
+            .map(|b| format!("{} — Slot {}", b.display_name(), slot + 1))
             .unwrap_or_else(|| format!("Plugin — Slot {}", slot + 1));
 
         // Prefer the separate UI controller handle (VST3) so opening/showing a native plugin
