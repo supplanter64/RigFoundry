@@ -24,24 +24,25 @@ import {
 } from "./api/client";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { escapeHtml, parseNumberToken } from "./knobs";
-import type {
-  AppConfig,
-  BlockPresetSummary,
-  ExpressionPedalAssignment,
-  FootswitchAssignment,
-  FullStateDto,
-  GlobalEqConfig,
-  ParamOverride,
-  GlobalEqPreset,
-  ParameterDescriptor,
-  PluginCategory,
-  PluginDescriptor,
-  PluginFormat,
-  SceneSlotState,
-  SlotBlock,
-  UiMode,
-  UiProfilesConfig,
-  UiVisibilityConfig,
+import {
+  slotDisplayName,
+  type AppConfig,
+  type BlockPresetSummary,
+  type ExpressionPedalAssignment,
+  type FootswitchAssignment,
+  type FullStateDto,
+  type GlobalEqConfig,
+  type ParamOverride,
+  type GlobalEqPreset,
+  type ParameterDescriptor,
+  type PluginCategory,
+  type PluginDescriptor,
+  type PluginFormat,
+  type SceneSlotState,
+  type SlotBlock,
+  type UiMode,
+  type UiProfilesConfig,
+  type UiVisibilityConfig,
 } from "./types";
 
 function beginModalRender(body: HTMLElement): () => void {
@@ -305,6 +306,67 @@ export function openRenameRigModal(
         const clearSpill = !!spillCb.checked;
         close();
         await onSubmit(val, chosenColor, clearSpill);
+      });
+
+      requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
+    },
+    false,
+  );
+}
+
+export function openRenameSlotModal(
+  slotIndex: number,
+  pluginName: string,
+  currentCustomName: string | null | undefined,
+  onSubmit: (customName: string | null) => void | Promise<void>,
+) {
+  const hasCustom = !!currentCustomName?.trim();
+  openModalShell(
+    `Customize Label · Slot ${slotIndex + 1}`,
+    (body, close) => {
+      body.innerHTML = `
+        <form id="renameSlotForm" style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <span class="label-xs">Custom Label</span>
+            <input type="text" class="input-field" id="renameSlotInput" maxlength="48"
+              placeholder="${escapeHtml(pluginName)}"
+              value="${escapeHtml(hasCustom ? currentCustomName!.trim() : pluginName)}" autocomplete="off" />
+            <span style="font-size:12px;color:var(--muted)">
+              Plugin: <strong>${escapeHtml(pluginName)}</strong> · Leave blank or click Reset to restore default.
+            </span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap">
+            ${
+              hasCustom
+                ? `<button type="button" class="btn" id="renameSlotReset">↺ Reset to Default</button>`
+                : `<span></span>`
+            }
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" data-cancel>Cancel</button>
+              <button type="submit" class="btn primary">Save Label</button>
+            </div>
+          </div>
+        </form>
+      `;
+
+      const input = body.querySelector("#renameSlotInput") as HTMLInputElement;
+      const form = body.querySelector("#renameSlotForm") as HTMLFormElement;
+      body.querySelector("[data-cancel]")?.addEventListener("click", close);
+      body.querySelector("#renameSlotReset")?.addEventListener("click", async () => {
+        close();
+        await onSubmit(null);
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") close();
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = input.value.trim();
+        close();
+        await onSubmit(val && val !== pluginName ? val : null);
       });
 
       requestAnimationFrame(() => {
@@ -1848,7 +1910,7 @@ export function openAssignModal(initialState: FullStateDto) {
       const render = () => {
         const restoreScroll = beginModalRender(body);
         const slotOpts = state.rig.slots
-          .map((s, i) => (s ? `<option value="${i}">Slot ${i + 1}: ${escapeHtml(s.name)}</option>` : ""))
+          .map((s, i) => (s ? `<option value="${i}">Slot ${i + 1}: ${escapeHtml(slotDisplayName(s))}</option>` : ""))
           .join("");
 
         body.innerHTML = `
@@ -1879,7 +1941,7 @@ export function openAssignModal(initialState: FullStateDto) {
                             if (!sl) return "";
                             const st: SceneSlotState = fs.scene_slots[String(si)] || "no_change";
                             const cls = st === "on" ? "on" : st === "off" ? "off" : "";
-                            return `<button type="button" class="scene-chip ${cls}" data-fs="${idx}" data-slot="${si}" title="Click to cycle: No Change → ON → OFF">${escapeHtml(sl.name)}: ${st === "no_change" ? "—" : st.toUpperCase()}</button>`;
+                            return `<button type="button" class="scene-chip ${cls}" data-fs="${idx}" data-slot="${si}" title="Click to cycle: No Change → ON → OFF">${escapeHtml(slotDisplayName(sl))}: ${st === "no_change" ? "—" : st.toUpperCase()}</button>`;
                           })
                           .join("")}
                       </div>`
@@ -3600,7 +3662,7 @@ export function openKnobMapModal(
     params.length > 20 && macroCount >= 4 ? "macros" : "all";
 
   openModalShell(
-    `Map Parameters & Types · ${block.name}`,
+    `Map Parameters & Types · ${slotDisplayName(block)}`,
     (body, close) => {
       const render = () => {
         const restoreScroll = beginModalRender(body);
@@ -3879,7 +3941,7 @@ export function openBlockPresetsModal(opts: {
     targetUid && presets.some((p) => p.plugin_uid === targetUid) ? "matching" : "all";
 
   openModalShell(
-    opts.block ? `Block Presets — Slot ${opts.slot + 1} (${opts.block.name})` : `Block Presets — Slot ${opts.slot + 1}`,
+    opts.block ? `Block Presets — Slot ${opts.slot + 1} (${slotDisplayName(opts.block)})` : `Block Presets — Slot ${opts.slot + 1}`,
     (body, close) => {
       const reloadFromServer = async () => {
         try {
@@ -3989,8 +4051,8 @@ export function openBlockPresetsModal(opts: {
           openPromptModal(
             "Save Block Preset",
             {
-              label: `Preset name for ${opts.block.name} (Slot ${opts.slot + 1})`,
-              defaultValue: opts.block.preset_name || opts.block.name,
+              label: `Preset name for ${slotDisplayName(opts.block)} (Slot ${opts.slot + 1})`,
+              defaultValue: opts.block.preset_name || slotDisplayName(opts.block),
               placeholder: "e.g. Warm Lead Delay",
               confirmText: "Save Preset",
             },

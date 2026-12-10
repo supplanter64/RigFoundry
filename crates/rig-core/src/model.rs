@@ -325,6 +325,9 @@ impl ParamOverride {
 pub struct SlotBlock {
     pub plugin_uid: String,
     pub name: String,
+    /// Optional user-defined custom label (e.g., "OD", "Morning Glory") displayed instead of `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
     pub manufacturer: String,
     pub format: PluginFormat,
     pub category: PluginCategory,
@@ -360,6 +363,14 @@ pub struct SlotBlock {
 }
 
 impl SlotBlock {
+    pub fn display_name(&self) -> &str {
+        self.custom_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     pub fn is_split(&self) -> bool {
         self.plugin_uid == "builtin:split"
     }
@@ -1126,6 +1137,7 @@ mod tests {
         rig.slots[0] = Some(SlotBlock {
             plugin_uid: "builtin:boost".into(),
             name: "Clean Boost".into(),
+            custom_name: Some("Morning Glory".into()),
             manufacturer: "RigBuilder".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Distortion,
@@ -1146,5 +1158,6 @@ mod tests {
         assert_eq!(parsed.routing, RoutingTopology::MiddleSplit442);
         assert_eq!(parsed.slots.len(), DEFAULT_SLOTS);
         assert!(parsed.slots[0].is_some());
+        assert_eq!(parsed.slots[0].as_ref().unwrap().display_name(), "Morning Glory");
     }
 }

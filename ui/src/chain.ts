@@ -1,6 +1,6 @@
 import { blockAccentColor, blockGlyphSvg } from "./icons";
 import { escapeHtml } from "./knobs";
-import type { Rig, SlotBlock } from "./types";
+import { slotDisplayName, type Rig, type SlotBlock } from "./types";
 
 export type ChainSelection =
   | { kind: "in" }
@@ -384,8 +384,11 @@ export function renderSignalChain(
     el.dataset.lane = String(node.lane);
     el.style.left = `${node.x}px`;
     el.style.top = `${node.y}px`;
+    const displayName = slotDisplayName(block);
+    const hasCustomName = !!block.custom_name?.trim() && displayName !== block.name;
+    const titleLabel = hasCustomName ? `${displayName} (${block.name})` : displayName;
     el.style.setProperty("--cat", accent);
-    el.title = `Slot ${slotIdx + 1}: ${block.name} — Click to edit, click LED or double-click to bypass, drag to reorder`;
+    el.title = `Slot ${slotIdx + 1}: ${titleLabel} — Click to edit, click LED or double-click to bypass, drag to reorder`;
 
     const badges = fsBadges.get(slotIdx);
     const fmtLabel =
@@ -403,7 +406,7 @@ export function renderSignalChain(
       const qVal = block.params?.["5"] ?? 1.0;
       const isLite = qVal <= 0.5;
       qualBadgeHtml = `<span class="qual-badge ${isLite ? "lite" : "full"}">${isLite ? "LITE" : "FULL"}</span>`;
-      el.title = `Slot ${slotIdx + 1}: ${block.name} (${isLite ? "Lite" : "Full"} NAM) — Click to edit, click LED or double-click to bypass, drag to reorder`;
+      el.title = `Slot ${slotIdx + 1}: ${titleLabel} (${isLite ? "Lite" : "Full"} NAM) — Click to edit, click LED or double-click to bypass, drag to reorder`;
     }
 
     // Signal Mixer A/B level & pan mini-indicator
@@ -469,7 +472,7 @@ export function renderSignalChain(
         <button type="button" class="pwr-led ${block.enabled ? "on" : "off"}" data-pwr title="${block.enabled ? "Click to bypass" : "Click to enable"}"></button>
         ${fsCornerHtml}
       </div>
-      <div class="b-name">${escapeHtml(block.name)}</div>
+      <div class="b-name">${escapeHtml(displayName)}</div>
     `;
 
     // 1-click Power LED bypass toggle
@@ -565,7 +568,7 @@ export function renderSignalChain(
           ghost = document.createElement("div");
           ghost.className = "drag-ghost";
           ghost.style.setProperty("--cat", accent);
-          ghost.innerHTML = `${blockGlyphSvg(block.plugin_uid, block.category)}<span>${escapeHtml(block.name)}</span>`;
+          ghost.innerHTML = `${blockGlyphSvg(block.plugin_uid, block.category)}<span>${escapeHtml(displayName)}</span>`;
           document.body.appendChild(ghost);
         }
 

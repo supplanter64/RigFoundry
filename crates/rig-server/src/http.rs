@@ -99,6 +99,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/chain/slot/param", post(set_slot_param))
         .route("/api/chain/slot/strip", post(set_slot_strip))
         .route("/api/chain/slot/pin", post(set_slot_pinned))
+        .route("/api/chain/slot/rename", post(rename_slot))
         .route("/api/chain/slot/param-label", post(set_slot_param_label))
         .route("/api/chain/slot/param-labels", post(set_slot_param_labels_bulk))
         .route("/api/chain/slot/preset", post(load_slot_preset))
@@ -868,6 +869,18 @@ struct PinReq { slot: usize, pinned_params: Vec<usize> }
 async fn set_slot_pinned(State(eng): State<Arc<RigEngine>>, Json(req): Json<PinReq>) -> ApiResult {
     eng.set_slot_pinned(req.slot, req.pinned_params)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RenameSlotReq {
+    slot: usize,
+    #[serde(default)]
+    custom_name: Option<String>,
+}
+
+async fn rename_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<RenameSlotReq>) -> ApiResult {
+    let display_name = eng.set_slot_custom_name(req.slot, req.custom_name)?;
+    Ok(Json(json!({ "ok": true, "display_name": display_name })))
 }
 
 #[derive(Deserialize)]

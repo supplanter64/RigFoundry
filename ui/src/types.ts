@@ -75,6 +75,7 @@ export interface ParamOverride {
 export interface SlotBlock {
   plugin_uid: string;
   name: string;
+  custom_name?: string | null;
   manufacturer: string;
   format: PluginFormat;
   category: PluginCategory;
@@ -88,6 +89,11 @@ export interface SlotBlock {
   state_b64?: string | null;
   file_path?: string | null;
   preset_name?: string | null;
+}
+
+export function slotDisplayName(block: Pick<SlotBlock, "name" | "custom_name">): string {
+  const custom = block.custom_name?.trim();
+  return custom ? custom : block.name;
 }
 
 export interface InputConfig {

@@ -2,9 +2,9 @@ import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEng
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
-import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
+import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openRenameSlotModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
-import type { FullStateDto, SlotBlock, TelemetryFrame, UiMode, UiVisibilityConfig } from "./types";
+import { slotDisplayName, type FullStateDto, type SlotBlock, type TelemetryFrame, type UiMode, type UiVisibilityConfig } from "./types";
 
 let state: FullStateDto | null = null;
 let selected: ChainSelection = { kind: "slot", slot: 0 };
@@ -778,14 +778,22 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
     : 0;
 
   if (block) {
+    const dispName = slotDisplayName(block);
     menu.innerHTML = `
       <div class="slot-ctx-head">
-        <span class="slot-ctx-title">${escapeHtml(block.name)}</span>
+        <span class="slot-ctx-title">${escapeHtml(dispName)}</span>
         <span class="slot-ctx-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""}</span>
       </div>
       <button type="button" class="slot-ctx-item" data-act="toggle">
         <span class="slot-ctx-ic">${block.enabled ? "●" : "○"}</span>${block.enabled ? "Bypass" : "Enable"}
       </button>
+      ${
+        !isRouting
+          ? `<button type="button" class="slot-ctx-item" data-act="rename-slot" title="Set a custom label on this slot (e.g. OD, Morning Glory)">
+              <span class="slot-ctx-ic">✎</span>Rename Label…
+            </button>`
+          : ""
+      }
       <div class="slot-ctx-row">
         <button type="button" class="slot-ctx-item compact" data-act="ins-before" ${canAddSlot ? "" : "disabled"} title="Insert empty slot before Slot ${slot + 1}">+ Before</button>
         <button type="button" class="slot-ctx-item compact" data-act="ins-after" ${canAddSlot ? "" : "disabled"} title="Insert empty slot after Slot ${slot + 1}">+ After</button>
@@ -915,6 +923,8 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       block.enabled = !block.enabled;
       render();
       apiPost("/api/chain/slot/bypass", { slot, enabled: block.enabled });
+    } else if (act === "rename-slot" && block) {
+      promptRenameSlot(slot, block);
     } else if (act === "ins-before") {
       insertSlotAt(slot, laneArg, true);
     } else if (act === "ins-after") {
@@ -1014,17 +1024,31 @@ function startQuickSlotMidiLearn(slot: number) {
   if (!blk || blk.plugin_uid === "builtin:split" || blk.plugin_uid === "builtin:mix") return;
   apiPost("/api/midi/learn/start", { target: { type: "quick_slot_footswitch", slot } })
     .then(() =>
-      showToast(`MIDI Learn armed — press a MIDI switch for ${blk.name} (Esc to cancel)…`, true),
+      showToast(`MIDI Learn armed — press a MIDI switch for ${slotDisplayName(blk)} (Esc to cancel)…`, true),
     )
     .catch(() => {});
 }
 
+function promptRenameSlot(slot: number, block: SlotBlock) {
+  openRenameSlotModal(slot, block.name, block.custom_name, (custom_name) =>
+    apiPost<{ ok: boolean; display_name: string }>("/api/chain/slot/rename", { slot, custom_name })
+      .then((res) =>
+        showToast(
+          custom_name ? `Labeled Slot ${slot + 1} as "${res.display_name}"` : `Reset Slot ${slot + 1} label to "${res.display_name}"`,
+          true,
+        ),
+      )
+      .then(() => undefined),
+  );
+}
+
 function promptSaveBlockPreset(slot: number, block: SlotBlock) {
+  const dispName = slotDisplayName(block);
   openPromptModal(
     "Save Block Preset",
     {
-      label: `Preset name for ${block.name} (Slot ${slot + 1})`,
-      defaultValue: block.preset_name || block.name,
+      label: `Preset name for ${dispName} (Slot ${slot + 1})`,
+      defaultValue: block.preset_name || dispName,
       placeholder: "e.g. Warm Lead Delay",
       confirmText: "Save Preset",
     },
@@ -2038,14 +2062,23 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   }
 
   const isFileBlock = block.plugin_uid === "builtin:ir_cab" || block.plugin_uid === "builtin:nam";
+  const dispName = slotDisplayName(block);
+  const hasCustomName = !!block.custom_name?.trim() && dispName !== block.name;
 
   el.innerHTML = `
     <div class="ed-head">
       <div class="ed-title">
         <div class="ed-icon" style="--cat:${catColor}">${blockGlyphSvg(block.plugin_uid, block.category)}</div>
         <div>
-          <h2>${escapeHtml(block.name)}</h2>
-          <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[block.category]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
+          <div class="ed-title-row">
+            <h2 class="${!isSplitBlock && !isMixBlock ? "ed-title-editable" : ""}" id="edBlockTitle" title="${!isSplitBlock && !isMixBlock ? "Click to customize plugin label" : ""}">${escapeHtml(dispName)}</h2>
+            ${
+              !isSplitBlock && !isMixBlock
+                ? `<button type="button" class="slot-rename-btn" id="renameBlockBtn" title="Customize plugin label (e.g. OD, Morning Glory)">✎</button>`
+                : ""
+            }
+          </div>
+          <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""}${hasCustomName ? ` · ${escapeHtml(block.name)}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[block.category]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
         </div>
       </div>
       ${
@@ -2386,8 +2419,12 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     });
   });
   el.querySelector("#openGuiBtn")?.addEventListener("click", () => {
-    apiPost("/api/chain/slot/gui", { slot }).then(() => showToast(`Opened ${block.name} window`, true));
+    apiPost("/api/chain/slot/gui", { slot }).then(() => showToast(`Opened ${dispName} window`, true));
   });
+  if (!isSplitBlock && !isMixBlock) {
+    el.querySelector("#renameBlockBtn")?.addEventListener("click", () => promptRenameSlot(slot, block));
+    el.querySelector("#edBlockTitle")?.addEventListener("click", () => promptRenameSlot(slot, block));
+  }
   el.querySelector("#moveLeftBtn")?.addEventListener("click", () => {
     if (slot > 0) {
       selected = { kind: "slot", slot: slot - 1 };

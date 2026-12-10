@@ -2105,6 +2105,7 @@ impl RigEngine {
         let block = SlotBlock {
             plugin_uid: desc.uid.clone(),
             name: desc.name.clone(),
+            custom_name: None,
             manufacturer: desc.manufacturer.clone(),
             format: desc.format,
             category: desc.category,
@@ -3235,6 +3236,53 @@ impl RigEngine {
         }
         self.emit_state_changed();
         Ok(())
+    }
+
+    pub fn set_slot_custom_name(
+        &self,
+        slot: usize,
+        custom_name: Option<String>,
+    ) -> Result<String> {
+        let mut rig = self.active_rig.lock();
+        if slot >= rig.slots.len() {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let cleaned = custom_name
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        let (prev_display, canonical_name, new_display, action_label) =
+            if let Some(b) = rig.slots[slot].as_mut() {
+                let prev = b.display_name().to_string();
+                let canon = b.name.clone();
+                let next_custom = cleaned.filter(|c| c != &canon);
+                b.custom_name = next_custom.clone();
+                let next_disp = b.display_name().to_string();
+                let act = match next_custom {
+                    Some(ref lbl) => format!("Label Slot {} → {}", slot + 1, lbl),
+                    None => format!("Reset Slot {} Label ({})", slot + 1, canon),
+                };
+                (prev, canon, next_disp, act)
+            } else {
+                return Err(anyhow!("Slot {} is empty", slot + 1));
+            };
+
+        // Keep stomp footswitch labels targeting this slot in sync when they still hold the default/previous label.
+        for fs in &mut rig.footswitches {
+            if fs.mode == "stomp" && fs.target_slot == Some(slot) {
+                let cur = fs.label.trim();
+                if cur.is_empty() || cur == prev_display || cur == canonical_name {
+                    fs.label = new_display.clone();
+                }
+            }
+        }
+
+        let snap = rig.clone();
+        drop(rig);
+
+        self.record_rig_edit(action_label, None, snap);
+        self.emit_state_changed();
+        Ok(new_display)
     }
 
     pub fn set_slot_param_label(
@@ -4801,7 +4849,7 @@ impl RigEngine {
         let block_name = {
             let rig = self.active_rig.lock();
             match rig.slots.get(slot).and_then(|s| s.as_ref()) {
-                Some(b) => b.name.clone(),
+                Some(b) => b.display_name().to_string(),
                 None => {
                     self.emit_toast(format!("Slot {} is empty — MIDI Learn cancelled", slot + 1), false);
                     self.emit_state_changed();

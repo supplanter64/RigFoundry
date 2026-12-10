@@ -2,7 +2,7 @@ import { apiPost, connectWs, getState } from "./api/client";
 import { escapeHtml } from "./knobs";
 import { isGlobalEqOpen, openAssignModal, openGlobalEqModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
-import type { ExpressionPedalAssignment, FullStateDto, TelemetryFrame } from "./types";
+import { slotDisplayName, type ExpressionPedalAssignment, type FullStateDto, type TelemetryFrame } from "./types";
 
 let state: FullStateDto | null = null;
 let wsConnected = false;
@@ -61,7 +61,7 @@ function expTargetSubtitle(s: FullStateDto, ep: ExpressionPedalAssignment): stri
     const rt = s.slot_runtimes[ep.target_slot];
     const p = rt?.params.find((x) => x.index === ep.target_param);
     const pName = blk?.param_labels?.[String(ep.target_param)] || p?.name || `Param ${ep.target_param + 1}`;
-    return blk ? `${blk.name} · ${pName}` : pName;
+    return blk ? `${slotDisplayName(blk)} · ${pName}` : pName;
   }
   return "UNASSIGNED";
 }

@@ -1084,6 +1084,7 @@ fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
     legacy_rig.slots[0] = Some(rig_core::SlotBlock {
         plugin_uid: "builtin:ir_cab".into(),
         name: "Cabinet IR Loader".into(),
+        custom_name: None,
         manufacturer: "RigBuilder".into(),
         format: rig_core::PluginFormat::Builtin,
         category: rig_core::PluginCategory::Cab,
@@ -1216,6 +1217,7 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
     let mut au_block = rig_core::SlotBlock {
         plugin_uid: "au:ValhallaSupermassive".into(),
         name: "Valhalla DSP, LLC: ValhallaSupermassive".into(),
+        custom_name: None,
         manufacturer: "Valhalla DSP".into(),
         format: rig_core::PluginFormat::Au,
         category: rig_core::PluginCategory::Reverb,
@@ -1528,6 +1530,56 @@ fn test_draft_autosave_recovery_and_discard() {
     assert!(st_saved.history.draft_saved_at.is_none());
     assert!(storage.load_rig_draft(&rig_b.id).unwrap().is_none());
     assert!((storage.load_rig(&rig_b.id).unwrap().tempo_bpm - 134.0).abs() < 0.01);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_slot_custom_label_rename_footswitch_sync_and_reset() {
+    let dir = std::env::temp_dir().join(format!("rigbuilder-slot-label-{}", Uuid::new_v4()));
+    let storage = Storage::new(dir.clone()).unwrap();
+    let engine = RigEngine::new(storage.clone()).unwrap();
+
+    let rig = engine.create_new_rig("Pedalboard Labels".into()).unwrap();
+    engine.load_plugin_into_slot(0, "builtin:nam", Some(0)).unwrap();
+
+    // Assign FS 1 as a stomp for Slot 0 with default plugin name
+    let mut fs = engine.full_state().rig.footswitches;
+    fs[0].mode = "stomp".into();
+    fs[0].target_slot = Some(0);
+    fs[0].label = engine.full_state().rig.slots[0].as_ref().unwrap().name.clone();
+    engine.set_footswitches(fs);
+
+    // Rename Slot 0 to "Morning Glory"
+    let disp = engine
+        .set_slot_custom_name(0, Some("  Morning Glory  ".into()))
+        .unwrap();
+    assert_eq!(disp, "Morning Glory");
+
+    let st = engine.full_state();
+    let blk = st.rig.slots[0].as_ref().unwrap();
+    assert_eq!(blk.custom_name.as_deref(), Some("Morning Glory"));
+    assert_eq!(blk.display_name(), "Morning Glory");
+    assert_eq!(blk.name, "Tube Amp / NAM", "Canonical plugin name must stay intact");
+    assert_eq!(
+        st.rig.footswitches[0].label, "Morning Glory",
+        "Stomp footswitch label should sync to custom slot label"
+    );
+
+    // Save & reload preserves custom_name
+    engine.save_current_rig().unwrap();
+    let saved = storage.load_rig(&rig.id).unwrap();
+    assert_eq!(
+        saved.slots[0].as_ref().unwrap().custom_name.as_deref(),
+        Some("Morning Glory")
+    );
+
+    // Clearing custom_name resets cleanly to default plugin name and syncs footswitch back
+    let reset_disp = engine.set_slot_custom_name(0, Some("   ".into())).unwrap();
+    assert_eq!(reset_disp, "Tube Amp / NAM");
+    let st2 = engine.full_state();
+    assert!(st2.rig.slots[0].as_ref().unwrap().custom_name.is_none());
+    assert_eq!(st2.rig.footswitches[0].label, "Tube Amp / NAM");
 
     let _ = std::fs::remove_dir_all(dir);
 }
