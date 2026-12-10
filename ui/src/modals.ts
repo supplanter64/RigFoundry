@@ -23,7 +23,7 @@ import {
   type CaptureLibraryRoot,
   type DiFileEntry,
 } from "./api/client";
-import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
+import { blockAccentColor, blockGlyphSvg, CATEGORY_COLOR, CATEGORY_LABEL, categoryGlyphSvg } from "./icons";
 import { escapeHtml, parseNumberToken } from "./knobs";
 import {
   slotDisplayName,
@@ -318,28 +318,110 @@ export function openRenameRigModal(
   );
 }
 
+const SLOT_ICON_CATEGORIES: PluginCategory[] = [
+  "distortion",
+  "amp",
+  "cab",
+  "dynamics",
+  "eq",
+  "modulation",
+  "delay",
+  "reverb",
+  "pitch",
+  "utility",
+  "other",
+];
+
+const SLOT_COLOR_SWATCHES: [string, string][] = [
+  ["#f59e0b", "Amber"],
+  ["#ef4444", "Red"],
+  ["#f97316", "Orange"],
+  ["#eab308", "Gold"],
+  ["#3ddc97", "Mint"],
+  ["#3b82f6", "Blue"],
+  ["#ec4899", "Pink"],
+  ["#a855f7", "Purple"],
+  ["#06b6d4", "Cyan"],
+  ["#94a3b8", "Slate"],
+];
+
 export function openRenameSlotModal(
   slotIndex: number,
-  pluginName: string,
-  currentCustomName: string | null | undefined,
-  onSubmit: (customName: string | null) => void | Promise<void>,
+  block: SlotBlock,
+  onSubmit: (
+    customName: string | null,
+    customCategory: PluginCategory | null,
+    customColor: string | null,
+  ) => void | Promise<void>,
 ) {
-  const hasCustom = !!currentCustomName?.trim();
+  const pluginName = block.name;
+  let chosenCat: PluginCategory = block.custom_category || block.category;
+  let chosenColor: string | null = block.custom_color?.trim() || null;
+  const hasCustom =
+    !!block.custom_name?.trim() ||
+    (!!block.custom_category && block.custom_category !== block.category) ||
+    !!chosenColor;
+
   openModalShell(
-    `Customize Label · Slot ${slotIndex + 1}`,
+    `Customize Block · Slot ${slotIndex + 1}`,
     (body, close) => {
+      const activeColor = () => chosenColor || CATEGORY_COLOR[chosenCat] || "#3ddc97";
+
+      const renderPreview = () => {
+        const pv = body.querySelector<HTMLElement>("#slotCustPreview");
+        if (!pv) return;
+        const c = activeColor();
+        pv.style.setProperty("--cat", c);
+        pv.innerHTML = categoryGlyphSvg(chosenCat);
+        const inp = body.querySelector<HTMLInputElement>("#renameSlotInput");
+        if (inp) inp.style.borderColor = `color-mix(in srgb, ${c} 65%, var(--line))`;
+      };
+
       body.innerHTML = `
         <form id="renameSlotForm" style="display:flex;flex-direction:column;gap:14px">
-          <div style="display:flex;flex-direction:column;gap:6px">
-            <span class="label-xs">Custom Label</span>
-            <input type="text" class="input-field" id="renameSlotInput" maxlength="48"
-              placeholder="${escapeHtml(pluginName)}"
-              value="${escapeHtml(hasCustom ? currentCustomName!.trim() : pluginName)}" autocomplete="off" />
-            <span style="font-size:12px;color:var(--muted)">
-              Plugin: <strong>${escapeHtml(pluginName)}</strong> · Leave blank or click Reset to restore default.
-            </span>
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="ed-icon" id="slotCustPreview" style="--cat:${escapeHtml(activeColor())};flex:none">${categoryGlyphSvg(chosenCat)}</div>
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px">
+              <span class="label-xs">Custom Label</span>
+              <input type="text" class="input-field" id="renameSlotInput" maxlength="48"
+                placeholder="${escapeHtml(pluginName)}"
+                value="${escapeHtml(block.custom_name?.trim() || pluginName)}" autocomplete="off"
+                style="border-color:color-mix(in srgb, ${escapeHtml(activeColor())} 65%, var(--line))" />
+            </div>
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap">
+
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <span class="label-xs">Block Icon &amp; Role</span>
+            <div class="slot-icon-grid" id="slotIconGrid">
+              ${SLOT_ICON_CATEGORIES.map((cat) => {
+                const c = CATEGORY_COLOR[cat];
+                return `<button type="button" class="slot-icon-opt ${chosenCat === cat ? "selected" : ""}" data-cat="${cat}" style="--sw:${c}" title="${CATEGORY_LABEL[cat]}">
+                  <span class="slot-icon-glyph">${categoryGlyphSvg(cat)}</span>
+                  <span class="slot-icon-lbl">${escapeHtml(CATEGORY_LABEL[cat])}</span>
+                </button>`;
+              }).join("")}
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <span class="label-xs">Accent Color</span>
+            <div class="rig-color-swatches" id="slotColorRow">
+              <button type="button" class="btn slot-color-auto ${chosenColor === null ? "primary" : ""}" data-slot-color="" style="padding:5px 10px;font-size:11px" title="Match the selected icon's default color">Auto</button>
+              ${SLOT_COLOR_SWATCHES.map(
+                ([hex, lbl]) => `
+                  <button type="button" class="rig-color-swatch ${chosenColor?.toLowerCase() === hex ? "selected" : ""}"
+                    data-slot-color="${hex}" title="${lbl}" style="--sw:${hex}">
+                    <span class="color-dot" style="width:15px;height:15px;background:${hex};color:${hex}"></span>
+                  </button>`,
+              ).join("")}
+            </div>
+          </div>
+
+          <div style="font-size:12px;color:var(--muted)">
+            Underlying plugin: <strong>${escapeHtml(pluginName)}</strong> (${CATEGORY_LABEL[block.category]}) · Leave label blank or click Reset to restore defaults.
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:2px;flex-wrap:wrap">
             ${
               hasCustom
                 ? `<button type="button" class="btn" id="renameSlotReset">↺ Reset to Default</button>`
@@ -347,7 +429,7 @@ export function openRenameSlotModal(
             }
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" data-cancel>Cancel</button>
-              <button type="submit" class="btn primary">Save Label</button>
+              <button type="submit" class="btn primary">Save</button>
             </div>
           </div>
         </form>
@@ -355,10 +437,37 @@ export function openRenameSlotModal(
 
       const input = body.querySelector("#renameSlotInput") as HTMLInputElement;
       const form = body.querySelector("#renameSlotForm") as HTMLFormElement;
+      const catBtns = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-cat]"));
+      const colorBtns = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-slot-color]"));
+
+      catBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          chosenCat = btn.dataset.cat as PluginCategory;
+          catBtns.forEach((b) => b.classList.toggle("selected", b === btn));
+          renderPreview();
+        });
+      });
+
+      colorBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = btn.dataset.slotColor || "";
+          chosenColor = v || null;
+          colorBtns.forEach((b) => {
+            const bv = b.dataset.slotColor || "";
+            if (!bv) {
+              b.classList.toggle("primary", chosenColor === null);
+            } else {
+              b.classList.toggle("selected", chosenColor?.toLowerCase() === bv.toLowerCase());
+            }
+          });
+          renderPreview();
+        });
+      });
+
       body.querySelector("[data-cancel]")?.addEventListener("click", close);
       body.querySelector("#renameSlotReset")?.addEventListener("click", async () => {
         close();
-        await onSubmit(null);
+        await onSubmit(null, null, null);
       });
       input.addEventListener("keydown", (e) => {
         if (e.key === "Escape") close();
@@ -366,8 +475,10 @@ export function openRenameSlotModal(
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const val = input.value.trim();
+        const nextName = val && val !== pluginName ? val : null;
+        const nextCat = chosenCat !== block.category ? chosenCat : null;
         close();
-        await onSubmit(val && val !== pluginName ? val : null);
+        await onSubmit(nextName, nextCat, chosenColor);
       });
 
       requestAnimationFrame(() => {

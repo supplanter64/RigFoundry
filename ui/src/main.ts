@@ -4,7 +4,7 @@ import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
 import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openRenameSlotModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
-import { slotDisplayName, type FullStateDto, type IrPreviewInfo, type SlotBlock, type TelemetryFrame, type UiMode, type UiVisibilityConfig } from "./types";
+import { slotDisplayCategory, slotDisplayName, type FullStateDto, type IrPreviewInfo, type SlotBlock, type TelemetryFrame, type UiMode, type UiVisibilityConfig } from "./types";
 
 let state: FullStateDto | null = null;
 let selected: ChainSelection = { kind: "slot", slot: 0 };
@@ -915,8 +915,8 @@ function openSlotContextMenu(slot: number, anchorEl: HTMLElement) {
       </button>
       ${
         !isRouting
-          ? `<button type="button" class="slot-ctx-item" data-act="rename-slot" title="Set a custom label on this slot (e.g. OD, Morning Glory)">
-              <span class="slot-ctx-ic">✎</span>Rename Label…
+          ? `<button type="button" class="slot-ctx-item" data-act="rename-slot" title="Customize label, icon &amp; color on this slot (e.g. OD, Morning Glory)">
+              <span class="slot-ctx-ic">✎</span>Rename / Icon…
             </button>`
           : ""
       }
@@ -1156,11 +1156,19 @@ function startQuickSlotMidiLearn(slot: number) {
 }
 
 function promptRenameSlot(slot: number, block: SlotBlock) {
-  openRenameSlotModal(slot, block.name, block.custom_name, (custom_name) =>
-    apiPost<{ ok: boolean; display_name: string }>("/api/chain/slot/rename", { slot, custom_name })
+  openRenameSlotModal(slot, block, (custom_name, custom_category, custom_color) =>
+    apiPost<{ ok: boolean; display_name: string }>("/api/chain/slot/rename", {
+      slot,
+      custom_name,
+      custom_category,
+      custom_color,
+      update_appearance: true,
+    })
       .then((res) =>
         showToast(
-          custom_name ? `Labeled Slot ${slot + 1} as "${res.display_name}"` : `Reset Slot ${slot + 1} label to "${res.display_name}"`,
+          custom_name || custom_category || custom_color
+            ? `Updated Slot ${slot + 1} (${res.display_name})`
+            : `Reset Slot ${slot + 1} to defaults (${res.display_name})`,
           true,
         ),
       )
@@ -2158,7 +2166,8 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     return;
   }
 
-  const catColor = blockAccentColor(block.plugin_uid, block.category);
+  const dispCat = slotDisplayCategory(block);
+  const catColor = blockAccentColor(block.plugin_uid, dispCat, block.custom_color);
   const presets = rt?.presets || [];
   const allParams = rt?.params || [];
   const pinnedSet = new Set(block.pinned_params || []);
@@ -2195,17 +2204,17 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   el.innerHTML = `
     <div class="ed-head">
       <div class="ed-title">
-        <div class="ed-icon" style="--cat:${catColor}">${blockGlyphSvg(block.plugin_uid, block.category)}</div>
+        <div class="ed-icon ${!isSplitBlock && !isMixBlock ? "editable" : ""}" id="edBlockIcon" style="--cat:${catColor}" title="${!isSplitBlock && !isMixBlock ? "Click to customize label, icon &amp; color" : ""}">${blockGlyphSvg(block.plugin_uid, dispCat)}</div>
         <div>
           <div class="ed-title-row">
-            <h2 class="${!isSplitBlock && !isMixBlock ? "ed-title-editable" : ""}" id="edBlockTitle" title="${!isSplitBlock && !isMixBlock ? "Click to customize plugin label" : ""}">${escapeHtml(dispName)}</h2>
+            <h2 class="${!isSplitBlock && !isMixBlock ? "ed-title-editable" : ""}" id="edBlockTitle" title="${!isSplitBlock && !isMixBlock ? "Click to customize label, icon &amp; color" : ""}">${escapeHtml(dispName)}</h2>
             ${
               !isSplitBlock && !isMixBlock
-                ? `<button type="button" class="slot-rename-btn" id="renameBlockBtn" title="Customize plugin label (e.g. OD, Morning Glory)">✎</button>`
+                ? `<button type="button" class="slot-rename-btn" id="renameBlockBtn" title="Customize label, icon &amp; color (e.g. OD, Morning Glory)">✎</button>`
                 : ""
             }
           </div>
-          <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""}${hasCustomName ? ` · ${escapeHtml(block.name)}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[block.category]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
+          <div class="ed-sub">Slot ${slot + 1}${inSplit ? ` · Path ${block.lane === 1 ? "B" : "A"}` : ""}${hasCustomName ? ` · ${escapeHtml(block.name)}` : ""} · ${escapeHtml(block.manufacturer)} · ${CATEGORY_LABEL[dispCat]} · <span class="pill ${block.format}">${block.format === "builtin" ? "DSP" : block.format.toUpperCase()}</span></div>
         </div>
       </div>
       ${
@@ -2618,6 +2627,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   if (!isSplitBlock && !isMixBlock) {
     el.querySelector("#renameBlockBtn")?.addEventListener("click", () => promptRenameSlot(slot, block));
     el.querySelector("#edBlockTitle")?.addEventListener("click", () => promptRenameSlot(slot, block));
+    el.querySelector("#edBlockIcon")?.addEventListener("click", () => promptRenameSlot(slot, block));
   }
   el.querySelector("#moveLeftBtn")?.addEventListener("click", () => {
     if (slot > 0) {

@@ -38,9 +38,11 @@ export function blockGlyphSvg(uid: string, cat: PluginCategory): string {
   return categoryGlyphSvg(cat);
 }
 
-export function blockAccentColor(uid: string, cat: PluginCategory): string {
+export function blockAccentColor(uid: string, cat: PluginCategory, customColor?: string | null): string {
   if (uid === "builtin:split") return "#06b6d4";
   if (uid === "builtin:mix") return "#38bdf8";
+  const c = customColor?.trim();
+  if (c && c.startsWith("#")) return c;
   return CATEGORY_COLOR[cat] || "#3ddc97";
 }
 

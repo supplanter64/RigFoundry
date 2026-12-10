@@ -1,6 +1,6 @@
 import { blockAccentColor, blockGlyphSvg } from "./icons";
 import { escapeHtml } from "./knobs";
-import { slotDisplayName, type Rig, type SlotBlock } from "./types";
+import { slotDisplayCategory, slotDisplayName, type Rig, type SlotBlock } from "./types";
 
 export type ChainSelection =
   | { kind: "in" }
@@ -377,7 +377,8 @@ export function renderSignalChain(
       continue;
     }
 
-    const accent = blockAccentColor(block.plugin_uid, block.category);
+    const displayCat = slotDisplayCategory(block);
+    const accent = blockAccentColor(block.plugin_uid, displayCat, block.custom_color);
     const el = document.createElement("div");
     el.className = `c-node c-block${isSel ? " selected" : ""}${block.enabled ? "" : " bypassed"}`;
     el.dataset.slotIndex = String(slotIdx);
@@ -465,7 +466,7 @@ export function renderSignalChain(
 
     el.innerHTML = `
       <div class="sq${mixMiniHtml ? " has-mix-mini" : ""}">
-        ${blockGlyphSvg(block.plugin_uid, block.category)}
+        ${blockGlyphSvg(block.plugin_uid, displayCat)}
         ${mixMiniHtml}
         ${showSlotBadges ? `<span class="fmt-badge ${block.format}">${fmtLabel}</span>` : ""}
         ${showSlotBadges ? qualBadgeHtml : ""}
@@ -568,7 +569,7 @@ export function renderSignalChain(
           ghost = document.createElement("div");
           ghost.className = "drag-ghost";
           ghost.style.setProperty("--cat", accent);
-          ghost.innerHTML = `${blockGlyphSvg(block.plugin_uid, block.category)}<span>${escapeHtml(displayName)}</span>`;
+          ghost.innerHTML = `${blockGlyphSvg(block.plugin_uid, displayCat)}<span>${escapeHtml(displayName)}</span>`;
           document.body.appendChild(ghost);
         }
 

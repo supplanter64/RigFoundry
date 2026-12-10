@@ -737,6 +737,32 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
 }
 .slot-rename-btn:hover { color: var(--text); background: var(--btn); border-color: var(--btn-line); }
+.ed-icon.editable { cursor: pointer; transition: transform 110ms ease, box-shadow 110ms ease; }
+.ed-icon.editable:hover { transform: scale(1.06); box-shadow: 0 0 12px color-mix(in srgb, var(--cat) 45%, transparent); }
+.slot-icon-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 6px;
+}
+.slot-icon-opt {
+  --sw: var(--accent);
+  display: flex; align-items: center; gap: 7px; padding: 6px 8px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2);
+  color: var(--text); cursor: pointer; text-align: left;
+  transition: border-color 110ms ease, background 110ms ease;
+}
+.slot-icon-opt:hover { border-color: var(--sw); }
+.slot-icon-opt.selected {
+  border-color: var(--sw);
+  background: color-mix(in srgb, var(--sw) 18%, var(--panel-2));
+  box-shadow: 0 0 10px color-mix(in srgb, var(--sw) 28%, transparent);
+}
+.slot-icon-glyph {
+  width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--sw); flex: none;
+}
+.slot-icon-glyph svg { width: 18px; height: 18px; }
+.slot-icon-lbl {
+  font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* Space Designer–inspired Convolution Reverb IR Waveform & Envelope Visualizer */
 .space-ir-card {

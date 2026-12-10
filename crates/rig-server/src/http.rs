@@ -876,10 +876,20 @@ struct RenameSlotReq {
     slot: usize,
     #[serde(default)]
     custom_name: Option<String>,
+    #[serde(default)]
+    custom_category: Option<rig_core::PluginCategory>,
+    #[serde(default)]
+    custom_color: Option<String>,
+    #[serde(default)]
+    update_appearance: bool,
 }
 
 async fn rename_slot(State(eng): State<Arc<RigEngine>>, Json(req): Json<RenameSlotReq>) -> ApiResult {
-    let display_name = eng.set_slot_custom_name(req.slot, req.custom_name)?;
+    let display_name = if req.update_appearance || req.custom_category.is_some() || req.custom_color.is_some() {
+        eng.set_slot_appearance(req.slot, req.custom_name, req.custom_category, req.custom_color)?
+    } else {
+        eng.set_slot_custom_name(req.slot, req.custom_name)?
+    };
     Ok(Json(json!({ "ok": true, "display_name": display_name })))
 }
 

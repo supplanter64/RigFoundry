@@ -9,9 +9,9 @@ use rig_core::{
     AppConfig, BlockPreset, BlockPresetSummary, ExpressionPedalAssignment, FootswitchAssignment,
     GlobalEqConfig, GlobalEqPreset, HistoryEntry, InputConfig, IrPreviewInfo, MidiBinding,
     MidiTarget, MidiTrigger, MixConfig, OutputConfig, ParamOverride, ParameterDescriptor,
-    PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory, RoutingTopology,
-    SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame, UiProfilesConfig,
-    MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
+    PluginCategory, PluginDescriptor, PluginFormat, PluginPresetInfo, Rig, RigHistory,
+    RoutingTopology, SceneSlotState, Setlist, SlotBlock, SlotStrip, Storage, TelemetryFrame,
+    UiProfilesConfig, MAX_EXPRESSION_PEDALS, MAX_FOOTSWITCHES, MAX_SLOTS, MIN_SLOTS,
 };
 use rig_dsp::{
     compute_eq_curve, ChromaticTuner, DspCommand, SharedProcessor, SlotRole, SpectrumAnalyzer,
@@ -2153,6 +2153,8 @@ impl RigEngine {
             plugin_uid: desc.uid.clone(),
             name: desc.name.clone(),
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
             manufacturer: desc.manufacturer.clone(),
             format: desc.format,
             category: desc.category,
@@ -3309,24 +3311,52 @@ impl RigEngine {
         slot: usize,
         custom_name: Option<String>,
     ) -> Result<String> {
+        let (cur_cat, cur_col) = {
+            let rig = self.active_rig.lock();
+            rig.slots
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .map(|b| (b.custom_category, b.custom_color.clone()))
+                .unwrap_or((None, None))
+        };
+        self.set_slot_appearance(slot, custom_name, cur_cat, cur_col)
+    }
+
+    pub fn set_slot_appearance(
+        &self,
+        slot: usize,
+        custom_name: Option<String>,
+        custom_category: Option<PluginCategory>,
+        custom_color: Option<String>,
+    ) -> Result<String> {
         let mut rig = self.active_rig.lock();
         if slot >= rig.slots.len() {
             return Err(anyhow!("Slot out of range"));
         }
-        let cleaned = custom_name
+        let cleaned_name = custom_name
             .map(|s| s.trim().chars().take(48).collect::<String>())
             .filter(|s| !s.is_empty());
+        let cleaned_color = custom_color
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with('#') && (s.len() == 4 || s.len() == 7));
 
         let (prev_display, canonical_name, new_display, action_label) =
             if let Some(b) = rig.slots[slot].as_mut() {
                 let prev = b.display_name().to_string();
                 let canon = b.name.clone();
-                let next_custom = cleaned.filter(|c| c != &canon);
-                b.custom_name = next_custom.clone();
+                let next_custom_name = cleaned_name.filter(|c| c != &canon);
+                let next_custom_cat = custom_category.filter(|&c| c != b.category);
+                b.custom_name = next_custom_name.clone();
+                b.custom_category = next_custom_cat;
+                b.custom_color = cleaned_color;
                 let next_disp = b.display_name().to_string();
-                let act = match next_custom {
-                    Some(ref lbl) => format!("Label Slot {} → {}", slot + 1, lbl),
-                    None => format!("Reset Slot {} Label ({})", slot + 1, canon),
+                let act = if next_custom_name.is_none()
+                    && b.custom_category.is_none()
+                    && b.custom_color.is_none()
+                {
+                    format!("Reset Slot {} Appearance ({})", slot + 1, canon)
+                } else {
+                    format!("Customize Slot {} → {}", slot + 1, next_disp)
                 };
                 (prev, canon, next_disp, act)
             } else {

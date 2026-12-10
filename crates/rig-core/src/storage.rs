@@ -652,6 +652,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig1.slots[1] = Some(SlotBlock {
             plugin_uid: "builtin:overdrive".into(),
@@ -670,6 +672,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig1.slots[2] = Some(SlotBlock {
             plugin_uid: "builtin:eq3".into(),
@@ -688,6 +692,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig1.slots[4] = Some(SlotBlock {
             plugin_uid: "builtin:delay".into(),
@@ -706,6 +712,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig1.slots[8] = Some(SlotBlock {
             plugin_uid: "builtin:chorus".into(),
@@ -724,6 +732,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig1.slots[10] = Some(SlotBlock {
             plugin_uid: "builtin:reverb".into(),
@@ -742,6 +752,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig1.footswitches = vec![
             FootswitchAssignment {
@@ -834,6 +846,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig2.slots[3] = Some(SlotBlock {
             plugin_uid: "builtin:chorus".into(),
@@ -852,6 +866,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig2.slots[4] = Some(SlotBlock {
             plugin_uid: "builtin:delay".into(),
@@ -870,6 +886,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         rig2.slots[5] = Some(SlotBlock {
             plugin_uid: "builtin:reverb".into(),
@@ -888,6 +906,8 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
         });
         self.save_rig(&mut rig2)?;
 

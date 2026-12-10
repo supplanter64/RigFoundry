@@ -1085,6 +1085,8 @@ fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
         plugin_uid: "builtin:ir_cab".into(),
         name: "Cabinet IR Loader".into(),
         custom_name: None,
+        custom_category: None,
+        custom_color: None,
         manufacturer: "RigBuilder".into(),
         format: rig_core::PluginFormat::Builtin,
         category: rig_core::PluginCategory::Cab,
@@ -1218,6 +1220,8 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
         plugin_uid: "au:ValhallaSupermassive".into(),
         name: "Valhalla DSP, LLC: ValhallaSupermassive".into(),
         custom_name: None,
+        custom_category: None,
+        custom_color: None,
         manufacturer: "Valhalla DSP".into(),
         format: rig_core::PluginFormat::Au,
         category: rig_core::PluginCategory::Reverb,
@@ -1550,15 +1554,23 @@ fn test_slot_custom_label_rename_footswitch_sync_and_reset() {
     fs[0].label = engine.full_state().rig.slots[0].as_ref().unwrap().name.clone();
     engine.set_footswitches(fs);
 
-    // Rename Slot 0 to "Morning Glory"
+    // Rename Slot 0 to "Morning Glory" with Overdrive/Distortion icon + custom amber color
     let disp = engine
-        .set_slot_custom_name(0, Some("  Morning Glory  ".into()))
+        .set_slot_appearance(
+            0,
+            Some("  Morning Glory  ".into()),
+            Some(rig_core::PluginCategory::Distortion),
+            Some("#f59e0b".into()),
+        )
         .unwrap();
     assert_eq!(disp, "Morning Glory");
 
     let st = engine.full_state();
     let blk = st.rig.slots[0].as_ref().unwrap();
     assert_eq!(blk.custom_name.as_deref(), Some("Morning Glory"));
+    assert_eq!(blk.custom_category, Some(rig_core::PluginCategory::Distortion));
+    assert_eq!(blk.display_category(), rig_core::PluginCategory::Distortion);
+    assert_eq!(blk.custom_color.as_deref(), Some("#f59e0b"));
     assert_eq!(blk.display_name(), "Morning Glory");
     assert_eq!(blk.name, "Tube Amp / NAM", "Canonical plugin name must stay intact");
     assert_eq!(
@@ -1566,19 +1578,22 @@ fn test_slot_custom_label_rename_footswitch_sync_and_reset() {
         "Stomp footswitch label should sync to custom slot label"
     );
 
-    // Save & reload preserves custom_name
+    // Save & reload preserves custom_name, custom_category, and custom_color
     engine.save_current_rig().unwrap();
     let saved = storage.load_rig(&rig.id).unwrap();
-    assert_eq!(
-        saved.slots[0].as_ref().unwrap().custom_name.as_deref(),
-        Some("Morning Glory")
-    );
+    let s0 = saved.slots[0].as_ref().unwrap();
+    assert_eq!(s0.custom_name.as_deref(), Some("Morning Glory"));
+    assert_eq!(s0.custom_category, Some(rig_core::PluginCategory::Distortion));
+    assert_eq!(s0.custom_color.as_deref(), Some("#f59e0b"));
 
-    // Clearing custom_name resets cleanly to default plugin name and syncs footswitch back
-    let reset_disp = engine.set_slot_custom_name(0, Some("   ".into())).unwrap();
+    // Reset appearance clears custom label, icon, and color cleanly
+    let reset_disp = engine.set_slot_appearance(0, None, None, None).unwrap();
     assert_eq!(reset_disp, "Tube Amp / NAM");
     let st2 = engine.full_state();
-    assert!(st2.rig.slots[0].as_ref().unwrap().custom_name.is_none());
+    let b2 = st2.rig.slots[0].as_ref().unwrap();
+    assert!(b2.custom_name.is_none());
+    assert!(b2.custom_category.is_none());
+    assert!(b2.custom_color.is_none());
     assert_eq!(st2.rig.footswitches[0].label, "Tube Amp / NAM");
 
     let _ = std::fs::remove_dir_all(dir);

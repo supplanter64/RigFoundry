@@ -343,6 +343,12 @@ pub struct SlotBlock {
     /// Optional user-defined custom label (e.g., "OD", "Morning Glory") displayed instead of `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<String>,
+    /// Optional user-defined icon/category override (e.g., show Drive/Fuzz icon on a NAM OD capture).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_category: Option<PluginCategory>,
+    /// Optional user-defined accent color override (hex, e.g. "#f59e0b").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_color: Option<String>,
     pub manufacturer: String,
     pub format: PluginFormat,
     pub category: PluginCategory,
@@ -384,6 +390,10 @@ impl SlotBlock {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.name)
+    }
+
+    pub fn display_category(&self) -> PluginCategory {
+        self.custom_category.unwrap_or(self.category)
     }
 
     pub fn is_split(&self) -> bool {
@@ -1153,6 +1163,8 @@ mod tests {
             plugin_uid: "builtin:boost".into(),
             name: "Clean Boost".into(),
             custom_name: Some("Morning Glory".into()),
+            custom_category: Some(PluginCategory::Distortion),
+            custom_color: Some("#f59e0b".into()),
             manufacturer: "RigBuilder".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Distortion,

@@ -76,6 +76,8 @@ export interface SlotBlock {
   plugin_uid: string;
   name: string;
   custom_name?: string | null;
+  custom_category?: PluginCategory | null;
+  custom_color?: string | null;
   manufacturer: string;
   format: PluginFormat;
   category: PluginCategory;
@@ -94,6 +96,10 @@ export interface SlotBlock {
 export function slotDisplayName(block: Pick<SlotBlock, "name" | "custom_name">): string {
   const custom = block.custom_name?.trim();
   return custom ? custom : block.name;
+}
+
+export function slotDisplayCategory(block: Pick<SlotBlock, "category" | "custom_category">): PluginCategory {
+  return block.custom_category || block.category;
 }
 
 export interface InputConfig {
