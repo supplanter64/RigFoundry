@@ -101,14 +101,6 @@ if [ "$SERVER_ONLY" -eq 0 ]; then
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 export RIGBUILDER_UI_DIR="$DIR/ui/dist"
-# If the headless rig-server (or systemd user service) is holding port 8787, stop it cleanly before opening the desktop app
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user stop rigbuilder-server.service >/dev/null 2>&1 || true
-fi
-if pgrep -x rig-server >/dev/null 2>&1; then
-  pkill -x rig-server 2>/dev/null || true
-  sleep 0.3
-fi
 # WebKit2GTK on Wayland/KDE works most reliably with dmabuf renderer disabled on Intel iGPUs if blank
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 exec "$DIR/rigbuilder-app" "$@"

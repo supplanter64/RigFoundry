@@ -123,6 +123,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/audio/restart", post(restart_audio))
         .route("/api/audio/stop", post(stop_audio))
         .route("/api/system/restart", post(restart_system))
+        .route("/api/system/stop", post(stop_system))
         .route("/api/audio/tuner", post(set_tuner))
         .route("/api/audio/spectrum", post(set_spectrum))
         .route("/api/audio/cpu-profiler", post(set_cpu_profiler))
@@ -1128,6 +1129,19 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
         std::process::exit(0);
     });
     Ok(Json(json!({ "ok": true, "restarting": true })))
+}
+
+async fn stop_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
+    info!("Stopping RigBuilder process cleanly via /api/system/stop");
+    eng.flush_pending_draft(true);
+    std::thread::spawn(move || {
+        // Allow axum to flush the HTTP 200 response before shutting down.
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = eng.stop_audio();
+        std::thread::sleep(Duration::from_millis(80));
+        std::process::exit(0);
+    });
+    Ok(Json(json!({ "ok": true, "stopping": true })))
 }
 
 #[derive(Deserialize)]
