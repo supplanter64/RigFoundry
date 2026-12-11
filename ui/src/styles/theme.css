@@ -181,11 +181,28 @@ header.topbar {
 
 .top-right { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; max-width: 100%; min-width: 0; }
 .tempo-btn {
-  display: inline-flex; align-items: baseline; gap: 7px; font-variant-numeric: tabular-nums;
+  display: inline-flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums;
   background: var(--btn); border: 1px solid var(--btn-line); border-radius: 8px;
   padding: 6px 11px; color: var(--text); cursor: pointer;
 }
 .tempo-btn strong { font-size: 14px; }
+.tempo-led {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 0 transparent;
+  animation: tempoBeatPulse var(--beat-ms, 500ms) linear infinite;
+  flex-shrink: 0;
+  will-change: transform, opacity;
+}
+@keyframes tempoBeatPulse {
+  0%   { opacity: 1;    transform: scale(1.25); box-shadow: 0 0 9px var(--accent); }
+  16%  { opacity: 0.92; transform: scale(1.06); box-shadow: 0 0 5px var(--accent); }
+  42%  { opacity: 0.28; transform: scale(0.92); box-shadow: 0 0 0 transparent; }
+  100% { opacity: 0.18; transform: scale(0.90); box-shadow: 0 0 0 transparent; }
+}
 
 .conn-pill {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px; font-size: 12px; color: var(--text);

@@ -1610,9 +1610,10 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
 
     let st = engine.full_state();
     let rt = st.slot_runtimes[0].as_ref().expect("slot 0 runtime");
-    assert_eq!(rt.params.len(), 14);
+    assert_eq!(rt.params.len(), 15);
     assert_eq!(rt.params[12].name, "Mod");
     assert_eq!(rt.params[13].name, "Mod Rate");
+    assert_eq!(rt.params[14].name, "Trails");
     let pv = rt.ir_preview.as_ref().expect("Space Convolution should expose ir_preview");
     assert!(!pv.is_external);
     assert!(pv.source_name.contains("Large Hall"));
@@ -1712,6 +1713,83 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
     assert!(!pv_back.is_external);
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_midi_cc_tap_tempo_four_taps_and_single_shot_zero() {
+    use rig_audio::MidiEventMsg;
+    use rig_core::{MidiTarget, MidiTrigger};
+
+    let dir = std::env::temp_dir().join(format!("rigbuilder-midi-tap-{}", Uuid::new_v4()));
+    let storage = Storage::new(dir.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    engine.create_new_rig("Tap Tempo Rig".into()).unwrap();
+    engine.load_plugin_into_slot(0, "builtin:delay", Some(0)).unwrap();
+    engine.set_slot_param(0, 5, 1.0).unwrap(); // Tempo Sync ON
+    engine.set_slot_param(0, 6, 5.0 / 18.0).unwrap(); // 1/4 note
+
+    // 1. MIDI Learn CC 64 -> TapTempo
+    engine.start_midi_learn(MidiTarget::TapTempo);
+    let cc64_press = MidiEventMsg {
+        trigger: MidiTrigger::Cc { channel: 1, controller: 64 },
+        value: 1.0,
+        raw_value: 127,
+        description: "Ch 1 CC 64 (127)".into(),
+    };
+    let cc64_release = MidiEventMsg {
+        trigger: MidiTrigger::Cc { channel: 1, controller: 64 },
+        value: 0.0,
+        raw_value: 0,
+        description: "Ch 1 CC 64 (0)".into(),
+    };
+    engine.handle_midi_event(cc64_press.clone());
+    assert!(engine.full_state().midi_learn_target.is_none());
+    assert!(engine
+        .full_state()
+        .config
+        .midi_bindings
+        .iter()
+        .any(|b| matches!(b.target, MidiTarget::TapTempo)));
+
+    // 2. Tap 4 times at ~300 ms intervals (~200 BPM), with momentary raw_value=0 releases ignored!
+    for tap in 0..4 {
+        engine.handle_midi_event(cc64_press.clone());
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        engine.handle_midi_event(cc64_release.clone());
+        if tap < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(255));
+        }
+    }
+    let bpm1 = engine.full_state().rig.tempo_bpm;
+    assert!(
+        (175.0..=225.0).contains(&bpm1),
+        "Expected ~200 BPM from 4x 300ms CC taps (ignoring val=0 release), got {}",
+        bpm1
+    );
+
+    // 3. Test single-shot CC value=0 controller on a fresh engine (no prior >0 event)
+    let dir2 = std::env::temp_dir().join(format!("rigbuilder-midi-tap0-{}", Uuid::new_v4()));
+    let engine2 = RigEngine::new(Storage::new(dir2.clone()).unwrap()).unwrap();
+    engine2.add_midi_binding(
+        MidiTrigger::Cc { channel: 1, controller: 64 },
+        MidiTarget::TapTempo,
+    );
+    for tap in 0..3 {
+        engine2.handle_midi_event(cc64_release.clone());
+        if tap < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+    }
+    let bpm2 = engine2.full_state().rig.tempo_bpm;
+    assert!(
+        (150.0..=195.0).contains(&bpm2),
+        "Expected ~171 BPM from single-shot CC val=0 taps, got {}",
+        bpm2
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
 }
 
 #[test]

@@ -774,56 +774,466 @@ impl AudioProcessor for DimensionChorus {
 }
 
 // ---------- 8. Stereo Tape Echo ----------
+
+/// Musical tempo-sync note divisions (Line 6 Helix 4-beat / quarter-note tap standard).
+/// Each entry is `(display_label, beats_per_repeat)` where `beats = 4 * note_fraction`,
+/// so `1/4` = 1.0 beat = exact interval between quarter-note taps.
+pub const TAPE_SYNC_DIVISIONS: &[(&str, f32)] = &[
+    ("1/1", 4.0),
+    ("1/2 dotted", 3.0),
+    ("1/2", 2.0),
+    ("1/2 triplet", 4.0 / 3.0),
+    ("1/4 dotted", 1.5),
+    ("1/4", 1.0),
+    ("1/4 triplet", 2.0 / 3.0),
+    ("1/8 dotted", 0.75),
+    ("1/8", 0.5),
+    ("1/8 triplet", 1.0 / 3.0),
+    ("1/16 dotted", 0.375),
+    ("1/16", 0.25),
+    ("1/16 triplet", 1.0 / 6.0),
+    ("1/32 dotted", 0.1875),
+    ("1/32", 0.125),
+    ("1/32 triplet", 1.0 / 12.0),
+    ("1/64 dotted", 0.09375),
+    ("1/64", 0.0625),
+    ("1/64 triplet", 1.0 / 24.0),
+];
+
+const TAPE_SPREAD_MODES: &[&str] = &["Mono", "Wide", "Ping-Pong"];
+const TAPE_FREE_MIN_MS: f32 = 20.0;
+const TAPE_FREE_MAX_MS: f32 = 2000.0;
+const TAPE_MAX_BUF_SECS: f32 = 8.25; // Covers 1/1 whole note down to 30 BPM (8.0 s)
+
 struct TapeEcho {
     sr: f32,
-    params: [f32; 3], // 0: time, 1: feedback, 2: tone
+    /// Parameters:
+    /// 0: Time (20..2000 ms, used when Tempo Sync is Off)
+    /// 1: Feedback (0..95%)
+    /// 2: Tone (0..100%, warm vintage tape low-pass 900 Hz .. 11 kHz)
+    /// 3: Mix (0..100%, unity-dry up to 50%, crossfades to 100% kill-dry wet)
+    /// 4: Wow & Flutter (0..100%, dual-band mechanical tape pitch modulation)
+    /// 5: Tempo Sync (Off / On)
+    /// 6: Sync Note (19 Helix note fractions: 1/1 .. 1/64 triplet; default 1/4)
+    /// 7: Spread (Mono / Wide / Ping-Pong)
+    /// 8: Trails (Off / On — lets echoes ring out naturally when bypassed)
+    params: [f32; 9],
+    tempo_bpm: f32,
+    bypassed: bool,
+    send_gain: f32,
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
     pos: usize,
+    delay_smooth: f32,
+    mix_smooth: f32,
+    // Tape head feedback tone (LP + gentle sub-bass HPF to shed mud on repeats)
     lp_l: f32,
     lp_r: f32,
+    hp_l: f32,
+    hp_r: f32,
+    // Dual-band Wow (slow) & Flutter (fast) LFO phases
+    wow_p1: f32,
+    wow_p2: f32,
+    flut_p1: f32,
+    flut_p2: f32,
 }
 
 impl TapeEcho {
     fn new(sr: f32) -> Self {
-        let len = (sr * 1.5) as usize + 16;
-        Self { sr, params: [0.42, 0.38, 0.55], buf_l: vec![0.0; len], buf_r: vec![0.0; len], pos: 0, lp_l: 0.0, lp_r: 0.0 }
+        let len = (((TAPE_MAX_BUF_SECS * sr) as usize) + 64)
+            .next_power_of_two()
+            .max(1024);
+        let default_sync_idx = 5.0 / (TAPE_SYNC_DIVISIONS.len() - 1) as f32; // 1/4 note
+        let mut s = Self {
+            sr: sr.max(8000.0),
+            params: [
+                0.24,             // ~495 ms free time
+                0.38,             // Feedback
+                0.55,             // Tone
+                0.32,             // Mix (32%)
+                0.22,             // Wow & Flutter (22%)
+                0.0,              // Tempo Sync Off by default (preserves legacy rigs)
+                default_sync_idx, // 1/4 note
+                0.5,              // Wide stereo
+                1.0,              // Trails On by default
+            ],
+            tempo_bpm: 120.0,
+            bypassed: false,
+            send_gain: 1.0,
+            buf_l: vec![0.0; len],
+            buf_r: vec![0.0; len],
+            pos: 0,
+            delay_smooth: 0.0,
+            mix_smooth: 0.32,
+            lp_l: 0.0,
+            lp_r: 0.0,
+            hp_l: 0.0,
+            hp_r: 0.0,
+            wow_p1: 0.0,
+            wow_p2: 1.3,
+            flut_p1: 0.5,
+            flut_p2: 2.1,
+        };
+        s.delay_smooth = s.target_delay_samples();
+        s
+    }
+
+    #[inline]
+    fn sync_idx_from_norm(v: f32) -> usize {
+        let max_idx = TAPE_SYNC_DIVISIONS.len() - 1;
+        (v.clamp(0.0, 1.0) * max_idx as f32).round() as usize
+    }
+
+    #[inline]
+    fn spread_idx_from_norm(v: f32) -> usize {
+        let max_idx = TAPE_SPREAD_MODES.len() - 1;
+        (v.clamp(0.0, 1.0) * max_idx as f32).round() as usize
+    }
+
+    #[inline]
+    fn free_time_ms(&self) -> f32 {
+        TAPE_FREE_MIN_MS + self.params[0].clamp(0.0, 1.0) * (TAPE_FREE_MAX_MS - TAPE_FREE_MIN_MS)
+    }
+
+    #[inline]
+    fn synced_time_ms(&self) -> f32 {
+        let idx = Self::sync_idx_from_norm(self.params[6]);
+        let beats = TAPE_SYNC_DIVISIONS[idx].1;
+        let beat_ms = 60_000.0 / self.tempo_bpm.clamp(30.0, 260.0);
+        (beat_ms * beats).clamp(5.0, TAPE_MAX_BUF_SECS * 1000.0 - 50.0)
+    }
+
+    #[inline]
+    fn active_time_ms(&self) -> f32 {
+        if self.params[5] >= 0.5 {
+            self.synced_time_ms()
+        } else {
+            self.free_time_ms()
+        }
+    }
+
+    #[inline]
+    fn target_delay_samples(&self) -> f32 {
+        let max_del = (self.buf_l.len().saturating_sub(8)) as f32;
+        (self.active_time_ms() * 0.001 * self.sr).clamp(2.0, max_del)
+    }
+
+    #[inline]
+    fn tape_saturate(x: f32) -> f32 {
+        // Gentle warm asymmetric magnetic tape hysteresis curve
+        let driven = x * 1.15;
+        let asym = driven + 0.045 * driven * driven.abs();
+        asym.tanh() * 0.92
     }
 }
 
 impl AudioProcessor for TapeEcho {
     fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
-        let time_ms = 60.0 + self.params[0] * 1140.0;
-        let fb = self.params[1] * 0.88;
-        let coeff = 0.08 + self.params[2] * 0.72;
-        let len = self.buf_l.len();
-        let del_l = (time_ms * 0.001 * self.sr).clamp(1.0, (len - 2) as f32);
-        let del_r = (time_ms * 0.001 * 0.75 * self.sr).clamp(1.0, (len - 2) as f32); // Dotted-eighth stereo offset
+        let target_delay = self.target_delay_samples();
+        let fb = self.params[1].clamp(0.0, 1.0) * 0.95;
+        let tone_hz = 900.0 * (11000.0_f32 / 900.0).powf(self.params[2].clamp(0.0, 1.0));
+        let lp_coeff = (1.0 - (-2.0 * PI * tone_hz / self.sr).exp()).clamp(0.02, 0.95);
+        let hp_coeff = (1.0 - (-2.0 * PI * 105.0 / self.sr).exp()).clamp(0.001, 0.25);
+        let target_mix = self.params[3].clamp(0.0, 1.0);
+        let wf = self.params[4].clamp(0.0, 1.0);
+        let spread = Self::spread_idx_from_norm(self.params[7]);
+        let trails_bypass = self.bypassed && self.params[8] >= 0.5;
+        let send_target = if trails_bypass { 0.0_f32 } else { 1.0_f32 };
+        let send_step = 1.0 / (0.005 * self.sr).max(1.0);
+
+        // Smooth ~45 ms tape-motor slew when changing delay time or tapping tempo
+        let del_slew = 1.0 - (-1.0 / (0.045 * self.sr)).exp();
+        let mix_slew = 0.004_f32;
+        let mask = self.buf_l.len() - 1;
+        let max_del = (self.buf_l.len() - 4) as f32;
+
+        // Dual-band Wow (0.52 Hz + 0.21 Hz) & Flutter (6.1 Hz + 9.7 Hz) phase increments
+        let two_pi = 2.0 * PI;
+        let d_wow1 = two_pi * 0.52 / self.sr;
+        let d_wow2 = two_pi * 0.21 / self.sr;
+        let d_flut1 = two_pi * 6.10 / self.sr;
+        let d_flut2 = two_pi * 9.73 / self.sr;
+
+        let wow_depth_samples = wf * 0.0038 * self.sr; // up to ±3.8 ms slow capstan wow
+        let flut_depth_samples = wf * 0.00028 * self.sr; // up to ±0.28 ms fast tape-guide flutter
 
         for i in 0..in_l.len() {
-            let tap_l = read_linear(&self.buf_l, self.pos, del_l);
-            let tap_r = read_linear(&self.buf_r, self.pos, del_r);
-            self.lp_l += coeff * (tap_l - self.lp_l);
-            self.lp_r += coeff * (tap_r - self.lp_r);
-            self.buf_l[self.pos] = (in_l[i] + self.lp_l * fb).tanh();
-            self.buf_r[self.pos] = (in_r[i] + self.lp_r * fb).tanh();
-            out_l[i] = self.lp_l;
-            out_r[i] = self.lp_r;
-            self.pos = (self.pos + 1) % len;
+            self.delay_smooth += (target_delay - self.delay_smooth) * del_slew;
+            self.mix_smooth += (target_mix - self.mix_smooth) * mix_slew;
+            if self.send_gain < send_target {
+                self.send_gain = (self.send_gain + send_step).min(send_target);
+            } else if self.send_gain > send_target {
+                self.send_gain = (self.send_gain - send_step).max(send_target);
+            }
+
+            // Compute modulated read-head delay (safely bounded for ultra-short 1/64T delays)
+            let (del_l, del_r) = if wf <= 0.0005 {
+                (self.delay_smooth, self.delay_smooth)
+            } else {
+                let max_mod = (self.delay_smooth - 2.0).max(0.0) * 0.35;
+                let w_scale = wow_depth_samples.min(max_mod * 0.85);
+                let f_scale = flut_depth_samples.min(max_mod * 0.15);
+
+                let wow_l = 0.72 * self.wow_p1.sin() + 0.28 * self.wow_p2.sin();
+                let flut_l = 0.65 * self.flut_p1.sin() + 0.35 * self.flut_p2.sin();
+                let mod_l = wow_l * w_scale + flut_l * f_scale;
+
+                let mod_r = if spread == 1 {
+                    // Quadrature L/R tape modulation in Wide mode: wide stereo breath, dead-on beat center
+                    let wow_r = 0.72 * self.wow_p1.cos() + 0.28 * (self.wow_p2 + 1.8).sin();
+                    let flut_r = 0.65 * self.flut_p1.cos() + 0.35 * (self.flut_p2 + 2.1).sin();
+                    wow_r * w_scale + flut_r * f_scale
+                } else {
+                    mod_l
+                };
+
+                (
+                    (self.delay_smooth + mod_l).clamp(2.0, max_del),
+                    (self.delay_smooth + mod_r).clamp(2.0, max_del),
+                )
+            };
+
+            let tap_l = read_cubic_pow2(&self.buf_l, self.pos, del_l);
+            let tap_r = read_cubic_pow2(&self.buf_r, self.pos, del_r);
+
+            // Tape head tone shaping (LP tone + gentle HPF in the tape path)
+            self.lp_l += lp_coeff * (tap_l - self.lp_l);
+            self.lp_r += lp_coeff * (tap_r - self.lp_r);
+            self.hp_l += hp_coeff * (self.lp_l - self.hp_l);
+            self.hp_r += hp_coeff * (self.lp_r - self.hp_r);
+            let wet_l = self.lp_l - self.hp_l;
+            let wet_r = self.lp_r - self.hp_r;
+
+            let xl = in_l[i];
+            let xr = in_r[i];
+            let in_send_l = xl * self.send_gain;
+            let in_send_r = xr * self.send_gain;
+
+            // Record head write with feedback routing per Spread mode
+            let (rec_l, rec_r) = match spread {
+                0 => {
+                    // Mono tape
+                    let mono = 0.5 * (in_send_l + in_send_r);
+                    let w = 0.5 * (wet_l + wet_r);
+                    let s = Self::tape_saturate(mono + w * fb);
+                    (s, s)
+                }
+                2 => {
+                    // Ping-Pong: mono input enters L -> bounces to R on beat 2 -> L on beat 3 ...
+                    let mono = 0.5 * (in_send_l + in_send_r);
+                    (
+                        Self::tape_saturate(mono + wet_r * fb),
+                        Self::tape_saturate(wet_l * fb),
+                    )
+                }
+                _ => {
+                    // Wide Stereo: true stereo delay locked dead-on to the beat
+                    (
+                        Self::tape_saturate(in_send_l + wet_l * fb),
+                        Self::tape_saturate(in_send_r + wet_r * fb),
+                    )
+                }
+            };
+
+            self.buf_l[self.pos] = rec_l;
+            self.buf_r[self.pos] = rec_r;
+            self.pos = (self.pos + 1) & mask;
+
+            // Advance wow & flutter oscillators
+            self.wow_p1 += d_wow1;
+            if self.wow_p1 >= two_pi { self.wow_p1 -= two_pi; }
+            self.wow_p2 += d_wow2;
+            if self.wow_p2 >= two_pi { self.wow_p2 -= two_pi; }
+            self.flut_p1 += d_flut1;
+            if self.flut_p1 >= two_pi { self.flut_p1 -= two_pi; }
+            self.flut_p2 += d_flut2;
+            if self.flut_p2 >= two_pi { self.flut_p2 -= two_pi; }
+
+            // Helix/Strymon mix law: unity dry 0..50%, crossfades to 100% kill-dry wet at 100%.
+            // During Trails bypass, smoothly blend dry back to exact unity (1.0) so dry guitar
+            // always passes cleanly while existing echoes ring out!
+            let active_dry_g = ((1.0 - self.mix_smooth) * 2.0).clamp(0.0, 1.0);
+            let dry_g = active_dry_g * self.send_gain + (1.0 - self.send_gain);
+            let wet_g = (self.mix_smooth * 2.0).clamp(0.0, 1.0);
+            out_l[i] = xl * dry_g + wet_l * wet_g;
+            out_r[i] = xr * dry_g + wet_r * wet_g;
         }
     }
+
     fn set_param(&mut self, index: usize, value: f32) {
-        if index < self.params.len() { self.params[index] = value.clamp(0.0, 1.0); }
+        if index < self.params.len() {
+            self.params[index] = value.clamp(0.0, 1.0);
+        }
     }
-    fn get_param(&self, index: usize) -> f32 { self.params.get(index).copied().unwrap_or(0.0) }
+
+    fn get_param(&self, index: usize) -> f32 {
+        self.params.get(index).copied().unwrap_or(0.0)
+    }
+
+    fn set_tempo(&mut self, bpm: f32) {
+        self.tempo_bpm = bpm.clamp(30.0, 260.0);
+    }
+
+    fn supports_trails(&self) -> bool {
+        self.params[8] >= 0.5
+    }
+
+    fn set_bypassed(&mut self, bypassed: bool) {
+        self.bypassed = bypassed;
+    }
+
     fn parameters(&self) -> Vec<ParameterDescriptor> {
+        let sync_choices: Vec<String> = TAPE_SYNC_DIVISIONS
+            .iter()
+            .map(|(lbl, _)| (*lbl).to_string())
+            .collect();
+        let spread_choices: Vec<String> = TAPE_SPREAD_MODES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let default_sync_norm = 5.0 / (TAPE_SYNC_DIVISIONS.len() - 1) as f32;
         vec![
-            ParameterDescriptor { index: 0, name: "Time".into(), min: 60.0, max: 1200.0, default_value: 0.42, value: self.params[0], unit: "ms".into(), is_toggle: false, ..ParameterDescriptor::default() },
-            ParameterDescriptor { index: 1, name: "Feedback".into(), min: 0.0, max: 88.0, default_value: 0.38, value: self.params[1], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
-            ParameterDescriptor { index: 2, name: "Tone".into(), min: 0.0, max: 100.0, default_value: 0.55, value: self.params[2], unit: "%".into(), is_toggle: false, ..ParameterDescriptor::default() },
+            ParameterDescriptor {
+                index: 0,
+                name: "Time".into(),
+                min: TAPE_FREE_MIN_MS,
+                max: TAPE_FREE_MAX_MS,
+                default_value: 0.24,
+                value: self.params[0],
+                unit: "ms".into(),
+                is_toggle: false,
+                display_value: Some(format!("{:.0} ms", self.free_time_ms())),
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 1,
+                name: "Feedback".into(),
+                min: 0.0,
+                max: 95.0,
+                default_value: 0.38,
+                value: self.params[1],
+                unit: "%".into(),
+                is_toggle: false,
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 2,
+                name: "Tone".into(),
+                min: 0.0,
+                max: 100.0,
+                default_value: 0.55,
+                value: self.params[2],
+                unit: "%".into(),
+                is_toggle: false,
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 3,
+                name: "Mix".into(),
+                min: 0.0,
+                max: 100.0,
+                default_value: 0.32,
+                value: self.params[3],
+                unit: "%".into(),
+                is_toggle: false,
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 4,
+                name: "Wow & Flutter".into(),
+                min: 0.0,
+                max: 100.0,
+                default_value: 0.22,
+                value: self.params[4],
+                unit: "%".into(),
+                is_toggle: false,
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 5,
+                name: "Tempo Sync".into(),
+                min: 0.0,
+                max: 1.0,
+                default_value: 0.0,
+                value: self.params[5],
+                unit: String::new(),
+                is_toggle: true,
+                kind: "toggle".into(),
+                value_strings: vec!["Off".into(), "On".into()],
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 6,
+                name: "Sync Note".into(),
+                min: 0.0,
+                max: (TAPE_SYNC_DIVISIONS.len() - 1) as f32,
+                default_value: default_sync_norm,
+                value: self.params[6],
+                unit: String::new(),
+                is_toggle: false,
+                kind: "choice".into(),
+                value_strings: sync_choices,
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 7,
+                name: "Spread".into(),
+                min: 0.0,
+                max: (TAPE_SPREAD_MODES.len() - 1) as f32,
+                default_value: 0.5,
+                value: self.params[7],
+                unit: String::new(),
+                is_toggle: false,
+                kind: "choice".into(),
+                value_strings: spread_choices,
+                ..ParameterDescriptor::default()
+            },
+            ParameterDescriptor {
+                index: 8,
+                name: "Trails".into(),
+                min: 0.0,
+                max: 1.0,
+                default_value: 1.0,
+                value: self.params[8],
+                unit: String::new(),
+                is_toggle: true,
+                kind: "toggle".into(),
+                value_strings: vec!["Off".into(), "On".into()],
+                ..ParameterDescriptor::default()
+            },
         ]
     }
-    fn reset(&mut self) { self.buf_l.fill(0.0); self.buf_r.fill(0.0); self.lp_l = 0.0; self.lp_r = 0.0; }
+
+    fn format_param_value(&self, index: usize, value: f32) -> Option<String> {
+        let v = value.clamp(0.0, 1.0);
+        match index {
+            0 => Some(format!(
+                "{:.0} ms",
+                TAPE_FREE_MIN_MS + v * (TAPE_FREE_MAX_MS - TAPE_FREE_MIN_MS)
+            )),
+            5 | 8 => Some(if v >= 0.5 { "On".into() } else { "Off".into() }),
+            6 => Some(TAPE_SYNC_DIVISIONS[Self::sync_idx_from_norm(v)].0.to_string()),
+            7 => Some(TAPE_SPREAD_MODES[Self::spread_idx_from_norm(v)].to_string()),
+            _ => None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.pos = 0;
+        self.delay_smooth = self.target_delay_samples();
+        self.mix_smooth = self.params[3].clamp(0.0, 1.0);
+        self.send_gain = if self.bypassed && self.params[8] >= 0.5 { 0.0 } else { 1.0 };
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
+        self.hp_l = 0.0;
+        self.hp_r = 0.0;
+        self.wow_p1 = 0.0;
+        self.wow_p2 = 1.3;
+        self.flut_p1 = 0.5;
+        self.flut_p2 = 2.1;
+    }
 }
 
 // ---------- 9. Studio Plate Reverb (Freeverb-inspired stereo FDN) ----------
@@ -1035,4 +1445,167 @@ fn read_linear(buf: &[f32], write_pos: usize, delay_samples: f32) -> f32 {
     let i0 = (write_pos + len - d_int) % len;
     let i1 = (write_pos + len - d_int - 1) % len;
     buf[i0] * (1.0 - frac) + buf[i1] * frac
+}
+
+#[inline]
+fn read_cubic_pow2(buf: &[f32], write_pos: usize, delay_samples: f32) -> f32 {
+    let mask = buf.len() - 1;
+    let d_clamped = delay_samples.clamp(2.0, (buf.len() - 3) as f32);
+    let d_int = d_clamped as usize;
+    let t = d_clamped - d_int as f32;
+    let ym1 = buf[write_pos.wrapping_sub(d_int - 1) & mask];
+    let y0 = buf[write_pos.wrapping_sub(d_int) & mask];
+    let y1 = buf[write_pos.wrapping_sub(d_int + 1) & mask];
+    let y2 = buf[write_pos.wrapping_sub(d_int + 2) & mask];
+
+    let c0 = y0;
+    let c1 = 0.5 * (y1 - ym1);
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+#[cfg(test)]
+mod tape_echo_tests {
+    use super::*;
+
+    #[test]
+    fn test_tape_echo_helix_divisions_exact_quarter_note_and_subdivisions() {
+        assert_eq!(TAPE_SYNC_DIVISIONS.len(), 19);
+        assert_eq!(TAPE_SYNC_DIVISIONS[0], ("1/1", 4.0));
+        assert_eq!(TAPE_SYNC_DIVISIONS[5], ("1/4", 1.0));
+        assert_eq!(TAPE_SYNC_DIVISIONS[7], ("1/8 dotted", 0.75));
+        assert_eq!(TAPE_SYNC_DIVISIONS[18].0, "1/64 triplet");
+
+        let sr = 48_000.0_f32;
+        let mut echo = TapeEcho::new(sr);
+        echo.set_tempo(120.0); // 1 beat = 500 ms = 24,000 samples
+        echo.set_param(1, 0.45); // Feedback
+        echo.set_param(2, 1.0);  // Bright tone for sharp impulse peak detection
+        echo.set_param(3, 1.0);  // 100% wet (kill-dry) so only repeats appear
+        echo.set_param(4, 0.0);  // 0% wow & flutter for exact sample timing verification
+        echo.set_param(5, 1.0);  // Tempo Sync ON
+        echo.set_param(6, 5.0 / 18.0); // 1/4 note (1.0 beat = 24,000 samples)
+        echo.reset();
+
+        let n = 52_000usize;
+        let mut in_l = vec![0.0_f32; n];
+        let mut in_r = vec![0.0_f32; n];
+        in_l[0] = 0.8;
+        in_r[0] = 0.8;
+        let mut out_l = vec![0.0_f32; n];
+        let mut out_r = vec![0.0_f32; n];
+        echo.process(&in_l, &in_r, &mut out_l, &mut out_r);
+
+        // Locate peak of first repeat (must land right on sample 24,000 ± 4 samples for LP group delay)
+        let (peak1_idx, peak1_val) = out_l[1000..36000]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .map(|(i, &v)| (i + 1000, v.abs()))
+            .unwrap();
+        assert!(peak1_val > 0.2, "Expected clear quarter-note repeat, got {}", peak1_val);
+        assert!(
+            (peak1_idx as isize - 24_000).abs() <= 4,
+            "1/4 note at 120 BPM should hit sample 24,000, got {}",
+            peak1_idx
+        );
+
+        // Second repeat must land on sample 48,000 ± 8
+        let (peak2_idx, peak2_val) = out_l[36000..n]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .map(|(i, &v)| (i + 36000, v.abs()))
+            .unwrap();
+        assert!(peak2_val > 0.05, "Expected second quarter-note repeat");
+        assert!(
+            (peak2_idx as isize - 48_000).abs() <= 8,
+            "Second 1/4 repeat should hit sample 48,000, got {}",
+            peak2_idx
+        );
+
+        // Switch to 1/8 dotted (index 7 -> 0.75 beats = 375 ms = 18,000 samples) at 120 BPM
+        echo.set_param(6, 7.0 / 18.0);
+        echo.reset();
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        echo.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        let (dot_idx, _) = out_l[1000..30000]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .map(|(i, &v)| (i + 1000, v.abs()))
+            .unwrap();
+        assert!(
+            (dot_idx as isize - 18_000).abs() <= 4,
+            "1/8 dotted at 120 BPM should hit sample 18,000, got {}",
+            dot_idx
+        );
+    }
+
+    #[test]
+    fn test_tape_echo_mix_wow_flutter_and_ping_pong() {
+        let sr = 48_000.0_f32;
+        // 1. Mix = 0% is pure dry, Mix = 50% keeps unity dry + 1:1 wet, Mix = 100% is kill-dry
+        let mut echo = TapeEcho::new(sr);
+        echo.set_param(3, 0.0);
+        echo.reset();
+        let inp = vec![0.5_f32; 256];
+        let mut ol = vec![0.0_f32; 256];
+        let mut or = vec![0.0_f32; 256];
+        echo.process(&inp, &inp, &mut ol, &mut or);
+        assert!((ol[10] - 0.5).abs() < 1e-4);
+
+        // 2. Wow & Flutter produces clear modulation vs 0% Wow & Flutter
+        let mut e_clean = TapeEcho::new(sr);
+        let mut e_mod = TapeEcho::new(sr);
+        for e in [&mut e_clean, &mut e_mod] {
+            e.set_tempo(120.0);
+            e.set_param(3, 1.0); // 100% wet
+            e.set_param(5, 1.0); // Sync ON
+            e.set_param(6, 11.0 / 18.0); // 1/16 note (125 ms = 6000 samples)
+        }
+        e_clean.set_param(4, 0.0);
+        e_mod.set_param(4, 0.85);
+        e_clean.reset();
+        e_mod.reset();
+
+        let n = 24_000usize;
+        let tone: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 330.0 * i as f32 / sr).sin())
+            .collect();
+        let mut cl = vec![0.0_f32; n];
+        let mut cr = vec![0.0_f32; n];
+        let mut ml = vec![0.0_f32; n];
+        let mut mr = vec![0.0_f32; n];
+        e_clean.process(&tone, &tone, &mut cl, &mut cr);
+        e_mod.process(&tone, &tone, &mut ml, &mut mr);
+        let diff: f32 = cl.iter().zip(&ml).map(|(a, b)| (a - b) * (a - b)).sum();
+        assert!(diff > 1.0, "Expected Wow & Flutter pitch modulation, diff={}", diff);
+        assert!(ml.iter().all(|v| v.is_finite()) && mr.iter().all(|v| v.is_finite()));
+
+        // 3. Ping-Pong bounces Beat 1 to Left, Beat 2 to Right
+        let mut pp = TapeEcho::new(sr);
+        pp.set_tempo(120.0);
+        pp.set_param(1, 0.65); // Feedback
+        pp.set_param(2, 1.0);  // Bright
+        pp.set_param(3, 1.0);  // Kill-dry
+        pp.set_param(4, 0.0);  // Clean timing
+        pp.set_param(5, 1.0);  // Sync ON
+        pp.set_param(6, 11.0 / 18.0); // 1/16 = 6000 samples
+        pp.set_param(7, 1.0);  // Ping-Pong
+        pp.reset();
+        let mut imp = vec![0.0_f32; 16_000];
+        imp[0] = 0.8;
+        let mut pl = vec![0.0_f32; 16_000];
+        let mut pr = vec![0.0_f32; 16_000];
+        pp.process(&imp, &imp, &mut pl, &mut pr);
+        let l_beat1: f32 = pl[5950..6050].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        let r_beat1: f32 = pr[5950..6050].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        let l_beat2: f32 = pl[11950..12050].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        let r_beat2: f32 = pr[11950..12050].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(l_beat1 > 0.2 && r_beat1 < 0.01, "Beat 1 should hit L only: L={}, R={}", l_beat1, r_beat1);
+        assert!(r_beat2 > 0.1 && l_beat2 < 0.01, "Beat 2 should bounce to R only: L={}, R={}", l_beat2, r_beat2);
+    }
 }

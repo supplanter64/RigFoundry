@@ -10,6 +10,17 @@ let draggingPedal = false;
 const CPU_UI_REFRESH_MS = 500;
 let lastCpuUiUpdateMs = 0;
 let lastPerfLiveText = "Live";
+let perfTapTimes: number[] = [];
+
+function pulsePerfTempoLed(bpm?: number) {
+  const beatMs = `${(60000 / Math.max(30, Math.min(260, bpm || state?.rig.tempo_bpm || 120))).toFixed(1)}ms`;
+  const led = document.getElementById("perfTempoLed");
+  if (!led) return;
+  led.style.setProperty("--beat-ms", beatMs);
+  led.style.animation = "none";
+  void led.offsetWidth;
+  led.style.animation = "";
+}
 const tuner = new TunerOverlay();
 const root = document.getElementById("performApp") as HTMLElement;
 
@@ -104,7 +115,10 @@ function render() {
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn" id="perfAssign">Assign / MIDI</button>
           <button type="button" class="btn ${isGlobalEqOpen() ? "active-pill" : ""}" id="perfEq" title="Global 4-Band Parametric EQ (${s.config.global_eq.enabled ? "On" : "Off"})">EQ</button>
-          <span class="btn" style="cursor:default;font-variant-numeric:tabular-nums">${rig.tempo_bpm.toFixed(1)} BPM</span>
+          <button type="button" class="btn ${s.midi_learn_target?.type === "tap_tempo" ? "warn-pill" : ""}" id="perfTempo" style="display:inline-flex;align-items:center;gap:7px;font-variant-numeric:tabular-nums" title="Tap Tempo (4 taps) · Right-click to MIDI Learn CC">
+            <span class="tempo-led" id="perfTempoLed" style="--beat-ms:${(60000 / Math.max(30, Math.min(260, rig.tempo_bpm || 120))).toFixed(1)}ms" aria-hidden="true"></span>
+            <span>${s.midi_learn_target?.type === "tap_tempo" ? "Tap (MIDI…)" : `${rig.tempo_bpm.toFixed(1)} BPM`}</span>
+          </button>
           <button type="button" class="btn" id="perfTheme">◐</button>
           <button type="button" class="btn ${isLearningTuner ? "warn-pill" : tuner.isOpen() ? "active-pill" : ""}" id="perfTuner" title="Chromatic Tuner (T) · Right-click to MIDI Learn">${isLearningTuner ? "Tuner (MIDI…)" : "Tuner"}</button>
           <span class="conn-pill ${wsConnected ? "" : "off"}" id="perfConn">
@@ -203,6 +217,34 @@ function render() {
   document.getElementById("perfNext")?.addEventListener("click", () => stepPerfRig(1));
   document.getElementById("perfAssign")?.addEventListener("click", () => openAssignModal(s));
   document.getElementById("perfEq")?.addEventListener("click", () => openGlobalEqModal(s));
+  const perfTempoBtn = document.getElementById("perfTempo");
+  perfTempoBtn?.addEventListener("click", () => {
+    if (state?.midi_learn_target?.type === "tap_tempo") {
+      apiPost("/api/midi/learn/cancel", {}).catch(() => {});
+      return;
+    }
+    const now = performance.now();
+    if (perfTapTimes.length > 0 && now - perfTapTimes[perfTapTimes.length - 1] > 2200) perfTapTimes = [];
+    perfTapTimes.push(now);
+    if (perfTapTimes.length > 4) perfTapTimes.shift();
+    if (perfTapTimes.length >= 2) {
+      const span = perfTapTimes[perfTapTimes.length - 1] - perfTapTimes[0];
+      const avg = span / (perfTapTimes.length - 1);
+      const bpm = Math.max(30, Math.min(260, Math.round((60000 / avg) * 10) / 10));
+      pulsePerfTempoLed(bpm);
+      apiPost("/api/rigs/tempo", { bpm }).catch(() => {});
+    } else {
+      pulsePerfTempoLed();
+    }
+  });
+  perfTempoBtn?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (state?.midi_learn_target?.type === "tap_tempo") {
+      apiPost("/api/midi/learn/cancel", {}).catch(() => {});
+      return;
+    }
+    apiPost("/api/midi/learn/start", { target: { type: "tap_tempo" } }).catch(() => {});
+  });
   const perfTunerBtn = document.getElementById("perfTuner");
   perfTunerBtn?.addEventListener("click", () => {
     if (state?.midi_learn_target?.type === "tuner_toggle") {
@@ -323,6 +365,21 @@ connectWs({
   onTelemetry: (t) => {
     updateTelemetry(t);
     updateGlobalEqSpectrum(t.spectrum_db);
+  },
+  onMidi: (m) => {
+    if (!state) return;
+    const isTap = (state.config.midi_bindings || []).some(
+      (b) =>
+        b.target?.type === "tap_tempo" &&
+        b.trigger.kind === m.trigger.kind &&
+        b.trigger.channel === m.trigger.channel &&
+        ((b.trigger.kind === "cc" && m.trigger.kind === "cc" && b.trigger.controller === m.trigger.controller) ||
+          (b.trigger.kind === "note" && m.trigger.kind === "note" && b.trigger.note === m.trigger.note) ||
+          (b.trigger.kind === "program_change" &&
+            m.trigger.kind === "program_change" &&
+            b.trigger.program === m.trigger.program)),
+    );
+    if (isTap) pulsePerfTempoLed();
   },
   onConnectionChange: (c) => {
     wsConnected = c;

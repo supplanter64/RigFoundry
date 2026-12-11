@@ -70,6 +70,14 @@ pub trait AudioProcessor: Send {
     fn ui_controller(&self) -> Option<Arc<dyn PluginUiController>> {
         None
     }
+    /// Optional non-RT tempo notification in BPM (30.0..=260.0) for tempo-synced effects.
+    fn set_tempo(&mut self, _bpm: f32) {}
+    /// Returns true when the processor supports Trails (spillover on bypass) and Trails is currently On.
+    fn supports_trails(&self) -> bool {
+        false
+    }
+    /// Notifies a trails-capable processor whether its host slot is currently bypassed (`true`) or active (`false`).
+    fn set_bypassed(&mut self, _bypassed: bool) {}
     /// Must be called on the OS main thread (macOS AppKit).
     fn open_native_gui(&mut self, _title: &str) -> Result<()> {
         anyhow::bail!("This block does not have a native plugin GUI")
@@ -134,6 +142,7 @@ pub enum DspCommand {
     SetMix(MixConfig),
     SetOutput(OutputConfig),
     SetGlobalEq(GlobalEqConfig),
+    SetTempo(f32),
     SetTunerActive(bool),
     SetTunerMute(bool),
     SwapSlots(usize, usize),
@@ -611,6 +620,7 @@ pub struct DspGraph {
     input_cfg: InputConfig,
     mix_cfg: MixConfig,
     output_cfg: OutputConfig,
+    tempo_bpm: f32,
     global_eq_cfg: GlobalEqConfig,
     global_eq_l: [SmoothedBiquad; 4],
     global_eq_r: [SmoothedBiquad; 4],
@@ -664,6 +674,7 @@ impl DspGraph {
             input_cfg: InputConfig::default(),
             mix_cfg: MixConfig::default(),
             output_cfg: OutputConfig::default(),
+            tempo_bpm: 120.0,
             global_eq_cfg: GlobalEqConfig::default(),
             global_eq_l: [SmoothedBiquad::default(); 4],
             global_eq_r: [SmoothedBiquad::default(); 4],
@@ -728,6 +739,11 @@ impl DspGraph {
             match cmd {
                 DspCommand::SetSlotProcessor { slot, processor, role, lane, enabled, strip, routing_params } => {
                     if let Some(s) = self.slots.get_mut(slot) {
+                        if let Some(ref p) = processor {
+                            if let Some(mut guard) = p.try_lock() {
+                                guard.set_tempo(self.tempo_bpm);
+                            }
+                        }
                         s.processor = processor;
                         s.role = role;
                         s.lane = lane;
@@ -790,6 +806,16 @@ impl DspGraph {
                     self.global_eq_cfg = eq;
                     self.update_global_eq(false);
                 }
+                DspCommand::SetTempo(bpm) => {
+                    self.tempo_bpm = bpm.clamp(30.0, 260.0);
+                    for s in &mut self.slots {
+                        if let Some(ref p) = s.processor {
+                            if let Some(mut guard) = p.try_lock() {
+                                guard.set_tempo(self.tempo_bpm);
+                            }
+                        }
+                    }
+                }
                 DspCommand::SetTunerActive(active) => self.tuner_active = active,
                 DspCommand::SetTunerMute(mute) => self.tuner_mute = mute,
                 DspCommand::SwapSlots(a, b) => {
@@ -835,21 +861,34 @@ impl DspGraph {
             return;
         };
 
-        let target = if s.enabled { 1.0_f32 } else { 0.0_f32 };
-        if target == 0.0 && s.bypass_mix < 1e-4 {
+        // Wait-free try_lock: check whether this processor handles its own Trails spillover on bypass.
+        let mut trails_active = false;
+        let mut processed = false;
+        let target_raw = if s.enabled { 1.0_f32 } else { 0.0_f32 };
+
+        if let Some(mut guard) = proc_arc.try_lock() {
+            trails_active = guard.supports_trails();
+            if trails_active {
+                guard.set_bypassed(!s.enabled);
+                guard.process(&buf_l[..n], &buf_r[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+                processed = true;
+            } else {
+                guard.set_bypassed(false);
+                if target_raw == 0.0 && s.bypass_mix < 1e-4 {
+                    s.bypass_mix = 0.0;
+                    return;
+                }
+                guard.process(&buf_l[..n], &buf_r[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+                processed = true;
+            }
+        } else if target_raw == 0.0 && s.bypass_mix < 1e-4 {
             s.bypass_mix = 0.0;
             return;
         }
 
-        // Wait-free try_lock: never blocks audio callback even if UI thread is saving plugin state or opening GUI.
-        let processed = if let Some(mut guard) = proc_arc.try_lock() {
-            guard.process(&buf_l[..n], &buf_r[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
-            true
-        } else {
-            false
-        };
-
-        // 5 ms smooth ramp step for click-free bypass transitions
+        // When Trails is active, keep bypass_mix at 1.0 so the processor's dry passthrough + decaying
+        // wet tail ring out naturally; otherwise crossfade smoothly over 5 ms to true bypass.
+        let target = if trails_active { 1.0_f32 } else { target_raw };
         let ramp_step = 1.0 / (0.005 * self.sample_rate).max(1.0);
 
         if !processed {
@@ -1729,5 +1768,79 @@ mod tests {
         let m = meters[0];
         assert!((m.in_peak_db - (-20.0)).abs() < 0.5, "expected slot in peak ~ -20 dB, got {}", m.in_peak_db);
         assert!(m.out_peak_db > m.in_peak_db + 4.0, "expected boosted slot out > in, got in={} out={}", m.in_peak_db, m.out_peak_db);
+    }
+
+    #[test]
+    fn test_trails_bypass_spillover_for_delay_and_conv_reverb() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let tel = Arc::new(SharedTelemetry::default());
+        let mut graph = DspGraph::new(48000.0, 256, rx, tel);
+        tx.push(DspCommand::SetInput(InputConfig { gate_enabled: false, ..InputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetOutput(OutputConfig { limiter_enabled: false, ..OutputConfig::default() })).unwrap();
+        tx.push(DspCommand::SetSlotCount(2)).unwrap();
+
+        // Slot 0: Tape Echo (short 25 ms delay, Trails ON)
+        let mut delay = create_builtin("builtin:delay", 48000.0).unwrap();
+        delay.set_param(0, 0.0025); // ~25 ms
+        delay.set_param(1, 0.70);   // Strong feedback
+        delay.set_param(3, 0.50);   // 50% mix
+        delay.set_param(8, 1.0);    // Trails ON
+        delay.reset();
+        let delay_arc = Arc::new(Mutex::new(delay));
+
+        // Slot 1: Space Convolution (Trails ON)
+        let mut rev = create_builtin("builtin:conv_reverb", 48000.0).unwrap();
+        rev.set_param(1, 0.60); // 60% wet
+        rev.set_param(2, 0.0);  // 0 ms pre-delay
+        rev.set_param(14, 1.0); // Trails ON
+        rev.reset();
+        let rev_arc = Arc::new(Mutex::new(rev));
+
+        for (slot, p) in [(0, delay_arc.clone()), (1, rev_arc.clone())] {
+            tx.push(DspCommand::SetSlotProcessor {
+                slot,
+                processor: Some(p),
+                role: SlotRole::Normal,
+                lane: 0,
+                enabled: true,
+                strip: SlotStrip::default(),
+                routing_params: [0.0; 5],
+            }).unwrap();
+        }
+
+        // Feed a short burst while engaged, then bypass BOTH slots and feed silence!
+        let mut burst = vec![0.0_f32; 256];
+        for i in 0..256 {
+            burst[i] = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin();
+        }
+        let silence = vec![0.0_f32; 256];
+        let mut out_l = vec![0.0_f32; 256];
+        let mut out_r = vec![0.0_f32; 256];
+        for _ in 0..4 {
+            graph.process(&burst, &burst, &mut out_l, &mut out_r);
+        }
+
+        // Bypass both with Trails ON -> existing echoes & reverb tail MUST still ring out!
+        tx.push(DspCommand::SetSlotEnabled { slot: 0, enabled: false }).unwrap();
+        tx.push(DspCommand::SetSlotEnabled { slot: 1, enabled: false }).unwrap();
+        let mut trails_peak = 0.0_f32;
+        for _ in 0..20 {
+            graph.process(&silence, &silence, &mut out_l, &mut out_r);
+            trails_peak = trails_peak.max(out_l.iter().map(|v| v.abs()).fold(0.0_f32, f32::max));
+        }
+        assert!(trails_peak > 0.02, "Expected audible Trails spillover after bypass, got {}", trails_peak);
+
+        // Now turn Trails OFF on both while bypassed -> output must drop to hard silence!
+        tx.push(DspCommand::SetSlotParam { slot: 0, param_index: 8, value: 0.0 }).unwrap();
+        tx.push(DspCommand::SetSlotParam { slot: 1, param_index: 14, value: 0.0 }).unwrap();
+        for _ in 0..4 {
+            graph.process(&silence, &silence, &mut out_l, &mut out_r);
+        }
+        let mut hard_cut_peak = 0.0_f32;
+        for _ in 0..4 {
+            graph.process(&silence, &silence, &mut out_l, &mut out_r);
+            hard_cut_peak = hard_cut_peak.max(out_l.iter().map(|v| v.abs()).fold(0.0_f32, f32::max));
+        }
+        assert!(hard_cut_peak < 1e-4, "Expected hard silence when Trails=Off, got {}", hard_cut_peak);
     }
 }

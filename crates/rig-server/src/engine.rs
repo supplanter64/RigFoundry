@@ -270,6 +270,8 @@ pub struct RigEngine {
     main_thread_runner: Mutex<Option<MainThreadRunner>>,
     close_window_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     recent_host_param_writes: Mutex<HashMap<(usize, usize), std::time::Instant>>,
+    midi_tap_times: Mutex<Vec<std::time::Instant>>,
+    midi_tap_last_nonzero: Mutex<Option<std::time::Instant>>,
     di_recording_buf: Mutex<Option<(u32, Vec<f32>, Vec<f32>)>>,
     exp_parked_since: Mutex<[Option<std::time::Instant>; MAX_EXPRESSION_PEDALS]>,
     slot_clipboard: Mutex<Option<SlotBlock>>,
@@ -376,6 +378,8 @@ impl RigEngine {
             main_thread_runner: Mutex::new(None),
             close_window_handler: Mutex::new(None),
             recent_host_param_writes: Mutex::new(HashMap::new()),
+            midi_tap_times: Mutex::new(Vec::with_capacity(4)),
+            midi_tap_last_nonzero: Mutex::new(None),
             di_recording_buf: Mutex::new(None),
             exp_parked_since: Mutex::new([None; MAX_EXPRESSION_PEDALS]),
             slot_clipboard: Mutex::new(None),
@@ -1243,6 +1247,7 @@ impl RigEngine {
                     let routing_params = {
                         let mut proc = shared.lock();
                         let need_state_apply = !exact_state || apply_params_after_state;
+                        proc.set_tempo(rig.tempo_bpm);
                         if need_state_apply {
                             let mut state_restored = false;
                             if let Some(ref state_b64) = block.state_b64 {
@@ -1332,6 +1337,7 @@ impl RigEngine {
         }
 
         // 4. Commit all prepared slots atomically to `slot_processors` and the real-time DSP graph
+        handle.send(DspCommand::SetTempo(rig.tempo_bpm));
         handle.send(DspCommand::SetRouting(rig.routing));
         handle.send(DspCommand::SetSlotCount(rig.slots.len()));
         handle.send(DspCommand::SetInput(rig.input.clone()));
@@ -2096,8 +2102,11 @@ impl RigEngine {
             cfg.recent_plugins.truncate(24);
             let _ = self.storage.save_config(&cfg);
         }
+        let cur_tempo = self.active_rig.lock().tempo_bpm;
         let (params_vec, state_b64) = {
-            let g = shared.lock();
+            let mut g = shared.lock();
+            g.set_tempo(cur_tempo);
+            g.reset();
             let rt = Arc::new(CachedSlotRuntime::from_processor(&**g));
             let pv = rt.params.clone();
             meta.runtime = Some(rt);
@@ -2540,9 +2549,11 @@ impl RigEngine {
             )
         };
 
+        let cur_tempo = self.active_rig.lock().tempo_bpm;
         // Hydrate the new instance with exact file, native state, and parameter values
         {
             let mut g = shared.lock();
+            g.set_tempo(cur_tempo);
             if let Some(ref fp) = orig.file_path {
                 let resolved = self.resolve_slot_file_path(fp);
                 if let Err(e) = g.set_file(&resolved) {
@@ -2818,8 +2829,10 @@ impl RigEngine {
             )
         };
 
+        let cur_tempo = self.active_rig.lock().tempo_bpm;
         {
             let mut g = shared.lock();
+            g.set_tempo(cur_tempo);
             if let Some(ref fp) = copied.file_path {
                 let resolved = self.resolve_slot_file_path(fp);
                 if let Err(e) = g.set_file(&resolved) {
@@ -3918,11 +3931,25 @@ impl RigEngine {
 
     pub fn set_tempo(&self, bpm: f32) {
         let clamped = bpm.clamp(30.0, 260.0);
+        let rounded = (clamped * 10.0).round() / 10.0;
         let mut rig = self.active_rig.lock();
-        rig.tempo_bpm = (clamped * 10.0).round() / 10.0;
+        rig.tempo_bpm = rounded;
         let snap = rig.clone();
         drop(rig);
-        self.record_rig_edit(format!("Tempo {:.1} BPM", clamped), Some("tempo".into()), snap);
+        self.audio.lock().handle.send(DspCommand::SetTempo(rounded));
+        // Also update loaded processors immediately so headless tests & non-running audio graphs stay synced
+        let procs: Vec<SharedProcessor> = self
+            .slot_processors
+            .lock()
+            .iter()
+            .filter_map(|p| p.clone())
+            .collect();
+        for p in procs {
+            if let Some(mut g) = p.try_lock() {
+                g.set_tempo(rounded);
+            }
+        }
+        self.record_rig_edit(format!("Tempo {:.1} BPM", rounded), Some("tempo".into()), snap);
         self.emit_state_changed();
     }
 
@@ -5177,6 +5204,50 @@ impl RigEngine {
                 MidiTarget::SlotParam { slot, param_index, min, max } => {
                     let scaled = min + (max - min) * ev.value;
                     let _ = self.set_slot_param(slot, param_index, scaled);
+                }
+                MidiTarget::TapTempo => {
+                    let now = std::time::Instant::now();
+                    // Handle standard CC press (raw_value > 0, ignoring momentary raw_value == 0 release)
+                    // AND controllers configured to send single-shot CC value 0 on press (no prior >0 within 2.2s).
+                    let accept_tap = if is_pressed {
+                        *self.midi_tap_last_nonzero.lock() = Some(now);
+                        true
+                    } else {
+                        let last_nz = *self.midi_tap_last_nonzero.lock();
+                        match last_nz {
+                            Some(t) if now.duration_since(t).as_secs_f32() <= 2.2 => false,
+                            _ => true,
+                        }
+                    };
+                    if accept_tap {
+                        let new_bpm = {
+                            let mut taps = self.midi_tap_times.lock();
+                            if let Some(last) = taps.last() {
+                                if now.duration_since(*last).as_secs_f32() > 2.2 {
+                                    taps.clear();
+                                }
+                            }
+                            taps.push(now);
+                            // Rolling 4-tap window (Line 6 Helix 4-beat tap tempo standard)
+                            if taps.len() > 4 {
+                                taps.remove(0);
+                            }
+                            if taps.len() >= 2 {
+                                let span = now.duration_since(taps[0]).as_secs_f32();
+                                let avg = span / (taps.len() - 1) as f32;
+                                if avg > 0.15 {
+                                    Some((60.0 / avg).clamp(30.0, 260.0))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(bpm) = new_bpm {
+                            self.set_tempo(bpm);
+                        }
+                    }
                 }
                 MidiTarget::TunerToggle if is_pressed => {
                     let cur = self.tuner_active.load(Ordering::Relaxed);

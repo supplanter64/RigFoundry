@@ -2279,16 +2279,33 @@ export function openAssignModal(initialState: FullStateDto) {
               <button type="button" class="btn" id="pcBindLearnBtn" style="padding:5px 10px;font-size:12px" title="Press a PC/CC/Note on your MIDI controller to learn">Learn MIDI</button>
             </div>
 
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:9px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;margin-bottom:10px">
+              <span class="label-xs">Tap Tempo MIDI CC</span>
+              <select class="select-field" id="tapCcChan" style="padding:4px 6px;font-size:12px" title="MIDI Channel">
+                ${Array.from({ length: 16 }, (_, i) => i + 1)
+                  .map((ch) => `<option value="${ch}">Ch ${ch}</option>`)
+                  .join("")}
+              </select>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted)">
+                <span>CC</span>
+                <input type="number" class="input-field" id="tapCcNum" value="64" min="0" max="127" style="width:62px;padding:4px 6px;font-size:12px;text-align:center" title="MIDI CC number (Line 6 Helix default is CC 64)" />
+              </label>
+              <button type="button" class="btn primary" id="tapCcAddBtn" style="padding:5px 10px;font-size:12px">+ Bind CC</button>
+              <button type="button" class="btn" id="tapCcLearnBtn" style="padding:5px 10px;font-size:12px" title="Step on a MIDI CC footswitch to assign Tap Tempo">Learn MIDI</button>
+            </div>
+
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
               ${(() => {
                 const prevBadge = findBindingBadge("rig_prev");
                 const nextBadge = findBindingBadge("rig_next");
                 const tunerBadge = findBindingBadge("tuner_toggle");
+                const tapBadge = findBindingBadge("tap_tempo");
                 const volBadge = findBindingBadge("output_level");
                 return `
                   <button type="button" class="btn ${prevBadge ? "active-pill" : ""}" data-learn='{"type":"rig_prev"}'>Learn: Prev Rig${prevBadge ? ` (${escapeHtml(prevBadge)})` : ""}</button>
                   <button type="button" class="btn ${nextBadge ? "active-pill" : ""}" data-learn='{"type":"rig_next"}'>Learn: Next Rig${nextBadge ? ` (${escapeHtml(nextBadge)})` : ""}</button>
                   <button type="button" class="btn ${tunerBadge ? "active-pill" : ""}" data-learn='{"type":"tuner_toggle"}'>Learn: Tuner${tunerBadge ? ` (${escapeHtml(tunerBadge)})` : ""}</button>
+                  <button type="button" class="btn ${tapBadge ? "active-pill" : ""}" data-learn='{"type":"tap_tempo"}'>Learn: Tap Tempo${tapBadge ? ` (${escapeHtml(tapBadge)})` : ""}</button>
                   ${switches.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"footswitch","index":${i}}'>Learn: FS ${i + 1}</button>`).join("")}
                   ${pedals.map((_, i) => `<button type="button" class="btn" data-learn='{"type":"expression_pedal","index":${i}}'>Learn: EXP ${i + 1}</button>`).join("")}
                   <button type="button" class="btn ${volBadge ? "active-pill" : ""}" data-learn='{"type":"output_level","min_db":-24,"max_db":6}'>Learn: Master Vol${volBadge ? ` (${escapeHtml(volBadge)})` : ""}</button>
@@ -2577,6 +2594,25 @@ export function openAssignModal(initialState: FullStateDto) {
           await apiPost("/api/midi/learn/start", { target: buildPcTarget() });
           state = await getState();
           showToast("MIDI Learn armed — send Program Change, CC, or Note from your controller…", true);
+          render();
+        });
+
+        body.querySelector("#tapCcAddBtn")?.addEventListener("click", async () => {
+          const channel = Math.max(1, Math.min(16, parseInt(body.querySelector<HTMLSelectElement>("#tapCcChan")?.value || "1", 10) || 1));
+          const controller = Math.max(0, Math.min(127, parseInt(body.querySelector<HTMLInputElement>("#tapCcNum")?.value || "64", 10) || 0));
+          await apiPost("/api/midi/binding/add", {
+            trigger: { kind: "cc", channel, controller },
+            target: { type: "tap_tempo" },
+          });
+          state = await getState();
+          showToast(`Bound Ch ${channel} CC ${controller} → Tap Tempo`, true);
+          render();
+        });
+
+        body.querySelector("#tapCcLearnBtn")?.addEventListener("click", async () => {
+          await apiPost("/api/midi/learn/start", { target: { type: "tap_tempo" } });
+          state = await getState();
+          showToast("MIDI Learn armed — tap a MIDI CC footswitch to assign Tap Tempo…", true);
           render();
         });
 

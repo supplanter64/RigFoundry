@@ -1113,9 +1113,13 @@ pub struct SpaceConvolution {
     /// 11: Shimmer (0..100% octave-up stereo halo blooming through the space)
     /// 12: Mod (0..100% Valhalla-style stereo wet pitch/chorus modulation before & across the space)
     /// 13: Mod Rate (0.10..4.00 Hz exponential LFO rate for wet modulation)
-    params: [f32; 14],
+    /// 14: Trails (Off / On — lets reverb tails ring out naturally when bypassed)
+    params: [f32; 15],
     active_space_idx: usize,
     active_reverse: bool,
+    bypassed: bool,
+    send_gain: f32,
+    trails_silent_samples: usize,
 
     head_fft: Arc<dyn Fft<f32>>,
     tail_fft: Arc<dyn Fft<f32>>,
@@ -1199,9 +1203,13 @@ impl SpaceConvolution {
                 0.0,
                 0.0,   // Mod (0%)
                 0.408, // Mod Rate (~0.45 Hz)
+                1.0,   // Trails (On)
             ],
             active_space_idx: 0,
             active_reverse: false,
+            bypassed: false,
+            send_gain: 1.0,
+            trails_silent_samples: 0,
             head_fft,
             tail_fft,
             conv_l,
@@ -1341,23 +1349,49 @@ impl AudioProcessor for SpaceConvolution {
         let shimmer_mix_gain = shimmer * 0.55;
         let mod_depth = self.params[12].clamp(0.0, 1.0);
         let mod_rate = self.mod_rate_hz();
+        let trails_bypass = self.bypassed && self.params[14] >= 0.5;
+        let send_target = if trails_bypass { 0.0_f32 } else { 1.0_f32 };
+        let send_step = 1.0 / (0.005 * self.sr).max(1.0);
+
+        if !trails_bypass {
+            self.trails_silent_samples = 0;
+        } else if self.send_gain <= 1e-4 {
+            // Once the entire IR tail (+ pre-delay & shimmer margin) has decayed to silence
+            // while bypassed, pass pure dry at 0% FFT CPU until re-engaged.
+            let sleep_horizon = self.ir.samples_l.len() + self.predelay_l.len() + TAIL_BLOCK * 2;
+            if self.trails_silent_samples >= sleep_horizon {
+                let n = in_l.len();
+                out_l[..n].copy_from_slice(&in_l[..n]);
+                out_r[..n].copy_from_slice(&in_r[..n]);
+                return;
+            }
+        }
 
         let pd_len = self.predelay_l.len();
         let target_pd = (self.params[2].clamp(0.0, 1.0) * MAX_PREDELAY_MS * 0.001 * self.sr)
             .min((pd_len - 2) as f32);
 
+        let mut wet_peak = 0.0_f32;
         for i in 0..in_l.len() {
+            if self.send_gain < send_target {
+                self.send_gain = (self.send_gain + send_step).min(send_target);
+            } else if self.send_gain > send_target {
+                self.send_gain = (self.send_gain - send_step).max(send_target);
+            }
+
             let dry_l = in_l[i];
             let dry_r = in_r[i];
+            let send_l = dry_l * self.send_gain;
+            let send_r = dry_r * self.send_gain;
 
             // Pre-delay stereo input feeding the convolver (slew-limited so knob drags never skip samples)
             let pd_delta = (target_pd - self.predelay_smooth).clamp(-0.25, 0.25);
             self.predelay_smooth += pd_delta;
-            self.predelay_l[self.predelay_pos] = dry_l;
-            self.predelay_r[self.predelay_pos] = dry_r;
+            self.predelay_l[self.predelay_pos] = send_l;
+            self.predelay_r[self.predelay_pos] = send_r;
 
             let (conv_in_l, conv_in_r) = if self.predelay_smooth < 0.5 {
-                (dry_l, dry_r)
+                (send_l, send_r)
             } else {
                 let d_int = self.predelay_smooth as usize;
                 let frac = self.predelay_smooth - d_int as f32;
@@ -1420,10 +1454,30 @@ impl AudioProcessor for SpaceConvolution {
             let side = 0.5 * (wl - wr) * width;
             wl = mid + side;
             wr = mid - side;
+            wet_peak = wet_peak.max(wl.abs()).max(wr.abs());
 
-            out_l[i] = (dry_l * dry_gain + wl * wet_gain) * out_trim;
-            out_r[i] = (dry_r * dry_gain + wr * wet_gain) * out_trim;
+            // During Trails bypass, smoothly restore dry guitar to unity (1.0) while the wet tail decays naturally
+            let eff_dry_g = dry_gain * out_trim * self.send_gain + (1.0 - self.send_gain);
+            let eff_wet_g = wet_gain * out_trim;
+            out_l[i] = dry_l * eff_dry_g + wl * eff_wet_g;
+            out_r[i] = dry_r * eff_dry_g + wr * eff_wet_g;
         }
+
+        if trails_bypass && self.send_gain <= 1e-4 {
+            if wet_peak < 1e-5 {
+                self.trails_silent_samples = self.trails_silent_samples.saturating_add(in_l.len());
+            } else {
+                self.trails_silent_samples = 0;
+            }
+        }
+    }
+
+    fn supports_trails(&self) -> bool {
+        self.params[14] >= 0.5
+    }
+
+    fn set_bypassed(&mut self, bypassed: bool) {
+        self.bypassed = bypassed;
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
@@ -1609,6 +1663,19 @@ impl AudioProcessor for SpaceConvolution {
                 display_value: Some(format!("{:.2} Hz", self.mod_rate_hz())),
                 ..ParameterDescriptor::default()
             },
+            ParameterDescriptor {
+                index: 14,
+                name: "Trails".into(),
+                min: 0.0,
+                max: 1.0,
+                default_value: 1.0,
+                value: self.params[14],
+                unit: String::new(),
+                is_toggle: true,
+                kind: "toggle".into(),
+                value_strings: vec!["Off".into(), "On".into()],
+                ..ParameterDescriptor::default()
+            },
         ]
     }
 
@@ -1626,6 +1693,7 @@ impl AudioProcessor for SpaceConvolution {
                 }
             }
             13 => Some(format!("{:.2} Hz", 0.10 * (40.0_f32).powf(v))),
+            14 => Some(if v >= 0.5 { "On".into() } else { "Off".into() }),
             _ => None,
         }
     }
@@ -1678,6 +1746,8 @@ impl AudioProcessor for SpaceConvolution {
         self.shimmer_r.reset();
         self.shimmer_fb_l = 0.0;
         self.shimmer_fb_r = 0.0;
+        self.send_gain = if self.bypassed && self.params[14] >= 0.5 { 0.0 } else { 1.0 };
+        self.trails_silent_samples = 0;
     }
 }
 

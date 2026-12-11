@@ -444,6 +444,98 @@ function renderSpaceEqSvg(
   `;
 }
 
+const TAPE_SYNC_DIVS: ReadonlyArray<readonly [string, number]> = [
+  ["1/1", 4.0],
+  ["1/2 dotted", 3.0],
+  ["1/2", 2.0],
+  ["1/2 triplet", 4 / 3],
+  ["1/4 dotted", 1.5],
+  ["1/4", 1.0],
+  ["1/4 triplet", 2 / 3],
+  ["1/8 dotted", 0.75],
+  ["1/8", 0.5],
+  ["1/8 triplet", 1 / 3],
+  ["1/16 dotted", 0.375],
+  ["1/16", 0.25],
+  ["1/16 triplet", 1 / 6],
+  ["1/32 dotted", 0.1875],
+  ["1/32", 0.125],
+  ["1/32 triplet", 1 / 12],
+  ["1/64 dotted", 0.09375],
+  ["1/64", 0.0625],
+  ["1/64 triplet", 1 / 24],
+];
+
+function pulseTempoLeds(bpm?: number) {
+  const beatMs = `${(60000 / Math.max(30, Math.min(260, bpm || state?.rig.tempo_bpm || 120))).toFixed(1)}ms`;
+  document.querySelectorAll<HTMLElement>(".tempo-led").forEach((led) => {
+    led.style.setProperty("--beat-ms", beatMs);
+    led.style.animation = "none";
+    void led.offsetWidth;
+    led.style.animation = "";
+  });
+}
+
+function triggerTapTempo() {
+  const now = performance.now();
+  if (tapTimes.length > 0 && now - tapTimes[tapTimes.length - 1] > 2200) tapTimes = [];
+  tapTimes.push(now);
+  // Rolling 4-tap window (Line 6 Helix 4-beat tap tempo standard)
+  if (tapTimes.length > 4) tapTimes.shift();
+  if (tapTimes.length >= 2) {
+    const span = tapTimes[tapTimes.length - 1] - tapTimes[0];
+    const avg = span / (tapTimes.length - 1);
+    const bpm = Math.max(30, Math.min(260, Math.round((60000 / avg) * 10) / 10));
+    pulseTempoLeds(bpm);
+    apiPost("/api/rigs/tempo", { bpm });
+  } else {
+    pulseTempoLeds();
+  }
+}
+
+function formatTapeEchoStatus(block: SlotBlock, bpm: number): { synced: boolean; summary: string } {
+  const synced = (block.params?.["5"] ?? 0) >= 0.5;
+  const clampedBpm = Math.max(30, Math.min(260, bpm || 120));
+  if (synced) {
+    const idx = Math.max(
+      0,
+      Math.min(
+        TAPE_SYNC_DIVS.length - 1,
+        Math.round((block.params?.["6"] ?? 5 / (TAPE_SYNC_DIVS.length - 1)) * (TAPE_SYNC_DIVS.length - 1)),
+      ),
+    );
+    const [label, beats] = TAPE_SYNC_DIVS[idx];
+    const ms = (60000 / clampedBpm) * beats;
+    const msStr = ms >= 100 ? `${Math.round(ms)} ms` : `${ms.toFixed(1)} ms`;
+    return { synced: true, summary: `${label} @ ${clampedBpm.toFixed(1)} BPM → ${msStr}` };
+  }
+  const freeMs = 20 + (block.params?.["0"] ?? 0.24) * 1980;
+  return { synced: false, summary: `${Math.round(freeMs)} ms (Rig Tempo: ${clampedBpm.toFixed(1)} BPM)` };
+}
+
+function updateTapeEchoStatusLive(el: HTMLElement, block: SlotBlock, bpm: number) {
+  const info = formatTapeEchoStatus(block, bpm);
+  const pill = el.querySelector<HTMLElement>("#tapeSyncPill");
+  if (pill) {
+    pill.textContent = info.synced ? "Tempo Sync" : "Free Time";
+    pill.style.opacity = info.synced ? "1" : "0.75";
+  }
+  const txt = el.querySelector<HTMLElement>("#tapeSyncReadout");
+  if (txt) txt.textContent = info.summary;
+  const timeWrap = el.querySelector<HTMLElement>("[data-tape-time-ctrl]");
+  if (timeWrap) timeWrap.style.opacity = info.synced ? "0.48" : "1";
+}
+
+function findTapTempoBadge(s: FullStateDto): string | null {
+  const b = (s.config.midi_bindings || []).find((x) => x.target?.type === "tap_tempo");
+  if (!b) return null;
+  const t = b.trigger;
+  if (t.kind === "cc") return `Ch ${t.channel} CC ${t.controller}`;
+  if (t.kind === "note") return `Ch ${t.channel} N${t.note}`;
+  if (t.kind === "program_change") return `Ch ${t.channel} PC ${t.program}`;
+  return "MIDI";
+}
+
 function updateSpaceVisualizerLive(el: HTMLElement, pv: IrPreviewInfo, block: SlotBlock) {
   const pdNorm = block.params?.["2"] ?? 0.06;
   const lenNorm = block.params?.["3"] ?? 1.0;
@@ -1479,11 +1571,16 @@ function render() {
         <button type="button" class="btn ${isLearningTuner ? "warn-pill" : tuner.isOpen() ? "active-pill" : ""}" id="tunerBtn" title="Chromatic Tuner (T) · Right-click to MIDI Learn">${isLearningTuner ? "Tuner (MIDI…)" : "Tuner"}</button>
 
         <div class="pop-wrap">
-          <button type="button" class="tempo-btn" id="tempoBtn" title="Tap tempo / BPM">
-            <span class="label-xs">Tempo</span>
+          ${(() => {
+            const tapBadge = findTapTempoBadge(s);
+            const isLearningTap = s.midi_learn_target?.type === "tap_tempo";
+            const beatMs = (60000 / Math.max(30, Math.min(260, rig.tempo_bpm || 120))).toFixed(1);
+            return `<button type="button" class="tempo-btn ${isLearningTap ? "warn-pill" : ""}" id="tempoBtn" title="${tapBadge ? `Tap tempo / BPM · MIDI: ${escapeHtml(tapBadge)} · Right-click to re-learn MIDI CC` : "Tap tempo / BPM · Right-click to MIDI Learn CC"}">
+            <span class="tempo-led" style="--beat-ms:${beatMs}ms" aria-hidden="true"></span>
+            <span class="label-xs">${isLearningTap ? "MIDI…" : tapBadge ? `Tempo · ${escapeHtml(tapBadge)}` : "Tempo"}</span>
             <strong>${rig.tempo_bpm.toFixed(1)} BPM</strong>
           </button>
-          <div class="popover" id="tempoPop" ${openPop === "tempo" ? "" : "hidden"} style="width:240px">
+          <div class="popover" id="tempoPop" ${openPop === "tempo" ? "" : "hidden"} style="width:252px">
             <div style="display:flex;flex-direction:column;gap:10px">
               <button type="button" class="btn primary" id="tapPad" style="justify-content:center;padding:14px;font-size:15px">TAP TEMPO</button>
               <div style="display:flex;gap:6px">
@@ -1491,8 +1588,10 @@ function render() {
                 <input type="number" class="input-field" id="bpmInput" min="30" max="260" step="0.5" value="${rig.tempo_bpm}" style="flex:1;text-align:center" />
                 <button type="button" class="btn" id="bpmInc">+1</button>
               </div>
+              <button type="button" class="btn ${isLearningTap ? "warn-pill" : tapBadge ? "active-pill" : ""}" id="tempoMidiLearnBtn" style="justify-content:center;font-size:12px" title="Step on a MIDI CC footswitch to bind 4-tap Tap Tempo">${isLearningTap ? "Listening for MIDI CC… (Esc)" : tapBadge ? `MIDI Tap: ${escapeHtml(tapBadge)} (Re-learn)` : "Learn MIDI CC for Tap Tempo"}</button>
             </div>
-          </div>
+          </div>`;
+          })()}
         </div>
 
         <div class="pop-wrap">
@@ -1579,8 +1678,13 @@ function render() {
                 <span class="label-xs">Tempo</span>
                 <div style="display:flex;align-items:center;gap:4px">
                   <button type="button" class="btn" id="bpmDec" style="padding:3px 7px;font-size:12px">−1</button>
-                  <button type="button" class="btn primary" id="tapPad" style="padding:3px 9px;font-size:12px" title="Tap Tempo">${rig.tempo_bpm.toFixed(1)} BPM</button>
+                  <button type="button" class="btn primary" id="tapPad" style="padding:3px 9px;font-size:12px;display:inline-flex;align-items:center;gap:6px" title="Tap Tempo"><span class="tempo-led" style="--beat-ms:${(60000 / Math.max(30, Math.min(260, rig.tempo_bpm || 120))).toFixed(1)}ms" aria-hidden="true"></span>${rig.tempo_bpm.toFixed(1)} BPM</button>
                   <button type="button" class="btn" id="bpmInc" style="padding:3px 7px;font-size:12px">+1</button>
+                  ${(() => {
+                    const tb = findTapTempoBadge(s);
+                    const learning = s.midi_learn_target?.type === "tap_tempo";
+                    return `<button type="button" class="btn ${learning ? "warn-pill" : tb ? "active-pill" : ""}" id="tempoMidiLearnBtn" style="padding:3px 7px;font-size:11px" title="${tb ? `MIDI Tap Tempo: ${escapeHtml(tb)} (click to re-learn)` : "Learn MIDI CC for Tap Tempo"}">${learning ? "…" : "M"}</button>`;
+                  })()}
                 </div>
               </div>
               <div class="app-menu-row">
@@ -2319,6 +2423,7 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
   }
 
   const isConvReverb = block.plugin_uid === "builtin:conv_reverb";
+  const isTapeEcho = block.plugin_uid === "builtin:delay";
   const isFileBlock = block.plugin_uid === "builtin:ir_cab" || block.plugin_uid === "builtin:nam";
   const dispName = slotDisplayName(block);
   const hasCustomName = !!block.custom_name?.trim() && dispName !== block.name;
@@ -2495,6 +2600,28 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     }
 
     ${
+      isTapeEcho
+        ? (() => {
+            const info = formatTapeEchoStatus(block, s.rig.tempo_bpm);
+            const tapBadge = findTapTempoBadge(s);
+            const learningTap = s.midi_learn_target?.type === "tap_tempo";
+            const beatMs = (60000 / Math.max(30, Math.min(260, s.rig.tempo_bpm || 120))).toFixed(1);
+            return `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-bottom:14px;padding:9px 12px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <span class="tempo-led" style="--beat-ms:${beatMs}ms" aria-hidden="true"></span>
+                <span class="pill delay" id="tapeSyncPill" style="opacity:${info.synced ? "1" : "0.75"}">${info.synced ? "Tempo Sync" : "Free Time"}</span>
+                <span id="tapeSyncReadout" style="font-size:13px;font-weight:600;font-variant-numeric:tabular-nums">${escapeHtml(info.summary)}</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button type="button" class="btn primary" id="tapeTapBtn" style="padding:4px 10px;font-size:12px" title="Tap 4 times in rhythm to set quarter-note tempo">Tap Tempo</button>
+                <button type="button" class="btn ${learningTap ? "warn-pill" : tapBadge ? "active-pill" : ""}" id="tapeMidiTapBtn" style="padding:4px 8px;font-size:12px" title="${tapBadge ? `MIDI Tap Tempo bound to ${escapeHtml(tapBadge)} · Click to re-learn` : "MIDI Learn a footswitch CC for 4-tap Tap Tempo"}">${learningTap ? "MIDI…" : tapBadge ? `M Tap (${escapeHtml(tapBadge)})` : "M Tap"}</button>
+              </div>
+            </div>`;
+          })()
+        : ""
+    }
+
+    ${
       isFileBlock
         ? `<div style="display:flex;gap:6px;align-items:center;margin-bottom:14px;padding:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap">
             <span class="label-xs">${block.plugin_uid === "builtin:ir_cab" ? "Impulse Response (.wav)" : "NAM Capture (.nam)"}</span>
@@ -2613,6 +2740,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             if (isConvReverb && rt?.ir_preview && p.index === 7) {
               updateSpaceVisualizerLive(el, rt.ir_preview, block);
             }
+            if (isTapeEcho && p.index === 5) {
+              updateTapeEchoStatusLive(el, block, s.rig.tempo_bpm);
+            }
             sendParamThrottled(slot, p.index, n);
           },
           ...commonTools,
@@ -2629,6 +2759,9 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             block.params[String(p.index)] = n;
             if (isConvReverb && rt?.ir_preview && p.index === 7) {
               updateSpaceVisualizerLive(el, rt.ir_preview, block);
+            }
+            if (isTapeEcho && p.index === 6) {
+              updateTapeEchoStatusLive(el, block, s.rig.tempo_bpm);
             }
             sendParamThrottled(slot, p.index, n);
           },
@@ -2698,10 +2831,17 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
             ) {
               updateSpaceVisualizerLive(el, rt.ir_preview, block);
             }
+            if (isTapeEcho && p.index === 0) {
+              updateTapeEchoStatusLive(el, block, s.rig.tempo_bpm);
+            }
             sendParamThrottled(slot, p.index, n);
           },
           ...commonTools,
         });
+        if (isTapeEcho && p.index === 0) {
+          ctrl.dataset.tapeTimeCtrl = "1";
+          if ((block.params?.["5"] ?? 0) >= 0.5) ctrl.style.opacity = "0.48";
+        }
       }
       ctrl.dataset.paramSlot = String(slot);
       ctrl.dataset.paramIndex = String(p.index);
@@ -2888,6 +3028,16 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
 
   el.querySelector("#mapKnobsBtn")?.addEventListener("click", () => {
     openKnobMapModal(slot, block, allParams, () => refresh(), s.config.plugin_param_overrides?.[block.plugin_uid]);
+  });
+
+  el.querySelector("#tapeTapBtn")?.addEventListener("click", () => {
+    triggerTapTempo();
+  });
+
+  el.querySelector("#tapeMidiTapBtn")?.addEventListener("click", () => {
+    apiPost("/api/midi/learn/start", { target: { type: "tap_tempo" } })
+      .then(() => showToast("MIDI Learn armed — press a MIDI footswitch to assign Tap Tempo (Esc to cancel)…", true))
+      .catch(() => {});
   });
 
   el.querySelector("#clearKnobNamesBtn")?.addEventListener("click", () => {
@@ -3250,18 +3400,20 @@ function wireHeaderEvents(s: FullStateDto) {
       .catch(() => {});
   });
 
-  // Tap Tempo
+  // Tap Tempo & MIDI Learn Tap Tempo
+  document.getElementById("tempoBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    apiPost("/api/midi/learn/start", { target: { type: "tap_tempo" } })
+      .then(() => showToast("MIDI Learn armed — press a MIDI CC switch for Tap Tempo (Esc to cancel)…", true))
+      .catch(() => {});
+  });
+  document.getElementById("tempoMidiLearnBtn")?.addEventListener("click", () => {
+    apiPost("/api/midi/learn/start", { target: { type: "tap_tempo" } })
+      .then(() => showToast("MIDI Learn armed — press a MIDI CC switch for Tap Tempo (Esc to cancel)…", true))
+      .catch(() => {});
+  });
   document.getElementById("tapPad")?.addEventListener("click", () => {
-    const now = performance.now();
-    if (tapTimes.length > 0 && now - tapTimes[tapTimes.length - 1] > 2200) tapTimes = [];
-    tapTimes.push(now);
-    if (tapTimes.length > 6) tapTimes.shift();
-    if (tapTimes.length >= 2) {
-      const span = tapTimes[tapTimes.length - 1] - tapTimes[0];
-      const avg = span / (tapTimes.length - 1);
-      const bpm = Math.round((60000 / avg) * 10) / 10;
-      apiPost("/api/rigs/tempo", { bpm });
-    }
+    triggerTapTempo();
   });
   document.getElementById("bpmDec")?.addEventListener("click", () => apiPost("/api/rigs/tempo", { bpm: s.rig.tempo_bpm - 1 }));
   document.getElementById("bpmInc")?.addEventListener("click", () => apiPost("/api/rigs/tempo", { bpm: s.rig.tempo_bpm + 1 }));
@@ -3605,6 +3757,21 @@ connectWs({
   onTelemetry: (t) => {
     updateTelemetryDom(t);
     updateGlobalEqSpectrum(t.spectrum_db);
+  },
+  onMidi: (m) => {
+    if (!state) return;
+    const isTap = (state.config.midi_bindings || []).some(
+      (b) =>
+        b.target?.type === "tap_tempo" &&
+        b.trigger.kind === m.trigger.kind &&
+        b.trigger.channel === m.trigger.channel &&
+        ((b.trigger.kind === "cc" && m.trigger.kind === "cc" && b.trigger.controller === m.trigger.controller) ||
+          (b.trigger.kind === "note" && m.trigger.kind === "note" && b.trigger.note === m.trigger.note) ||
+          (b.trigger.kind === "program_change" &&
+            m.trigger.kind === "program_change" &&
+            b.trigger.program === m.trigger.program)),
+    );
+    if (isTap) pulseTempoLeds();
   },
   onConnectionChange: (c) => {
     wsConnected = c;
