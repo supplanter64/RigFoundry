@@ -1389,8 +1389,7 @@ fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16
     engine.set_footswitches_and_pedals(bank16, None);
     assert_eq!(engine.full_state().rig.footswitches.len(), 16);
 
-    // Triggering CC 30 toggles slot 2 bypass live!
-    let before_en = engine.full_state().rig.slots[2].as_ref().unwrap().enabled;
+    // MIDI CC for stomp footswitches maps CC == 0 -> OFF and CC > 0 -> ON directly!
     engine.start_midi_learn(rig_core::MidiTarget::QuickSlotFootswitch { slot: 2 });
     engine.handle_midi_event(rig_audio::MidiEventMsg {
         trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
@@ -1398,14 +1397,50 @@ fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16
         value: 1.0,
         description: "Ch1 CC30".into(),
     });
+    // CC 30 = 0 -> slot 2 OFF (bypassed)
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
+        raw_value: 0,
+        value: 0.0,
+        description: "Ch1 CC30 (0)".into(),
+    });
+    assert!(!engine.full_state().rig.slots[2].as_ref().unwrap().enabled);
+    // Repeated CC 30 = 0 stays OFF
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
+        raw_value: 0,
+        value: 0.0,
+        description: "Ch1 CC30 (0)".into(),
+    });
+    assert!(!engine.full_state().rig.slots[2].as_ref().unwrap().enabled);
+    // CC 30 > 0 -> slot 2 ON (enabled)
     engine.handle_midi_event(rig_audio::MidiEventMsg {
         trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 30 },
         raw_value: 127,
         value: 1.0,
-        description: "Ch1 CC30".into(),
+        description: "Ch1 CC30 (127)".into(),
     });
-    let after_en = engine.full_state().rig.slots[2].as_ref().unwrap().enabled;
-    assert_ne!(before_en, after_en);
+    assert!(engine.full_state().rig.slots[2].as_ref().unwrap().enabled);
+
+    // Direct SlotBypass MIDI CC also maps CC == 0 -> OFF and CC > 0 -> ON
+    engine.add_midi_binding(
+        rig_core::MidiTrigger::Cc { channel: 1, controller: 31 },
+        rig_core::MidiTarget::SlotBypass { slot: 1 },
+    );
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 31 },
+        raw_value: 0,
+        value: 0.0,
+        description: "Ch1 CC31 (0)".into(),
+    });
+    assert!(!engine.full_state().rig.slots[1].as_ref().unwrap().enabled);
+    engine.handle_midi_event(rig_audio::MidiEventMsg {
+        trigger: rig_core::MidiTrigger::Cc { channel: 1, controller: 31 },
+        raw_value: 64,
+        value: 64.0 / 127.0,
+        description: "Ch1 CC31 (64)".into(),
+    });
+    assert!(engine.full_state().rig.slots[1].as_ref().unwrap().enabled);
 
     // 5. Verify MIDI Learn & Toggle for Tuner updates tuner_active cleanly (show -> hide)
     assert!(!engine.full_state().tuner_active);

@@ -3162,9 +3162,11 @@ impl RigEngine {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
         }
-        self.audio.lock().handle.send(DspCommand::SetSlotEnabled { slot, enabled });
         let mut rig = self.active_rig.lock();
         let name = if let Some(b) = rig.slots[slot].as_mut() {
+            if b.enabled == enabled {
+                return Ok(());
+            }
             b.enabled = enabled;
             b.name.clone()
         } else {
@@ -3172,6 +3174,7 @@ impl RigEngine {
         };
         let snap = rig.clone();
         drop(rig);
+        self.audio.lock().handle.send(DspCommand::SetSlotEnabled { slot, enabled });
 
         self.record_rig_edit(
             format!("{} {}", if enabled { "Enable" } else { "Bypass" }, name),
@@ -5184,22 +5187,41 @@ impl RigEngine {
                     };
                     self.emit_toast(format!("MIDI Setlist → {}", sl_name), true);
                 }
-                MidiTarget::Footswitch { index } if is_pressed => {
-                    self.trigger_footswitch(index);
+                MidiTarget::Footswitch { index } => {
+                    if matches!(ev.trigger, MidiTrigger::Cc { .. }) {
+                        // For MIDI CC stomp switches, CC > 0 sets plugin ON and CC == 0 sets plugin OFF
+                        // so hardware toggle controllers stay 100% LED-synced with the plugin state.
+                        let fs_opt = self.active_rig.lock().footswitches.get(index).cloned();
+                        if let Some(fs) = fs_opt {
+                            if fs.mode == "stomp" {
+                                if let Some(slot) = fs.target_slot {
+                                    let _ = self.set_slot_enabled(slot, ev.raw_value > 0);
+                                }
+                            } else if is_pressed {
+                                self.trigger_footswitch(index);
+                            }
+                        }
+                    } else if is_pressed {
+                        self.trigger_footswitch(index);
+                    }
                 }
                 MidiTarget::ExpressionPedal { index } => {
                     self.apply_expression_pedal(index, ev.value, false);
                 }
-                MidiTarget::SlotBypass { slot } if is_pressed => {
-                    let cur = self
-                        .active_rig
-                        .lock()
-                        .slots
-                        .get(slot)
-                        .and_then(|s| s.as_ref())
-                        .map(|bl| bl.enabled)
-                        .unwrap_or(false);
-                    let _ = self.set_slot_enabled(slot, !cur);
+                MidiTarget::SlotBypass { slot } => {
+                    if matches!(ev.trigger, MidiTrigger::Cc { .. }) {
+                        let _ = self.set_slot_enabled(slot, ev.raw_value > 0);
+                    } else if is_pressed {
+                        let cur = self
+                            .active_rig
+                            .lock()
+                            .slots
+                            .get(slot)
+                            .and_then(|s| s.as_ref())
+                            .map(|bl| bl.enabled)
+                            .unwrap_or(false);
+                        let _ = self.set_slot_enabled(slot, !cur);
+                    }
                 }
                 MidiTarget::SlotParam { slot, param_index, min, max } => {
                     let scaled = min + (max - min) * ev.value;
