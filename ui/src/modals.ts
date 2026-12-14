@@ -2288,7 +2288,7 @@ export function openAssignModal(initialState: FullStateDto) {
               </select>
               <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted)">
                 <span>CC</span>
-                <input type="number" class="input-field" id="tapCcNum" value="64" min="0" max="127" style="width:62px;padding:4px 6px;font-size:12px;text-align:center" title="MIDI CC number (Line 6 Helix default is CC 64)" />
+                <input type="number" class="input-field" id="tapCcNum" value="64" min="0" max="127" style="width:62px;padding:4px 6px;font-size:12px;text-align:center" title="MIDI CC number (standard tap tempo default is CC 64)" />
               </label>
               <button type="button" class="btn primary" id="tapCcAddBtn" style="padding:5px 10px;font-size:12px">+ Bind CC</button>
               <button type="button" class="btn" id="tapCcLearnBtn" style="padding:5px 10px;font-size:12px" title="Step on a MIDI CC footswitch to assign Tap Tempo">Learn MIDI</button>
@@ -3305,7 +3305,7 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
   );
 }
 
-// ---- 6. 3-Column Setlist Manager Modal (HeadRush Control style) ----
+// ---- 6. 3-Column Setlist Manager Modal ----
 export function openSetlistManagerModal(initialState: FullStateDto) {
   let setlists = JSON.parse(JSON.stringify(initialState.setlists)) as FullStateDto["setlists"];
   const rigs = initialState.rigs;

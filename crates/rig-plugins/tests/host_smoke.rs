@@ -96,8 +96,7 @@ fn test_host_real_vst3_plugin() {
     let external = scan_in_process();
     let vst3 = external
         .iter()
-        .find(|p| p.format == PluginFormat::Vst3 && (p.name.contains("Deelay") || p.name.contains("BYOD") || p.name.contains("MDelay") || p.name.contains("MCompressor")))
-        .or_else(|| external.iter().find(|p| p.format == PluginFormat::Vst3 && !p.is_instrument))
+        .find(|p| p.format == PluginFormat::Vst3 && !p.is_instrument)
         .expect("Expected at least one VST3 effect");
     println!("Testing VST3: {} ({})", vst3.name, vst3.path);
 
@@ -124,16 +123,11 @@ fn test_reverb_plugins_smooth_streaming() {
         .load_plugin_catalog();
     let host = PluginHost::new(catalog.clone());
 
-    let targets = [
-        "ValhallaSupermassive",
-        "AUReverb2",
-        "AUMatrixReverb",
-        "MCharmVerb",
-        "UADx Pure Plate Reverb",
-    ];
-
-    for name_sub in targets {
-        for desc in catalog.iter().filter(|p| p.name.contains(name_sub)) {
+    for desc in catalog
+        .iter()
+        .filter(|p| p.category == rig_core::PluginCategory::Reverb)
+        .take(5)
+    {
             for &bs in &[32usize, 128usize] {
                 match host.load_processor(&desc.uid, 48000.0, bs) {
                     Ok((_, mut proc)) => {
@@ -191,5 +185,4 @@ fn test_reverb_plugins_smooth_streaming() {
                 }
             }
         }
-    }
 }

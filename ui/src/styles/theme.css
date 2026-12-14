@@ -781,7 +781,7 @@ main.editor-main { padding: 18px 20px 28px; display: grid; gap: 18px; max-width:
   font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
-/* Space Designer–inspired Convolution Reverb IR Waveform & Envelope Visualizer */
+/* Convolution Reverb IR Waveform & Envelope Visualizer */
 .space-ir-card {
   margin-bottom: 14px; padding: 12px 14px;
   background: linear-gradient(180deg, rgba(16,22,28,.85), rgba(12,15,20,.92));

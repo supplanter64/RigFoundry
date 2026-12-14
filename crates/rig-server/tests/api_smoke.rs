@@ -510,7 +510,7 @@ fn profile_real_rig_switching() {
         }
     }
 
-    // Pass 3: Simulate fresh startup on a lightweight rig -> background pre-warm -> first jump to Helix rig!
+    // Pass 3: Simulate fresh startup on a lightweight rig -> background pre-warm -> first jump to multi-plugin rig!
     let tmp2 = std::env::temp_dir().join(format!("rigfoundry-prof-prewarm-{}", Uuid::new_v4()));
     let storage2 = Storage::new(tmp2.clone()).unwrap();
     storage2.save_plugin_catalog(&cached).unwrap();
@@ -1217,12 +1217,12 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
     // Create a rig on device A containing a macOS-only AU plugin (with macOS "Vendor: Name" prefix!)
     let mut rig = eng_a.create_new_rig("Mac AU Rig".to_string()).unwrap();
     let mut au_block = rig_core::SlotBlock {
-        plugin_uid: "au:ValhallaSupermassive".into(),
-        name: "Valhalla DSP, LLC: ValhallaSupermassive".into(),
+        plugin_uid: "au:CosmicVerb".into(),
+        name: "Acme Audio, LLC: CosmicVerb".into(),
         custom_name: None,
         custom_category: None,
         custom_color: None,
-        manufacturer: "Valhalla DSP".into(),
+        manufacturer: "Acme Audio".into(),
         format: rig_core::PluginFormat::Au,
         category: rig_core::PluginCategory::Reverb,
         enabled: true,
@@ -1240,17 +1240,17 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
     rig.slots[0] = Some(au_block);
     eng_a.storage.save_rig(&mut rig).unwrap();
 
-    // Without rules, device B reports the rig as "partial" with ValhallaSupermassive missing
+    // Without rules, device B reports the rig as "partial" with CosmicVerb missing
     let manifest_a = eng_a.build_sync_manifest();
     let p_before = eng_b.preview_sync_manifest(&manifest_a);
     let r_before = p_before.rigs.iter().find(|r| r.id == rig.id).unwrap();
     assert_eq!(r_before.compatibility, "partial");
     assert_eq!(r_before.plugin_checks[0].status, "missing");
 
-    // Save a substitution rule on device B: ValhallaSupermassive -> builtin:reverb (Studio Plate)
+    // Save a substitution rule on device B: CosmicVerb -> builtin:reverb (Studio Plate)
     let saved = eng_b
         .set_sync_substitutions(vec![rig_core::PluginSubstitutionRule {
-            source_name: "ValhallaSupermassive".into(),
+            source_name: "CosmicVerb".into(),
             source_format: None,
             target_uid: "builtin:reverb".into(),
             target_name: String::new(),
@@ -1640,7 +1640,7 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
     let storage = Storage::new(dir.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
-    engine.create_new_rig("Space Designer Rig".into()).unwrap();
+    engine.create_new_rig("Space Convolution Rig".into()).unwrap();
     engine.load_plugin_into_slot(0, "builtin:conv_reverb", Some(0)).unwrap();
 
     let st = engine.full_state();
@@ -1828,14 +1828,13 @@ fn test_midi_cc_tap_tempo_four_taps_and_single_shot_zero() {
 }
 
 #[test]
-#[ignore = "Inspects parameter metadata on real ValhallaSupermassive & Helix Native plugins"]
+#[ignore = "Inspects parameter metadata on installed host AU/VST3 plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();
     let cached = real_storage.load_plugin_catalog();
     let host = rig_plugins::PluginHost::new(cached.clone());
 
-    for needle in ["ValhallaSupermassive", "Helix", "AUDelay", "MCharmVerb"] {
-        for desc in cached.iter().filter(|p| p.name.contains(needle)).take(2) {
+    for desc in cached.iter().filter(|p| p.format != rig_core::PluginFormat::Builtin).take(4) {
             println!("\n=== {} [{}] ===", desc.name, desc.format.label());
             match host.load_processor(&desc.uid, 48000.0, 128) {
                 Ok((_, proc)) => {
@@ -1857,5 +1856,4 @@ fn inspect_real_plugin_param_types() {
                 Err(e) => println!("  Load failed: {}", e),
             }
         }
-    }
 }

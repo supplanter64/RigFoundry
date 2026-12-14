@@ -241,8 +241,8 @@ fn platform_name() -> String {
 }
 
 fn normalize_plugin_key(name: &str) -> String {
-    // macOS AudioUnits format names as "Manufacturer: PluginName" (e.g. "Valhalla DSP, LLC: ValhallaSupermassive"
-    // or "Line 6: Helix Native"), whereas VST3/LV2 use bare "PluginName". Strip the vendor prefix so
+    // macOS AudioUnits format names as "Manufacturer: PluginName" (e.g. "Acme Audio: CosmicVerb"),
+    // whereas VST3/LV2 use bare "PluginName". Strip the vendor prefix so cross-platform matching works.
     // AU <-> VST3 <-> LV2 auto-mapping and substitution rules match cleanly across platforms!
     let bare = name
         .split_once(": ")

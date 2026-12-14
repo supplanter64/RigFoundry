@@ -28,7 +28,7 @@ impl PluginFormat {
     }
 }
 
-/// Visual and functional gear category (mirrors HeadRush Control categories & colors).
+/// Visual and functional gear category & color role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginCategory {
@@ -51,15 +51,15 @@ impl PluginCategory {
         let s = format!("{} {}", name, manufacturer).to_lowercase();
         if s.contains("reverb") || s.contains("verb") || s.contains("hall") || s.contains("plate") || s.contains("spring") {
             Self::Reverb
-        } else if s.contains("delay") || s.contains("echo") || s.contains("tape") || s.contains("deelay") {
+        } else if s.contains("delay") || s.contains("echo") || s.contains("tape") {
             Self::Delay
         } else if s.contains("chorus") || s.contains("flang") || s.contains("phas") || s.contains("trem") || s.contains("vibr") || s.contains("rotary") || s.contains("ringmod") || s.contains("ring mod") || s.contains("autopan") {
             Self::Modulation
-        } else if s.contains("cab") || s.contains("ir ") || s.contains("convolution") || s.contains("convology") || s.contains("impulse") {
+        } else if s.contains("cab") || s.contains("ir ") || s.contains("convolution") || s.contains("impulse") {
             Self::Cab
         } else if s.contains("comp") || s.contains("gate") || s.contains("limit") || s.contains("agc") || s.contains("ratio") || s.contains("dynamic") {
             Self::Dynamics
-        } else if s.contains("amp") || s.contains("helix") || s.contains("amplitube") || s.contains("emissary") || s.contains("neural") || s.contains("head") || s.contains("combo") || s.contains("byod") || s.contains("woodrow") || s.contains("dream") || s.contains("ruby") || s.contains("lion") {
+        } else if s.contains("amp") || s.contains("neural") || s.contains("head") || s.contains("combo") || s.contains("preamp") {
             Self::Amp
         } else if s.contains("drive") || s.contains("dist") || s.contains("fuzz") || s.contains("overdrive") || s.contains("saturat") || s.contains("wavefold") || s.contains("waveshap") || s.contains("bit") || s.contains("boost") {
             Self::Distortion
@@ -148,7 +148,7 @@ pub struct PluginPresetInfo {
     pub preset_number: i32,
 }
 
-/// Compact stereo waveform & metadata preview for convolution IR blocks (Space Designer–style UI).
+/// Compact stereo waveform & metadata preview for convolution IR blocks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrPreviewInfo {
     pub source_name: String,
@@ -926,7 +926,7 @@ impl Default for UiProfilesConfig {
 
 /// Persistent application settings (`config.json`).
 /// User-defined plugin substitution rule applied during cross-platform rig sync
-/// (e.g. mapping a macOS-only AU/VST3 plugin like "Helix Native" or "ValhallaSupermassive"
+/// (e.g. mapping a macOS-only AU plugin to a Linux VST3, LV2, or built-in DSP block)
 /// to an installed Linux VST3, LV2, or built-in block).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginSubstitutionRule {
@@ -1148,10 +1148,10 @@ mod tests {
 
     #[test]
     fn test_category_inference() {
-        assert_eq!(PluginCategory::infer("Helix Native", "Line 6"), PluginCategory::Amp);
-        assert_eq!(PluginCategory::infer("Deelay", "Sixth Sample"), PluginCategory::Delay);
-        assert_eq!(PluginCategory::infer("ConvologyXT", "Impulse Record"), PluginCategory::Cab);
-        assert_eq!(PluginCategory::infer("MCharmVerb", "MeldaProduction"), PluginCategory::Reverb);
+        assert_eq!(PluginCategory::infer("Classic Tube Amp", "Acme Audio"), PluginCategory::Amp);
+        assert_eq!(PluginCategory::infer("Stereo Tape Delay", "Acme Audio"), PluginCategory::Delay);
+        assert_eq!(PluginCategory::infer("Impulse Cab Loader", "Acme Audio"), PluginCategory::Cab);
+        assert_eq!(PluginCategory::infer("Lush Hall Reverb", "Acme Audio"), PluginCategory::Reverb);
         assert_eq!(PluginCategory::infer("MCompressor", "MeldaProduction"), PluginCategory::Dynamics);
     }
 

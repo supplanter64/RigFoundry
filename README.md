@@ -11,7 +11,7 @@ A standalone **macOS & Linux** guitar multi-effects rig host built with a **Rust
   - **13 Built-In Rust DSP Blocks**:
     - **Tube Amp / NAM** (`.nam` neural amp/pedal capture player)
     - **IR Cab Loader** (partitioned FFT `.wav` speaker cabinet IR loader)
-    - **Space Convolution Reverb** (2-stage amortized partitioned stereo FFT convolver with `.wav`, `.aif`/`.aiff`, and Apple `.SDIR` loading, 7 built-in spaces including *Another World*, +1 octave **Shimmer**, Valhalla-inspired stereo wet **Mod & Mod Rate**, Low/High Cut & Shelf EQ with live IR/EQ visualizers, and **Trails** spillover on bypass)
+    - **Space Convolution Reverb** (2-stage amortized partitioned stereo FFT convolver with `.wav`, `.aif`/`.aiff`, and `.sdir` loading, 7 built-in spaces including *Another World*, +1 octave **Shimmer**, stereo wet **Mod & Mod Rate**, Low/High Cut & Shelf EQ with live IR/EQ visualizers, and **Trails** spillover on bypass)
     - **Tape Echo** (unity-dry Mix taper, dual-band **Wow & Flutter** with 4-point cubic Hermite interpolation, warm tape saturation, Mono/Wide/Ping-Pong spread, **Trails** spillover, and **Tempo Sync** across 19 musical note fractions `1/1` through `1/64 triplet`)
     - **Signal Splitter**, **Signal Mixer**, **Optical Comp**, **Tube Screamer**, **Clean Boost**, **Tone Shaper EQ**, **Dimension Chorus**, **Studio Plate Reverb**, and **Volume Pedal**
   - Built-in **Chromatic YIN Tuner** and **Consolidated Local Capture Library** (`<data_dir>/{nam,irs,reverbs}`).
@@ -157,4 +157,4 @@ RigFoundry/
 - RigFoundry's original source code is licensed under the **MIT License** — see [LICENSE](LICENSE).
 - **VST3 Hosting (`vendor/rack`)**: Built on `rack` (MIT / Apache-2.0). When built on desktop platforms with VST3 support enabled, `vendor/rack/build.rs` fetches the **Steinberg VST3 SDK** at build time, which is dual-licensed by Steinberg under **GPLv3** or the **Proprietary Steinberg VST3 License**. If you redistribute pre-compiled binaries built with VST3 support, you must comply with one of those two Steinberg license options.
 - **LV2 Hosting**: Dynamically loads `liblilv-0` (ISC License) at runtime if present on the host system.
-- **Third-Party Trademarks**: All third-party product, format, and brand names mentioned in documentation (such as Audio Units, VST3, LV2, Neural Amp Modeler, Apple Space Designer, Line 6 Helix, Valhalla, HeadRush, etc.) are trademarks of their respective owners and are used solely for compatibility or descriptive reference; no affiliation or endorsement is implied.
+- **Third-Party Trademarks**: Audio plugin format and platform names referenced for technical compatibility (such as Audio Units, VST3, LV2, and Neural Amp Modeler) belong to their respective owners; no affiliation or endorsement is implied.

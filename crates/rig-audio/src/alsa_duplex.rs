@@ -474,7 +474,7 @@ impl SampleBuf {
     }
 }
 
-/// Starts a PiPedal-style single-thread synchronous Direct-ALSA full-duplex engine on `out_pcm`
+/// Starts a single-thread synchronous Direct-ALSA full-duplex engine on `out_pcm`
 /// (and optional `in_pcm`), bypassing PipeWire and eliminating inter-thread ring-buffer jitter.
 pub fn start_alsa_duplex(
     cfg: AudioStreamConfig,

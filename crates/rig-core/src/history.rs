@@ -23,7 +23,7 @@ struct Snapshot {
     rig: Rig,
 }
 
-/// 50-step coalescing Undo/Redo + A/B Compare engine (inspired by HeadRush Control).
+/// 50-step coalescing Undo/Redo + A/B Compare engine.
 #[derive(Debug, Clone)]
 pub struct RigHistory {
     original: Rig,

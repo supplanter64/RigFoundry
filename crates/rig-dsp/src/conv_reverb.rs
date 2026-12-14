@@ -1,15 +1,15 @@
-//! Space Designer–inspired Stereo Partitioned Convolution Reverb (`builtin:conv_reverb`).
+//! Stereo Partitioned Convolution Reverb (`builtin:conv_reverb`).
 //!
 //! Features:
 //! - 2-stage amortized non-uniform partitioned FFT convolution (128-sample head + 2048-sample
 //!   amortized tail) for flat real-time CPU with zero xrun spikes even on 32-sample buffers.
-//! - Native `.wav`, `.aif`/`.aiff`, and Apple Space Designer `.SDIR` (AIFF / AIFC `in24`/`NONE`)
+//! - Native `.wav`, `.aif`/`.aiff`, and `.sdir` (AIFF / AIFC `in24`/`NONE`)
 //!   impulse response loading with automatic sample-rate resampling.
 //! - 7 built-in deterministic studio & cosmic spaces (Large Hall, Studio Room, Vintage Plate,
 //!   Combo Spring, Cathedral, Ambient Chamber, Another World) so it sounds lush with zero external files.
 //! - Zero-allocation real-time Length/Decay envelope shaping, Pre-Delay, Low/High Cut & Shelves,
-//!   Shimmer, Valhalla-style pre/post wet Modulation (Mod Depth & Mod Rate), Stereo Width, Reverse IR,
-//!   and Dry/Wet Mix, plus a 128-point stereo IR waveform preview.
+//!   Shimmer, stereo pre/post wet Modulation (Mod Depth & Mod Rate), Stereo Width, Reverse IR,
+//!   Trails spillover, and Dry/Wet Mix, plus a 128-point stereo IR waveform preview.
 
 use crate::biquad::{BiquadMode, SmoothedBiquad};
 use crate::graph::AudioProcessor;
@@ -491,7 +491,7 @@ fn decode_ieee_extended_80(bytes: &[u8]) -> f64 {
     sign * val
 }
 
-/// Pure-Rust AIFF / AIFC / Apple Space Designer `.SDIR` PCM loader.
+/// Pure-Rust AIFF / AIFC / `.sdir` PCM loader.
 fn load_aiff_or_sdir(path: &Path) -> Result<(u32, u16, Vec<f32>, Vec<f32>)> {
     let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     if data.len() < 12 || &data[0..4] != b"FORM" {
@@ -578,7 +578,7 @@ fn load_aiff_or_sdir(path: &Path) -> Result<(u32, u16, Vec<f32>, Vec<f32>)> {
             (2, false, false) => i16::from_be_bytes([s[0], s[1]]) as f32 / 32768.0,
             (2, false, true) => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
             (3, false, false) => {
-                // Big-endian signed 24-bit PCM (standard AIFF & Apple SDIR in24)
+                // Big-endian signed 24-bit PCM (standard AIFF & SDIR in24)
                 let v = ((s[0] as i8 as i32) << 16) | ((s[1] as i32) << 8) | (s[2] as i32);
                 v as f32 / 8388608.0
             }
@@ -880,7 +880,7 @@ fn build_ir_preview(ir: &LoadedIr, engine_sr: u32) -> IrPreviewInfo {
         max_p = max_p.max(pl).max(pr);
     }
 
-    // Light perceptual compression (sqrt) so quiet late reverb tails remain clearly visible like Space Designer
+    // Light perceptual compression (sqrt) so quiet late reverb tails remain clearly visible
     for b in 0..PREVIEW_POINTS {
         peaks_l[b] = (peaks_l[b] / max_p).sqrt().clamp(0.0, 1.0);
         peaks_r[b] = (peaks_r[b] / max_p).sqrt().clamp(0.0, 1.0);
@@ -1095,7 +1095,7 @@ impl StereoWetModulator {
     }
 }
 
-/// Space Designer–inspired Stereo Convolution Reverb (`builtin:conv_reverb`).
+/// Stereo Partitioned Convolution Reverb (`builtin:conv_reverb`).
 pub struct SpaceConvolution {
     sr: f32,
     /// Parameters:
@@ -1111,7 +1111,7 @@ pub struct SpaceConvolution {
     /// 9: Low Shelf (-12..+6 dB @ 220 Hz)
     /// 10: High Shelf / Damping (-12..+6 dB @ 3.2 kHz)
     /// 11: Shimmer (0..100% octave-up stereo halo blooming through the space)
-    /// 12: Mod (0..100% Valhalla-style stereo wet pitch/chorus modulation before & across the space)
+    /// 12: Mod (0..100% stereo wet pitch/chorus modulation before & across the space)
     /// 13: Mod Rate (0.10..4.00 Hz exponential LFO rate for wet modulation)
     /// 14: Trails (Off / On — lets reverb tails ring out naturally when bypassed)
     params: [f32; 15],
@@ -1137,7 +1137,7 @@ pub struct SpaceConvolution {
     predelay_pos: usize,
     predelay_smooth: f32,
 
-    // Valhalla-style pre-convolution wet modulator + subtle decorrelated wet-tail drift
+    // Pre-convolution wet modulator + subtle decorrelated wet-tail drift
     pre_mod: StereoWetModulator,
     tail_mod: StereoWetModulator,
 
@@ -1889,13 +1889,11 @@ mod tests {
     }
 
     #[test]
-    fn test_load_real_apple_sdir_if_present() {
-        let apple_root = Path::new("/Library/Audio/Impulse Responses/Apple");
-        if !apple_root.is_dir() {
+    fn test_load_real_system_sdir_if_present() {
+        let Ok(candidate) = std::env::var("RIGFOUNDRY_TEST_SDIR_PATH") else {
             return;
-        }
-        // Pick one real Space Designer .SDIR file and verify full load + 44.1->48k resample + convolution
-        let candidate = apple_root.join("02 Medium Spaces/06 Spring Reverbs/02.3s Guitar Spring.SDIR");
+        };
+        let candidate = Path::new(&candidate);
         if !candidate.is_file() {
             return;
         }
@@ -1903,9 +1901,8 @@ mod tests {
         rev.set_file(candidate.to_str().unwrap()).unwrap();
         let pv = rev.ir_preview().unwrap();
         assert!(pv.is_external);
-        assert_eq!(pv.source_sample_rate, 44100);
         assert_eq!(pv.sample_rate, 48000);
-        assert!(pv.duration_secs > 1.5 && pv.duration_secs < 3.5);
+        assert!(pv.duration_secs > 0.1);
 
         rev.set_param(1, 1.0);
         rev.set_param(2, 0.0);

@@ -237,7 +237,7 @@ impl AudioEngine {
         {
             // 1. Enumerate Direct-ALSA hardware devices cleanly from `/proc/asound` (zero probing!).
             //    These use RigFoundry's single-thread synchronous full-duplex ALSA backend (2x128 = 5.3 ms)
-            //    bypassing PipeWire's ALSA compatibility shim for PiPedal-grade zero-glitch stability.
+            //    bypassing PipeWire's ALSA compatibility shim for rock-solid zero-glitch stability.
             let (mut inputs, mut outputs) = crate::alsa_duplex::enumerate_direct_alsa_devices();
             let has_direct_in = !inputs.is_empty();
             let has_direct_out = !outputs.is_empty();

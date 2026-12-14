@@ -775,7 +775,7 @@ impl AudioProcessor for DimensionChorus {
 
 // ---------- 8. Stereo Tape Echo ----------
 
-/// Musical tempo-sync note divisions (Line 6 Helix 4-beat / quarter-note tap standard).
+/// Musical tempo-sync note divisions (4-beat / quarter-note tap standard).
 /// Each entry is `(display_label, beats_per_repeat)` where `beats = 4 * note_fraction`,
 /// so `1/4` = 1.0 beat = exact interval between quarter-note taps.
 pub const TAPE_SYNC_DIVISIONS: &[(&str, f32)] = &[
@@ -814,7 +814,7 @@ struct TapeEcho {
     /// 3: Mix (0..100%, unity-dry up to 50%, crossfades to 100% kill-dry wet)
     /// 4: Wow & Flutter (0..100%, dual-band mechanical tape pitch modulation)
     /// 5: Tempo Sync (Off / On)
-    /// 6: Sync Note (19 Helix note fractions: 1/1 .. 1/64 triplet; default 1/4)
+    /// 6: Sync Note (19 musical note fractions: 1/1 .. 1/64 triplet; default 1/4)
     /// 7: Spread (Mono / Wide / Ping-Pong)
     /// 8: Trails (Off / On — lets echoes ring out naturally when bypassed)
     params: [f32; 9],
@@ -1049,7 +1049,7 @@ impl AudioProcessor for TapeEcho {
             self.flut_p2 += d_flut2;
             if self.flut_p2 >= two_pi { self.flut_p2 -= two_pi; }
 
-            // Helix/Strymon mix law: unity dry 0..50%, crossfades to 100% kill-dry wet at 100%.
+            // Unity-dry mix law: unity dry 0..50%, crossfades to 100% kill-dry wet at 100%.
             // During Trails bypass, smoothly blend dry back to exact unity (1.0) so dry guitar
             // always passes cleanly while existing echoes ring out!
             let active_dry_g = ((1.0 - self.mix_smooth) * 2.0).clamp(0.0, 1.0);
@@ -1470,7 +1470,7 @@ mod tape_echo_tests {
     use super::*;
 
     #[test]
-    fn test_tape_echo_helix_divisions_exact_quarter_note_and_subdivisions() {
+    fn test_tape_echo_note_divisions_exact_quarter_note_and_subdivisions() {
         assert_eq!(TAPE_SYNC_DIVISIONS.len(), 19);
         assert_eq!(TAPE_SYNC_DIVISIONS[0], ("1/1", 4.0));
         assert_eq!(TAPE_SYNC_DIVISIONS[5], ("1/4", 1.0));

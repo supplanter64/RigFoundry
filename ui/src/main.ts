@@ -480,7 +480,7 @@ function triggerTapTempo() {
   const now = performance.now();
   if (tapTimes.length > 0 && now - tapTimes[tapTimes.length - 1] > 2200) tapTimes = [];
   tapTimes.push(now);
-  // Rolling 4-tap window (Line 6 Helix 4-beat tap tempo standard)
+  // Rolling 4-tap window (4-beat quarter-note tap tempo)
   if (tapTimes.length > 4) tapTimes.shift();
   if (tapTimes.length >= 2) {
     const span = tapTimes[tapTimes.length - 1] - tapTimes[0];

@@ -935,7 +935,7 @@ impl RigEngine {
     /// Load a plugin processor, marshaling macOS AU/VST3 instantiation onto the AppKit main thread
     /// when a `main_thread_runner` is registered and we are currently on a background thread.
     ///
-    /// JUCE-based macOS VST3/AU plugins (e.g. Convology XT, Valhalla, Neural DSP) bind
+    /// JUCE-based macOS VST3/AU plugins bind
     /// `juce::MessageManager::messageThreadId` to whichever thread first initializes the plugin module.
     /// Loading on a Tokio worker thread causes subsequent modal dialogs or
     /// `MessageManager::callFunctionOnMessageThread()` calls on the real main thread to self-deadlock.
@@ -5250,7 +5250,7 @@ impl RigEngine {
                                 }
                             }
                             taps.push(now);
-                            // Rolling 4-tap window (Line 6 Helix 4-beat tap tempo standard)
+                            // Rolling 4-tap window (4-beat quarter-note tap tempo)
                             if taps.len() > 4 {
                                 taps.remove(0);
                             }
@@ -5813,11 +5813,11 @@ impl RigEngine {
             ));
             #[cfg(target_os = "macos")]
             {
-                let apple_ir = PathBuf::from("/Library/Audio/Impulse Responses/Apple");
-                if apple_ir.is_dir() {
+                let sys_ir = PathBuf::from("/Library/Audio/Impulse Responses");
+                if sys_ir.is_dir() {
                     root_specs.push((
-                        apple_ir,
-                        "Apple Space Designer IRs".into(),
+                        sys_ir,
+                        "System Impulse Responses".into(),
                         &["sdir", "aif", "aiff", "wav"],
                     ));
                 }
