@@ -18,7 +18,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| engine.config.lock().lan_port);
     let bind: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
 
-    let ui_dir = std::env::var("RIGBUILDER_UI_DIR")
+    let ui_dir = std::env::var("RIGFOUNDRY_UI_DIR")
+        .or_else(|_| std::env::var("RIGBUILDER_UI_DIR"))
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.exists())

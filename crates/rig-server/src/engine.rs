@@ -405,7 +405,7 @@ impl RigEngine {
         // Always use recorded/custom DI WAV loops (no synthesized test guitar)
         engine.audio.lock().handle.set_test_style(TestGuitarStyle::CustomWav);
 
-        // Seed recent DI loops list (up to 7) from RigBuilder's DI folder if not yet populated
+        // Seed recent DI loops list (up to 7) from RigFoundry's DI folder if not yet populated
         {
             let mut cfg_guard = engine.config.lock();
             if cfg_guard.recent_di_wavs.is_empty() {
@@ -1552,7 +1552,7 @@ impl RigEngine {
         let gen = self.prewarm_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let eng = Arc::clone(self);
         let _ = std::thread::Builder::new()
-            .name("rigbuilder-prewarm".into())
+            .name("rigfoundry-prewarm".into())
             .spawn(move || {
                 // Lower thread scheduling priority so background AU instantiation & settling
                 // never competes with the real-time CoreAudio thread.
@@ -3613,7 +3613,7 @@ impl RigEngine {
             if let Some(portable) = self.storage.to_portable_resource_path(&resolved) {
                 (portable, resolved.to_string_lossy().to_string())
             } else if resolved.is_file() {
-                // Automatically import external .nam / .wav captures into RigBuilder's local library
+                // Automatically import external .nam / .wav captures into RigFoundry's local library
                 // so rigs never depend on transient iCloud or external folders.
                 let ext_kind = resolved
                     .extension()
@@ -3740,7 +3740,7 @@ impl RigEngine {
                     return Ok(());
                 } else {
                     return Err(anyhow!(
-                        "Native plugin windows require running inside the RigBuilder desktop app (Tauri)"
+                        "Native plugin windows require running inside the RigFoundry desktop app (Tauri)"
                     ));
                 }
             }
@@ -3752,14 +3752,14 @@ impl RigEngine {
 
         if has_gui_cached == Some(false) || (has_gui_cached.is_none() && !proc_arc.lock().supports_native_gui()) {
             return Err(anyhow!(
-                "This built-in DSP block uses RigBuilder's inline controls below."
+                "This built-in DSP block uses RigFoundry's inline controls below."
             ));
         }
 
         #[cfg(target_os = "linux")]
         {
             // On Linux, each VST3 editor runs on its own dedicated X11/IRunLoop thread,
-            // so native plugin GUIs work cleanly from both rigbuilder-app (KDE) and rig-server (when DISPLAY is available).
+            // so native plugin GUIs work cleanly from both rigfoundry-app (KDE) and rig-server (when DISPLAY is available).
             proc_arc.lock().open_native_gui(&title)?;
             Ok(())
         }
@@ -3774,7 +3774,7 @@ impl RigEngine {
                 Ok(())
             } else {
                 Err(anyhow!(
-                    "Native plugin windows require running inside the RigBuilder desktop app (Tauri)"
+                    "Native plugin windows require running inside the RigFoundry desktop app (Tauri)"
                 ))
             }
         }
@@ -4631,7 +4631,7 @@ impl RigEngine {
         Ok((clean, dest_str))
     }
 
-    /// Permanently delete a recorded/imported `.wav` DI loop inside RigBuilder's own DI library folder.
+    /// Permanently delete a recorded/imported `.wav` DI loop inside RigFoundry's own DI library folder.
     pub fn delete_di_wav(&self, path: &str) -> Result<String> {
         let src = std::path::Path::new(path);
         if !src.is_file() {
@@ -4646,12 +4646,12 @@ impl RigEngine {
             return Err(anyhow!("Only .wav DI loop files can be deleted"));
         }
         let di_dir_canon = std::fs::canonicalize(self.storage.di_dir())
-            .map_err(|e| anyhow!("Failed to resolve RigBuilder DI folder: {}", e))?;
+            .map_err(|e| anyhow!("Failed to resolve RigFoundry DI folder: {}", e))?;
         let src_canon = std::fs::canonicalize(src)
             .map_err(|e| anyhow!("Failed to resolve DI loop path: {}", e))?;
         if !src_canon.starts_with(&di_dir_canon) {
             return Err(anyhow!(
-                "Only DI loops stored in RigBuilder's DI folder can be deleted here"
+                "Only DI loops stored in RigFoundry's DI folder can be deleted here"
             ));
         }
 
@@ -4824,7 +4824,7 @@ impl RigEngine {
         for (i, dir) in dirs_to_scan.iter().enumerate() {
             let Ok(entries) = std::fs::read_dir(dir) else { continue; };
             let folder = if i == 0 {
-                "RigBuilder DI".to_string()
+                "RigFoundry DI".to_string()
             } else {
                 dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
             };
@@ -5391,7 +5391,7 @@ impl RigEngine {
         Ok(is_fav)
     }
 
-    /// Recursively copies all `.nam` or `.wav` files from `source_path` into RigBuilder's local
+    /// Recursively copies all `.nam` or `.wav` files from `source_path` into RigFoundry's local
     /// `nam/` or `irs/` library, preserving subfolder hierarchy and skipping byte-identical duplicates.
     pub fn import_capture_folder(
         &self,
@@ -5514,7 +5514,7 @@ impl RigEngine {
         }))
     }
 
-    /// Saves an uploaded `.nam` or `.wav` file directly into RigBuilder's local library.
+    /// Saves an uploaded `.nam` or `.wav` file directly into RigFoundry's local library.
     pub fn upload_capture_file(
         &self,
         kind: &str,
@@ -5539,7 +5539,7 @@ impl RigEngine {
         }))
     }
 
-    /// Deletes a `.nam` or `.wav` file strictly inside RigBuilder's local library.
+    /// Deletes a `.nam` or `.wav` file strictly inside RigFoundry's local library.
     pub fn delete_capture_file(&self, path: String) -> Result<String> {
         let resolved = self.storage.resolve_resource_path(&path);
         let portable = self
@@ -5559,7 +5559,7 @@ impl RigEngine {
 
     /// Consolidates all external `.nam` / `.wav` references across saved rigs, the active rig,
     /// saved block presets, favorites, recents, and (optionally) legacy external library folders
-    /// into RigBuilder's single local `nam/` and `irs/` library, rewriting paths to portable relative form.
+    /// into RigFoundry's single local `nam/` and `irs/` library, rewriting paths to portable relative form.
     pub fn consolidate_capture_library(&self, import_legacy_dirs: bool) -> Result<serde_json::Value> {
         let mut files_copied = 0usize;
         let mut files_relinked = 0usize;
@@ -5797,7 +5797,7 @@ impl RigEngine {
             }
         }
 
-        // Single consolidated local library roots under RigBuilder's data directory
+        // Single consolidated local library roots under RigFoundry's data directory
         let mut root_specs: Vec<(PathBuf, String, &'static [&'static str])> = Vec::new();
         if want_nam {
             root_specs.push((self.storage.nam_dir(), "Local NAM Library".into(), &["nam"]));

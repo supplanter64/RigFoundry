@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "RigBuilder",
+  "productName": "RigFoundry",
   "version": "0.2.0-beta.11",
-  "identifier": "com.rigbuilder.app",
+  "identifier": "com.rigfoundry.desktop",
   "build": {
     "beforeDevCommand": "npm --prefix ui run dev",
     "devUrl": "http://localhost:5173",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "RigBuilder",
+        "title": "RigFoundry",
         "width": 1380,
         "height": 880,
         "minWidth": 420,

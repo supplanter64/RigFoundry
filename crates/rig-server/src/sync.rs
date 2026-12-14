@@ -233,7 +233,7 @@ fn device_name() -> String {
             }
         }
     }
-    "RigBuilder".into()
+    "RigFoundry".into()
 }
 
 fn platform_name() -> String {
@@ -1099,7 +1099,7 @@ impl RigEngine {
     pub fn build_discovery_beacon_json(&self, http_port: u16) -> String {
         let rig_count = self.rigs.lock().len();
         let pkt = DiscoveryPacket {
-            app: "rigbuilder".into(),
+            app: "rigfoundry".into(),
             kind: "announce".into(),
             instance_id: self.instance_id.clone(),
             device_name: device_name(),
@@ -1211,9 +1211,9 @@ fn discovery_targets() -> Vec<std::net::SocketAddrV4> {
         .collect()
 }
 
-/// Sends a one-shot UDP discovery probe so nearby RigBuilder instances reply immediately.
+/// Sends a one-shot UDP discovery probe so nearby RigFoundry instances reply immediately.
 pub async fn send_discovery_probe() {
-    let payload = br#"{"app":"rigbuilder","kind":"probe"}"#;
+    let payload = br#"{"app":"rigfoundry","kind":"probe"}"#;
     if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
         let _ = sock.set_broadcast(true);
         for dst in discovery_targets() {
@@ -1222,7 +1222,7 @@ pub async fn send_discovery_probe() {
     }
 }
 
-/// Spawns the background UDP multicast/broadcast LAN peer discovery task for this RigBuilder server.
+/// Spawns the background UDP multicast/broadcast LAN peer discovery task for this RigFoundry server.
 pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
     tokio::spawn(async move {
         let sock = match bind_discovery_socket() {
@@ -1241,7 +1241,7 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
 
         // Send initial announce + probe right on startup
         let init_msg = engine.build_discovery_beacon_json(http_port);
-        let probe = br#"{"app":"rigbuilder","kind":"probe"}"#;
+        let probe = br#"{"app":"rigfoundry","kind":"probe"}"#;
         for dst in &last_targets {
             let _ = sock.send_to(init_msg.as_bytes(), dst).await;
             let _ = sock.send_to(probe, dst).await;
@@ -1269,7 +1269,7 @@ pub fn spawn_lan_discovery(engine: std::sync::Arc<RigEngine>, http_port: u16) {
                 recv = sock.recv_from(&mut buf) => {
                     let Ok((len, src)) = recv else { continue; };
                     let Ok(pkt) = serde_json::from_slice::<DiscoveryPacket>(&buf[..len]) else { continue; };
-                    if pkt.app != "rigbuilder" {
+                    if pkt.app != "rigfoundry" && pkt.app != "rigbuilder" {
                         continue;
                     }
                     if pkt.kind == "probe" {

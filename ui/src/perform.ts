@@ -36,7 +36,7 @@ async function refresh() {
     render();
   } catch (e) {
     root.innerHTML = `<div class="empty-cta" style="margin-top:80px">
-      <h2>Connecting to RigBuilder…</h2>
+      <h2>Connecting to RigFoundry…</h2>
       <div>${escapeHtml(String(e))}</div>
     </div>`;
   }

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 #[test]
 fn test_engine_rig_lifecycle_and_scenes() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-test-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-test-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -356,7 +356,7 @@ fn test_engine_rig_lifecycle_and_scenes() {
 
 #[tokio::test]
 async fn test_http_editor_perform_and_api_state() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-http-test-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-http-test-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
     let ui_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist");
@@ -387,7 +387,7 @@ async fn test_http_editor_perform_and_api_state() {
 
     let root_resp = http_get(addr, "/").await;
     assert!(root_resp.starts_with("HTTP/1.1 200"), "root failed: {}", &root_resp[..root_resp.len().min(120)]);
-    assert!(root_resp.contains("RigBuilder"));
+    assert!(root_resp.contains("RigFoundry"));
 
     let perf_resp = http_get(addr, "/perform").await;
     assert!(perf_resp.starts_with("HTTP/1.1 200"), "perform failed: {}", &perf_resp[..perf_resp.len().min(120)]);
@@ -400,10 +400,10 @@ async fn test_http_editor_perform_and_api_state() {
 #[test]
 #[ignore = "Requires macOS AudioUnits/VST3 plugins installed locally"]
 fn test_bidirectional_au_and_vst3_param_sync() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-sync-test-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-sync-test-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
 
-    // Load cached real macOS plugins from user's RigBuilder storage, or scan on the fly
+    // Load cached real macOS plugins from user's RigFoundry storage, or scan on the fly
     let mut cached = Storage::new(Storage::default_root())
         .map(|s| s.load_plugin_catalog())
         .unwrap_or_default();
@@ -484,7 +484,7 @@ fn profile_real_rig_switching() {
     let real_rigs = real_storage.list_rigs().unwrap();
     let cached = real_storage.load_plugin_catalog();
 
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-prof-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-prof-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     storage.save_plugin_catalog(&cached).unwrap();
 
@@ -511,7 +511,7 @@ fn profile_real_rig_switching() {
     }
 
     // Pass 3: Simulate fresh startup on a lightweight rig -> background pre-warm -> first jump to Helix rig!
-    let tmp2 = std::env::temp_dir().join(format!("rigbuilder-prof-prewarm-{}", Uuid::new_v4()));
+    let tmp2 = std::env::temp_dir().join(format!("rigfoundry-prof-prewarm-{}", Uuid::new_v4()));
     let storage2 = Storage::new(tmp2.clone()).unwrap();
     storage2.save_plugin_catalog(&cached).unwrap();
     for r in &loaded_rigs {
@@ -573,7 +573,7 @@ fn write_tiny_wav(path: &std::path::Path) {
 
 #[tokio::test]
 async fn di_loops_recent_seven_and_rename() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-di-test-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-di-test-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let di_dir = storage.di_dir();
 
@@ -664,7 +664,7 @@ async fn di_loops_recent_seven_and_rename() {
     assert_eq!(state_after_del.test_wav_name.as_deref(), Some("Loop 09"));
     assert!(state_after_del.recent_di_wavs.iter().all(|d| d.path != renamed_path));
 
-    // Safety guard: deleting a .wav outside RigBuilder's DI folder is refused
+    // Safety guard: deleting a .wav outside RigFoundry's DI folder is refused
     let outside_wav = tmp.join("outside.wav");
     write_tiny_wav(&outside_wav);
     assert!(engine.delete_di_wav(&outside_wav.to_string_lossy()).is_err());
@@ -676,7 +676,7 @@ async fn di_loops_recent_seven_and_rename() {
 
 #[test]
 fn test_full_state_never_locks_live_slot_processors() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-lockfree-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-lockfree-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -710,7 +710,7 @@ fn test_full_state_never_locks_live_slot_processors() {
 
 #[test]
 fn test_new_and_saved_rigs_join_active_setlist_and_prune_on_delete() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-setlist-add-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-setlist-add-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -744,7 +744,7 @@ fn test_new_and_saved_rigs_join_active_setlist_and_prune_on_delete() {
 
 #[test]
 fn test_signal_splitter_end_of_chain_auto_room_and_drag_insert() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder-split-dnd-{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry-split-dnd-{}", Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -812,7 +812,7 @@ fn test_signal_splitter_end_of_chain_auto_room_and_drag_insert() {
 
 #[test]
 fn test_duplicate_slot_clones_params_and_shifts_right() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder_dup_test_{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry_dup_test_{}", uuid::Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -845,7 +845,7 @@ fn test_duplicate_slot_clones_params_and_shifts_right() {
 
 #[test]
 fn test_copy_and_paste_plugin_across_slots_and_rigs() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder_copypaste_test_{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry_copypaste_test_{}", uuid::Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -897,7 +897,7 @@ fn test_copy_and_paste_plugin_across_slots_and_rigs() {
 
 #[test]
 fn test_block_presets_save_apply_rename_delete_and_persist() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder_bpreset_{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry_bpreset_{}", uuid::Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -964,7 +964,7 @@ fn test_block_presets_save_apply_rename_delete_and_persist() {
 
 #[test]
 fn test_ui_mode_and_profiles_persist_and_sync_meters() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder_uimode_{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry_uimode_{}", uuid::Uuid::new_v4()));
     let storage = Storage::new(tmp.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -1031,8 +1031,8 @@ fn make_tiny_mono_wav_bytes() -> Vec<u8> {
 
 #[test]
 fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
-    let tmp = std::env::temp_dir().join(format!("rigbuilder_localcap_{}", uuid::Uuid::new_v4()));
-    let ext_dir = std::env::temp_dir().join(format!("rigbuilder_extcap_{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rigfoundry_localcap_{}", uuid::Uuid::new_v4()));
+    let ext_dir = std::env::temp_dir().join(format!("rigfoundry_extcap_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(ext_dir.join("TonePack")).unwrap();
 
     let wav_bytes = make_tiny_mono_wav_bytes();
@@ -1087,7 +1087,7 @@ fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
         custom_name: None,
         custom_category: None,
         custom_color: None,
-        manufacturer: "RigBuilder".into(),
+        manufacturer: "RigFoundry".into(),
         format: rig_core::PluginFormat::Builtin,
         category: rig_core::PluginCategory::Cab,
         enabled: true,
@@ -1125,8 +1125,8 @@ fn test_consolidated_local_capture_library_portable_paths_and_consolidate() {
 
 #[test]
 fn test_cross_platform_sync_manifest_preview_bundle_and_resource_streaming() {
-    let dir_a = std::env::temp_dir().join(format!("rigbuilder_sync_a_{}", uuid::Uuid::new_v4()));
-    let dir_b = std::env::temp_dir().join(format!("rigbuilder_sync_b_{}", uuid::Uuid::new_v4()));
+    let dir_a = std::env::temp_dir().join(format!("rigfoundry_sync_a_{}", uuid::Uuid::new_v4()));
+    let dir_b = std::env::temp_dir().join(format!("rigfoundry_sync_b_{}", uuid::Uuid::new_v4()));
     let eng_a = RigEngine::new(Storage::new(dir_a.clone()).unwrap()).unwrap();
     let eng_b = RigEngine::new(Storage::new(dir_b.clone()).unwrap()).unwrap();
 
@@ -1207,8 +1207,8 @@ fn test_cross_platform_sync_manifest_preview_bundle_and_resource_streaming() {
 
 #[test]
 fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
-    let dir_a = std::env::temp_dir().join(format!("rigbuilder-sub-a-{}", Uuid::new_v4()));
-    let dir_b = std::env::temp_dir().join(format!("rigbuilder-sub-b-{}", Uuid::new_v4()));
+    let dir_a = std::env::temp_dir().join(format!("rigfoundry-sub-a-{}", Uuid::new_v4()));
+    let dir_b = std::env::temp_dir().join(format!("rigfoundry-sub-b-{}", Uuid::new_v4()));
     let storage_a = Storage::new(dir_a.clone()).unwrap();
     let storage_b = Storage::new(dir_b.clone()).unwrap();
     let eng_a = RigEngine::new(storage_a).unwrap();
@@ -1313,7 +1313,7 @@ fn test_cross_platform_plugin_substitution_rules_preview_import_and_persist() {
 
 #[test]
 fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16() {
-    let dir = std::env::temp_dir().join(format!("rigbuilder-quickfs-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("rigfoundry-quickfs-{}", Uuid::new_v4()));
     let storage = Storage::new(dir.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -1471,7 +1471,7 @@ fn test_quick_slot_footswitch_midi_learn_reuses_global_cc_and_auto_expands_to_16
 
 #[test]
 fn test_draft_autosave_recovery_and_discard() {
-    let dir = std::env::temp_dir().join(format!("rigbuilder-draft-test-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("rigfoundry-draft-test-{}", Uuid::new_v4()));
     let storage = Storage::new(dir.clone()).unwrap();
     let engine = RigEngine::new(storage.clone()).unwrap();
 
@@ -1575,7 +1575,7 @@ fn test_draft_autosave_recovery_and_discard() {
 
 #[test]
 fn test_slot_custom_label_rename_footswitch_sync_and_reset() {
-    let dir = std::env::temp_dir().join(format!("rigbuilder-slot-label-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("rigfoundry-slot-label-{}", Uuid::new_v4()));
     let storage = Storage::new(dir.clone()).unwrap();
     let engine = RigEngine::new(storage.clone()).unwrap();
 
@@ -1636,7 +1636,7 @@ fn test_slot_custom_label_rename_footswitch_sync_and_reset() {
 
 #[test]
 fn test_space_convolution_reverb_preview_library_and_sync() {
-    let dir = std::env::temp_dir().join(format!("rigbuilder-space-conv-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("rigfoundry-space-conv-{}", Uuid::new_v4()));
     let storage = Storage::new(dir.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -1714,7 +1714,7 @@ fn test_space_convolution_reverb_preview_library_and_sync() {
         bundle.resources.iter().any(|r| r.path == "reverbs/Halls/HallTail.wav"),
         "reverbs/ resource must be embedded in exported bundle"
     );
-    let dir_peer = std::env::temp_dir().join(format!("rigbuilder-space-peer-{}", Uuid::new_v4()));
+    let dir_peer = std::env::temp_dir().join(format!("rigfoundry-space-peer-{}", Uuid::new_v4()));
     let peer = RigEngine::new(Storage::new(dir_peer.clone()).unwrap()).unwrap();
     let imp = peer
         .import_rig_bundle(rig_server::sync::SyncImportRequest {
@@ -1755,7 +1755,7 @@ fn test_midi_cc_tap_tempo_four_taps_and_single_shot_zero() {
     use rig_audio::MidiEventMsg;
     use rig_core::{MidiTarget, MidiTrigger};
 
-    let dir = std::env::temp_dir().join(format!("rigbuilder-midi-tap-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("rigfoundry-midi-tap-{}", Uuid::new_v4()));
     let storage = Storage::new(dir.clone()).unwrap();
     let engine = RigEngine::new(storage).unwrap();
 
@@ -1804,7 +1804,7 @@ fn test_midi_cc_tap_tempo_four_taps_and_single_shot_zero() {
     );
 
     // 3. Test single-shot CC value=0 controller on a fresh engine (no prior >0 event)
-    let dir2 = std::env::temp_dir().join(format!("rigbuilder-midi-tap0-{}", Uuid::new_v4()));
+    let dir2 = std::env::temp_dir().join(format!("rigfoundry-midi-tap0-{}", Uuid::new_v4()));
     let engine2 = RigEngine::new(Storage::new(dir2.clone()).unwrap()).unwrap();
     engine2.add_midi_binding(
         MidiTrigger::Cc { channel: 1, controller: 64 },

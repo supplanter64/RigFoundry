@@ -1118,16 +1118,17 @@ mod tests {
     }
 
     #[test]
-    fn test_real_tone_junkie_nam_capture_if_present() {
-        let candidates = [
-            "/Users/james/Code/HeadRush/HeadRushFlexPrime/Neural Amp Modeler/Tone Junkie/1966 AC30 Bril OD.nam",
-            "/Users/james/Documents/_NAM/MyStuff/Ruby GB Bril 30233.nam",
-        ];
-        let Some(path) = candidates.iter().find(|p| std::path::Path::new(p).exists()) else {
+    fn test_real_nam_capture_if_present() {
+        let path = std::env::var("RIGFOUNDRY_TEST_NAM_PATH")
+            .or_else(|_| std::env::var("RIGBUILDER_TEST_NAM_PATH"));
+        let Ok(path) = path else {
             return;
         };
-        let mut model_block = NamModel::from_file(path).expect("load real .nam capture");
-        let mut model_scalar = NamModel::from_file(path).expect("load real .nam capture (scalar)");
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let mut model_block = NamModel::from_file(&path).expect("load real .nam capture");
+        let mut model_scalar = NamModel::from_file(&path).expect("load real .nam capture (scalar)");
 
         let input: Vec<f32> = (0..1024)
             .map(|i| 0.15 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 48000.0).sin())

@@ -1007,7 +1007,7 @@ pub struct AppConfig {
     /// Independent visibility configurations for the Advanced and Simple UI modes.
     #[serde(default)]
     pub ui_profiles: UiProfilesConfig,
-    /// Last connected LAN sync peer URL (e.g. "http://192.168.4.65:8787").
+    /// Last connected LAN sync peer URL (e.g. "http://rig-unit.local:8787").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_peer_url: Option<String>,
     /// User-defined cross-platform plugin substitution rules applied when importing synced rigs.
@@ -1165,7 +1165,7 @@ mod tests {
             custom_name: Some("Morning Glory".into()),
             custom_category: Some(PluginCategory::Distortion),
             custom_color: Some("#f59e0b".into()),
-            manufacturer: "RigBuilder".into(),
+            manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Distortion,
             enabled: true,

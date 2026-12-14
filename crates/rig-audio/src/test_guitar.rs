@@ -1025,7 +1025,7 @@ mod tests {
 
     #[test]
     fn test_custom_wav_clip_loads_and_loops_with_resampling() {
-        let tmp = std::env::temp_dir().join("rigbuilder-test-di-loop.wav");
+        let tmp = std::env::temp_dir().join("rigfoundry-test-di-loop.wav");
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 44_100,
@@ -1064,7 +1064,7 @@ mod tests {
 
     #[test]
     fn test_save_di_wav_trims_leading_silence_and_roundtrips() {
-        let tmp = std::env::temp_dir().join("rigbuilder-test-save-di.wav");
+        let tmp = std::env::temp_dir().join("rigfoundry-test-save-di.wav");
         let sr = 48_000u32;
         // 0.5s silence + 0.5s 220 Hz tone
         let mut l = vec![0.0_f32; sr as usize];

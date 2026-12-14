@@ -236,7 +236,7 @@ impl AudioEngine {
         #[cfg(target_os = "linux")]
         {
             // 1. Enumerate Direct-ALSA hardware devices cleanly from `/proc/asound` (zero probing!).
-            //    These use RigBuilder's single-thread synchronous full-duplex ALSA backend (2x128 = 5.3 ms)
+            //    These use RigFoundry's single-thread synchronous full-duplex ALSA backend (2x128 = 5.3 ms)
             //    bypassing PipeWire's ALSA compatibility shim for PiPedal-grade zero-glitch stability.
             let (mut inputs, mut outputs) = crate::alsa_duplex::enumerate_direct_alsa_devices();
             let has_direct_in = !inputs.is_empty();
@@ -351,7 +351,7 @@ impl AudioEngine {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
 
         std::thread::Builder::new()
-            .name("rigbuilder-audio-host".into())
+            .name("rigfoundry-audio-host".into())
             .spawn(move || {
                 match start_streams_on_current_thread(cfg) {
                     Ok((handle, _in_s, _out_s)) => {
@@ -1045,7 +1045,7 @@ fn make_stream_error_handler(
 pub(crate) fn lock_audio_memory() {
     // Use MCL_ONFAULT (Linux 4.4+) alongside MCL_CURRENT | MCL_FUTURE so touched RT audio pages
     // stay pinned in RAM (zero swap-in glitches), while sparse multi-GB virtual reservations
-    // (WebKit2GTK Gigacage in rigbuilder-app, GPU/Wayland mappings, Wine/yabridge VST3s) are NOT
+    // (WebKit2GTK Gigacage in rigfoundry-app, GPU/Wayland mappings, Wine/yabridge VST3s) are NOT
     // eagerly faulted into physical RAM and OOM-killed when ulimit -l is unlimited.
     const MCL_CURRENT: std::ffi::c_int = 1;
     const MCL_FUTURE: std::ffi::c_int = 2;

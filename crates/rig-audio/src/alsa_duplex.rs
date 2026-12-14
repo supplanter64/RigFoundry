@@ -487,7 +487,7 @@ pub fn start_alsa_duplex(
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<Arc<AudioEngineHandle>>>();
 
     let join = std::thread::Builder::new()
-        .name("rigbuilder-alsa-rt".into())
+        .name("rigfoundry-alsa-rt".into())
         .spawn(move || {
             // 1. Ask WirePlumber cleanly to release hardware cards before exclusive open
             if let Some(idx) = out_card_idx {

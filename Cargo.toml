@@ -13,7 +13,7 @@ members = [
 version = "0.2.0-beta.11"
 edition = "2021"
 license = "MIT"
-authors = ["RigBuilder Contributors"]
+authors = ["RigFoundry Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"

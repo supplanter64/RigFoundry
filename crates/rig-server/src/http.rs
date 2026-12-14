@@ -233,7 +233,7 @@ pub async fn serve_with_listener(
     let addr = listener.local_addr()?;
     spawn_lan_discovery(engine.clone(), addr.port());
     let router = build_router(engine, ui_dist_dir);
-    info!("RigBuilder HTTP/WS server listening on http://{}", addr);
+    info!("RigFoundry HTTP/WS server listening on http://{}", addr);
     axum::serve(listener, router).await?;
     Ok(())
 }
@@ -1095,7 +1095,7 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
     let exe_str = raw_exe.to_string_lossy();
     let exe = std::path::PathBuf::from(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    info!("Restarting RigBuilder process via UI request ({})", exe.display());
+    info!("Restarting RigFoundry process via UI request ({})", exe.display());
     std::thread::spawn(move || {
         // Give axum a brief moment to flush the HTTP 200 response back to the UI.
         std::thread::sleep(Duration::from_millis(180));
@@ -1103,7 +1103,7 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
         std::thread::sleep(Duration::from_millis(120));
         #[cfg(unix)]
         {
-            // When supervised by systemd --user (rigbuilder-server.service sets RestartForceExitStatus=42),
+            // When supervised by systemd --user (rigfoundry-server.service sets RestartForceExitStatus=42),
             // exit with status 42 so systemd restarts the unit cleanly within its own cgroup.
             if std::env::var_os("INVOCATION_ID").is_some() {
                 std::process::exit(42);
@@ -1112,12 +1112,12 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c")
                 .arg("sleep 0.7; exec \"$@\"")
-                .arg("rigbuilder-restart")
+                .arg("rigfoundry-restart")
                 .arg(&exe)
                 .args(&args)
                 .stdin(Stdio::null());
             if let Err(e) = cmd.spawn() {
-                tracing::error!("Failed to spawn restarted RigBuilder process: {}", e);
+                tracing::error!("Failed to spawn restarted RigFoundry process: {}", e);
                 return;
             }
         }
@@ -1132,7 +1132,7 @@ async fn restart_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
 }
 
 async fn stop_system(State(eng): State<Arc<RigEngine>>) -> ApiResult {
-    info!("Stopping RigBuilder process cleanly via /api/system/stop");
+    info!("Stopping RigFoundry process cleanly via /api/system/stop");
     eng.flush_pending_draft(true);
     std::thread::spawn(move || {
         // Allow axum to flush the HTTP 200 response before shutting down.

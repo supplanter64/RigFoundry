@@ -3283,7 +3283,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rigbuilder-app"
+name = "rigfoundry-app"
 version = "0.2.0-beta.11"
 dependencies = [
  "anyhow",

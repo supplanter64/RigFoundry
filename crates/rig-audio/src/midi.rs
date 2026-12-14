@@ -35,7 +35,7 @@ impl Default for MidiManager {
 
 impl MidiManager {
     pub fn list_ports() -> Vec<MidiPortInfo> {
-        let Ok(midi_in) = MidiInput::new("RigBuilder-Scan") else {
+        let Ok(midi_in) = MidiInput::new("RigFoundry-Scan") else {
             return Vec::new();
         };
         midi_in
@@ -56,7 +56,7 @@ impl MidiManager {
         self._conn = None;
         self.connected_port = None;
 
-        let mut midi_in = MidiInput::new("RigBuilder")?;
+        let mut midi_in = MidiInput::new("RigFoundry")?;
         midi_in.ignore(Ignore::Sysex | Ignore::Time | Ignore::ActiveSense);
         let ports = midi_in.ports();
         if ports.is_empty() {
@@ -78,7 +78,7 @@ impl MidiManager {
         let conn = midi_in
             .connect(
                 port,
-                "rigbuilder-in",
+                "rigfoundry-in",
                 move |_stamp, message, _| {
                     if let Some(ev) = parse_midi_message(message) {
                         on_event(ev);

@@ -111,7 +111,7 @@ fn scan_vst3_into(out: &mut Vec<PluginDescriptor>) {
                 }
                 Err(e) => warn!("VST3 scan failed: {}", e),
             }
-            // Also scan RigBuilder's local plugins/vst3 folder if present
+            // Also scan RigFoundry's local plugins/vst3 folder if present
             let local_vst3 = rig_core::Storage::default_root().join("plugins").join("vst3");
             if local_vst3.is_dir() {
                 if let Ok(entries) = std::fs::read_dir(&local_vst3) {

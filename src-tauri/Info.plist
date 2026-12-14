@@ -3,8 +3,8 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>RigBuilder needs audio input access to process live guitar signals from your audio interface.</string>
+  <string>RigFoundry needs audio input access to process live guitar signals from your audio interface.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>RigBuilder runs a local LAN server so you can control rigs and Performance Mode from an iPad or phone on your Wi-Fi.</string>
+  <string>RigFoundry runs a local LAN server so you can control rigs and Performance Mode from an iPad or phone on your Wi-Fi.</string>
 </dict>
 </plist>

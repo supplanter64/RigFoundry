@@ -33,14 +33,20 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn is_systemd_rigbuilder_active() -> bool {
+fn is_systemd_rigfoundry_active() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "rigbuilder-server.service"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        for svc in ["rigfoundry-server.service", "rigbuilder-server.service"] {
+            if std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", svc])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -79,7 +85,7 @@ fn http_local_request(port: u16, method: &str, path: &str, body: Option<&str>, t
     Some(String::from_utf8_lossy(&resp).into_owned())
 }
 
-fn probe_existing_rigbuilder(port: u16) -> Option<ExistingServerInfo> {
+fn probe_existing_rigfoundry(port: u16) -> Option<ExistingServerInfo> {
     let raw = http_local_request(port, "GET", "/api/state", None, 600)?;
     if !raw.starts_with("HTTP/1.1 200") && !raw.starts_with("HTTP/1.0 200") {
         return None;
@@ -105,7 +111,7 @@ fn probe_existing_rigbuilder(port: u16) -> Option<ExistingServerInfo> {
             port,
             rig_name,
             audio_device,
-            systemd_active: is_systemd_rigbuilder_active(),
+            systemd_active: is_systemd_rigfoundry_active(),
         });
     }
     if body.contains("\"rig\"") {
@@ -113,7 +119,7 @@ fn probe_existing_rigbuilder(port: u16) -> Option<ExistingServerInfo> {
             port,
             rig_name: "Active Rig".to_string(),
             audio_device: "Running".to_string(),
-            systemd_active: is_systemd_rigbuilder_active(),
+            systemd_active: is_systemd_rigfoundry_active(),
         });
     }
     None
@@ -125,11 +131,18 @@ fn stop_existing_server_and_bind(port: u16, bind_addr: SocketAddr) -> TcpListene
 
     // 2. If supervised by systemd --user on Linux, stop the service cleanly so it won't auto-restart.
     #[cfg(target_os = "linux")]
-    if is_systemd_rigbuilder_active() {
-        info!("Stopping systemd --user rigbuilder-server.service before starting embedded server");
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "stop", "rigbuilder-server.service"])
-            .status();
+    for svc in ["rigfoundry-server.service", "rigbuilder-server.service"] {
+        if std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", svc])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            info!("Stopping systemd --user {} before starting embedded server", svc);
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", svc])
+                .status();
+        }
     }
 
     // 3. Also ask the running HTTP server to shut down cleanly (handles standalone `rig-server` or macOS).
@@ -152,7 +165,7 @@ fn stop_existing_server_and_bind(port: u16, bind_addr: SocketAddr) -> TcpListene
         port
     );
     TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .expect("Failed to bind fallback local RigBuilder HTTP server")
+        .expect("Failed to bind fallback local RigFoundry HTTP server")
 }
 
 fn resolve_ui_dist(app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -160,7 +173,8 @@ fn resolve_ui_dist(app: &tauri::AppHandle) -> Option<PathBuf> {
         .ok()
         .and_then(|p| p.to_str().map(|s| s.contains(".app/Contents/MacOS/")))
         .unwrap_or(false);
-    let env_ui = std::env::var("RIGBUILDER_UI_DIR")
+    let env_ui = std::env::var("RIGFOUNDRY_UI_DIR")
+        .or_else(|_| std::env::var("RIGBUILDER_UI_DIR"))
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.exists());
@@ -226,7 +240,7 @@ fn wire_and_start_embedded_engine(
     }));
 
     let ui_dist = resolve_ui_dist(app_handle);
-    info!("Serving RigBuilder UI from: {:?}", ui_dist);
+    info!("Serving RigFoundry UI from: {:?}", ui_dist);
     engine.spawn_setlist_prewarm();
 
     let eng_server = engine.clone();
@@ -253,7 +267,7 @@ fn render_chooser_html(info: &ExistingServerInfo) -> String {
         ""
     };
     let start_new_desc = if info.systemd_active {
-        "Stops <code>rigbuilder-server.service</code> cleanly and launches a fresh embedded engine inside this desktop app."
+        "Stops <code>rigfoundry-server.service</code> cleanly and launches a fresh embedded engine inside this desktop app."
     } else {
         "Stops the existing background server cleanly and launches a fresh embedded engine inside this desktop app."
     };
@@ -263,7 +277,7 @@ fn render_chooser_html(info: &ExistingServerInfo) -> String {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>RigBuilder — Existing Server Detected</title>
+<title>RigFoundry — Existing Server Detected</title>
 <style>
   :root {{
     color-scheme: dark;
@@ -341,7 +355,7 @@ fn render_chooser_html(info: &ExistingServerInfo) -> String {
       <span class="pill"><span class="dot"></span> Server Running · :{port}</span>
       {svc_badge}
     </div>
-    <h1>RigBuilder Server Already Running</h1>
+    <h1>RigFoundry Server Already Running</h1>
     <p class="lead">An active <code>rig-server</code> instance is already running on this machine. Choose how you want this desktop window to launch:</p>
     <div class="meta">
       <div class="meta-row"><span class="meta-k">Server Address</span><span class="meta-v">http://127.0.0.1:{port}</span></div>
@@ -441,7 +455,7 @@ fn spawn_chooser_server(
                     info!("User chose to connect desktop frontend to existing server on port {}", info.port);
                     *port_state.lock().unwrap() = info.port;
                     let h = app_handle.clone();
-                    let title = format!("RigBuilder (Connected · :{})", info.port);
+                    let title = format!("RigFoundry (Connected · :{})", info.port);
                     let _ = app_handle.run_on_main_thread(move || {
                         if let Some(win) = h.get_webview_window("main") {
                             let _ = win.set_title(&title);
@@ -483,7 +497,7 @@ fn spawn_chooser_server(
                             break;
                         }
                         Err(e) => {
-                            error!("Failed to initialize new RigBuilder engine: {}", e);
+                            error!("Failed to initialize new RigFoundry engine: {}", e);
                             let body = serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
                             let resp = format!(
                                 "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -536,7 +550,7 @@ fn main() {
         )
         .init();
 
-    let storage = Storage::new(Storage::default_root()).expect("Failed to initialize RigBuilder storage");
+    let storage = Storage::new(Storage::default_root()).expect("Failed to initialize RigFoundry storage");
     let boot_cfg = storage.load_config();
     let port = boot_cfg.lan_port;
     let bind_host = if boot_cfg.lan_enabled {
@@ -553,7 +567,7 @@ fn main() {
     let startup_mode = match TcpListener::bind(bind_addr) {
         Ok(listener) => {
             let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-            let engine = RigEngine::new(storage).expect("Failed to initialize RigBuilder engine");
+            let engine = RigEngine::new(storage).expect("Failed to initialize RigFoundry engine");
             StartupMode::Embedded {
                 listener,
                 engine,
@@ -561,17 +575,17 @@ fn main() {
             }
         }
         Err(_) => {
-            if let Some(info) = probe_existing_rigbuilder(port) {
+            if let Some(info) = probe_existing_rigfoundry(port) {
                 info!(
-                    "Detected existing RigBuilder server on port {} (rig='{}') — presenting Connect / Start New dialog",
+                    "Detected existing RigFoundry server on port {} (rig='{}') — presenting Connect / Start New dialog",
                     port, info.rig_name
                 );
                 StartupMode::ChooseExisting { info, bind_addr }
             } else {
                 let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-                    .expect("Failed to bind local RigBuilder HTTP server");
+                    .expect("Failed to bind local RigFoundry HTTP server");
                 let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                let engine = RigEngine::new(storage).expect("Failed to initialize RigBuilder engine");
+                let engine = RigEngine::new(storage).expect("Failed to initialize RigFoundry engine");
                 StartupMode::Embedded {
                     listener,
                     engine,
@@ -640,7 +654,7 @@ fn main() {
                 api.prevent_close();
                 if let Some(wv) = window.get_webview_window(window.label()) {
                     let _ = wv.eval(
-                        "if (window.__rigbuilderRequestClose) { window.__rigbuilderRequestClose(); } else { fetch('/api/app/confirm-close', { method: 'POST' }); }",
+                        "if (window.__rigfoundryRequestClose) { window.__rigfoundryRequestClose(); } else { fetch('/api/app/confirm-close', { method: 'POST' }); }",
                     );
                 }
             }
@@ -670,7 +684,7 @@ fn main() {
                     if !vite_running {
                         if let Some(win) = app.get_webview_window("main") {
                             let target = format!("http://127.0.0.1:{}/", actual_port);
-                            info!("Loading RigBuilder UI in desktop window from {}", target);
+                            info!("Loading RigFoundry UI in desktop window from {}", target);
                             if let Ok(url) = target.parse() {
                                 let _ = win.navigate(url);
                             }
@@ -679,7 +693,7 @@ fn main() {
                 }
                 Some(StartupMode::ChooseExisting { info, bind_addr }) => {
                     let chooser_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-                        .expect("Failed to bind RigBuilder startup chooser");
+                        .expect("Failed to bind RigFoundry startup chooser");
                     let chooser_port = chooser_listener
                         .local_addr()
                         .map(|a| a.port())
@@ -709,7 +723,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building RigBuilder desktop app")
+        .expect("error while building RigFoundry desktop app")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(eng) = engine_for_exit.lock().unwrap().clone() {

@@ -1,5 +1,5 @@
 # Native Apple Silicon (arm64) Ubuntu 26.04 LTS container cross-compiling to x86_64-unknown-linux-gnu
-# using Ubuntu 26.04 multiarch amd64 libraries matching pimini's exact glibc (2.43) & shared libs.
+# using Ubuntu 26.04 multiarch amd64 libraries matching Ubuntu 26.04 LTS glibc (2.43) & shared libs.
 # Zero QEMU emulation -> 10x faster and immune to QEMU/rustc SIGSEGV crashes.
 FROM ubuntu:26.04 AS server
 
@@ -78,7 +78,7 @@ ENV PKG_CONFIG_SYSROOT_DIR=/
 
 WORKDIR /src
 
-# Full desktop target (adds GTK3 + WebKit2GTK for Tauri rigbuilder-app)
+# Full desktop target (adds GTK3 + WebKit2GTK for Tauri rigfoundry-app)
 FROM server AS desktop
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

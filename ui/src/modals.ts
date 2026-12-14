@@ -11,7 +11,7 @@ import {
   importCaptureFolder,
   pickFolder,
   restartAudioEngine,
-  restartRigBuilder,
+  restartRigFoundry,
   renameDiFile,
   rescanPlugins,
   showToast,
@@ -798,7 +798,7 @@ export async function openPluginPicker(
     renderCats();
     renderList();
     window.setTimeout(() => qInput.focus(), 30);
-  }, true, "rigbuilder.modal.plugins");
+  }, true, "rigfoundry.modal.plugins");
 }
 
 // ---- 2. Audio & Engine Settings Modal ----
@@ -846,7 +846,7 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
 
       body.innerHTML = `
         <div style="font-size:12px;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:9px 11px;line-height:1.45">
-          RigBuilder only opens the specific interfaces you choose here — it will never silently grab your system default microphone or Bluetooth headset.
+          RigFoundry only opens the specific interfaces you choose here — it will never silently grab your system default microphone or Bluetooth headset.
         </div>
         <div style="display:flex;flex-direction:column;gap:12px;min-width:0">
           <label style="display:flex;flex-direction:column;gap:5px;min-width:0">
@@ -895,7 +895,7 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
             <button type="button" class="btn" id="audRefresh">↻ Refresh Devices</button>
             <button type="button" class="btn" id="audRestart" title="Tear down and re-open audio streams">↻ Restart Audio</button>
             <button type="button" class="btn danger" id="audStop">Stop Audio</button>
-            <button type="button" class="btn danger" id="audRestartApp" title="Restart the RigBuilder server/app process">⟳ Restart App</button>
+            <button type="button" class="btn danger" id="audRestartApp" title="Restart the RigFoundry server/app process">⟳ Restart App</button>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" data-cancel>Cancel</button>
@@ -918,10 +918,10 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
       body.querySelector("#audRestartApp")?.addEventListener("click", () => {
         close();
         openConfirmModal(
-          "Restart RigBuilder",
-          "Restart the RigBuilder server/app cleanly? Audio will pause briefly while it reconnects.",
+          "Restart RigFoundry",
+          "Restart the RigFoundry server/app cleanly? Audio will pause briefly while it reconnects.",
           { confirmText: "Restart", danger: true },
-          () => restartRigBuilder(),
+          () => restartRigFoundry(),
         );
       });
       const updateLatencyLabels = () => {
@@ -1911,7 +1911,7 @@ export function openGlobalEqModal(state: FullStateDto) {
       updateVisuals();
     },
     true,
-    "rigbuilder.modalSize.globalEq",
+    "rigfoundry.modalSize.globalEq",
     () => {
       activeSpectrumSink = null;
       setEqOpenHighlight(false);
@@ -2650,7 +2650,7 @@ export function openAssignModal(initialState: FullStateDto) {
       render();
     },
     true,
-    "rigbuilder.modalSize.assign",
+    "rigfoundry.modalSize.assign",
   );
 }
 
@@ -2965,7 +2965,7 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
                 <span class="cap-file-acts">
                   ${isLoaded ? `<span class="pill builtin">Loaded</span>` : isRecent && filterTab === "recent" ? `<span class="pill recent">Recent</span>` : `<span class="pill">${escapeHtml(badgeExt)}</span>`}
                   <button type="button" class="fav-star ${isFav ? "on" : ""}" data-cap-fav="${idx}" title="${isFav ? "Remove from Favorites" : "Add to Favorites"}">${isFav ? "★" : "☆"}</button>
-                  ${isLocalDeletable ? `<button type="button" class="btn danger" data-cap-del="${idx}" style="padding:2px 6px;font-size:11px" title="Delete from RigBuilder local library">🗑</button>` : ""}
+                  ${isLocalDeletable ? `<button type="button" class="btn danger" data-cap-del="${idx}" style="padding:2px 6px;font-size:11px" title="Delete from RigFoundry local library">🗑</button>` : ""}
                 </span>
               </div>`;
             })
@@ -3012,7 +3012,7 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
             if (!entry) return;
             openConfirmModal(
               `Delete Local ${kind.toUpperCase()} File`,
-              `Remove "${entry.name}.${kind}" from RigBuilder's local library?`,
+              `Remove "${entry.name}.${kind}" from RigFoundry's local library?`,
               { confirmText: "Delete", danger: true },
               async () => {
                 await deleteCaptureFile(entry.path);
@@ -3053,11 +3053,11 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
                 <button type="button" data-cap-tab="recent" class="${filterTab === "recent" ? "active" : ""}">Recent (${recentCount})</button>
               </div>
               <input type="search" class="input-field" id="capQ" value="${escapeHtml(query)}" placeholder="Search ${allFiles.length} ${kindExtLabel} files…" style="flex:1;min-width:min(160px,100%)" />
-              <button type="button" class="btn primary" id="capUploadBtn" title="Upload ${kindExtLabel} files directly into RigBuilder's local library (works on Mac, Linux &amp; iPad)">⬆ Upload…</button>
+              <button type="button" class="btn primary" id="capUploadBtn" title="Upload ${kindExtLabel} files directly into RigFoundry's local library (works on Mac, Linux &amp; iPad)">⬆ Upload…</button>
               <input type="file" id="capUploadInput" accept="${uploadAccept}" multiple hidden />
-              <button type="button" class="btn" id="capImportDirBtn" title="Copy a folder of ${kindExtLabel} files (including subfolders) into RigBuilder's local library">📂 Import Folder…</button>
+              <button type="button" class="btn" id="capImportDirBtn" title="Copy a folder of ${kindExtLabel} files (including subfolders) into RigFoundry's local library">📂 Import Folder…</button>
               <button type="button" class="btn ${showPathImport ? "active-pill" : ""}" id="capTogglePathBtn" title="Import a folder by typing or pasting its path (supports ~)">+ Path</button>
-              <button type="button" class="btn ${needsConsolidate ? "warn-pill" : ""}" id="capConsolidateBtn" title="Copy any external/iCloud captures referenced by rigs or legacy folders into RigBuilder's local library and rewrite paths to portable relative form">📦 Consolidate${needsConsolidate ? ` (${externalRefCount + legacyDirCount})` : ""}</button>
+              <button type="button" class="btn ${needsConsolidate ? "warn-pill" : ""}" id="capConsolidateBtn" title="Copy any external/iCloud captures referenced by rigs or legacy folders into RigFoundry's local library and rewrite paths to portable relative form">📦 Consolidate${needsConsolidate ? ` (${externalRefCount + legacyDirCount})` : ""}</button>
               <button type="button" class="btn" id="capRefreshBtn" title="Rescan local library">↻</button>
               <button type="button" class="btn ${auditionMode ? "active-pill" : ""}" id="capAuditionBtn" title="Keep browser open when clicking captures so you can compare them while playing">${auditionMode ? "Audition: On" : "Audition: Off"}</button>
               ${activePath ? `<button type="button" class="btn danger" id="capClear">Clear</button>` : ""}
@@ -3171,8 +3171,8 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
           try {
             const picked = await pickFolder(
               kind === "nam"
-                ? "Choose a Folder of .nam Captures to Copy into RigBuilder"
-                : "Choose a Folder of .wav IRs to Copy into RigBuilder",
+                ? "Choose a Folder of .nam Captures to Copy into RigFoundry"
+                : "Choose a Folder of .wav IRs to Copy into RigFoundry",
             );
             if (picked.ok && picked.path) {
               const res = await importCaptureFolder(kind, picked.path);
@@ -3227,7 +3227,7 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
         body.querySelector("#capConsolidateBtn")?.addEventListener("click", () => {
           openConfirmModal(
             "Consolidate Captures into Local Library",
-            `Copy all external/iCloud .nam & .wav captures referenced by your rigs, block presets${legacyDirCount > 0 ? `, and ${legacyDirCount} legacy external folder${legacyDirCount === 1 ? "" : "s"}` : ""} into RigBuilder's local library, and rewrite paths to portable relative paths? Original files are never deleted.`,
+            `Copy all external/iCloud .nam & .wav captures referenced by your rigs, block presets${legacyDirCount > 0 ? `, and ${legacyDirCount} legacy external folder${legacyDirCount === 1 ? "" : "s"}` : ""} into RigFoundry's local library, and rewrite paths to portable relative paths? Original files are never deleted.`,
             { confirmText: "Consolidate Locally" },
             async () => {
               const res = await consolidateCaptureLibrary(true);
@@ -3301,7 +3301,7 @@ export async function openCaptureBrowserModal(slot: number, kind: CaptureKind, c
       window.setTimeout(() => body.querySelector<HTMLInputElement>("#capQ")?.focus(), 30);
     },
     true,
-    "rigbuilder.modal.captures",
+    "rigfoundry.modal.captures",
   );
 }
 
@@ -3696,7 +3696,7 @@ export function openDiWavModal(state: FullStateDto) {
             const delName = btn.dataset.diName || "DI Loop";
             openConfirmModal(
               "Delete DI Loop",
-              `Permanently delete "${delName}.wav" from your RigBuilder DI folder?`,
+              `Permanently delete "${delName}.wav" from your RigFoundry DI folder?`,
               { confirmText: "Delete", danger: true },
               async () => {
                 await deleteDiFile(delPath);
@@ -4075,7 +4075,7 @@ export function openKnobMapModal(
       render();
     },
     true,
-    "rigbuilder.modalSize.knobMap",
+    "rigfoundry.modalSize.knobMap",
   );
 }
 
@@ -4277,7 +4277,7 @@ export function openBlockPresetsModal(opts: {
       render();
     },
     true,
-    "rigbuilder.modalSize.blockPresets",
+    "rigfoundry.modalSize.blockPresets",
   );
 }
 
@@ -4629,7 +4629,7 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
       const connectPeer = async () => {
         const cleanUrl = normalizePeerBaseUrl(peerUrl);
         if (!cleanUrl) {
-          errMsg = "Enter a peer RigBuilder URL (e.g. http://192.168.4.65:8787)";
+          errMsg = "Enter a peer RigFoundry URL (e.g. http://rig-unit.local:8787)";
           render();
           return;
         }
@@ -4862,7 +4862,7 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
               tab === "lan"
                 ? `
               <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-                <input type="text" class="input-field" id="syncPeerInput" value="${escapeHtml(peerUrl)}" placeholder="Peer RigBuilder URL, e.g. http://192.168.4.65:8787" style="flex:1;min-width:220px" />
+                <input type="text" class="input-field" id="syncPeerInput" value="${escapeHtml(peerUrl)}" placeholder="Peer RigFoundry URL, e.g. http://rig-unit.local:8787" style="flex:1;min-width:220px" />
                 <button type="button" class="btn primary" id="syncConnectBtn" ${busyMsg ? "disabled" : ""}>Connect &amp; Compare</button>
               </div>
 
@@ -5013,7 +5013,7 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
                   </button>
                 </div>
               `
-                  : `<div class="bp-empty">Enter another RigBuilder machine's LAN URL (such as your Linux floor unit <code>http://192.168.4.65:8787</code>) and click <strong>Connect &amp; Compare</strong> to preview cross-platform compatibility before syncing.</div>`
+                  : `<div class="bp-empty">Enter another RigFoundry machine's LAN URL (such as your Linux floor unit <code>http://rig-unit.local:8787</code>) and click <strong>Connect &amp; Compare</strong> to preview cross-platform compatibility before syncing.</div>`
               }
             `
                 : `
@@ -5177,7 +5177,7 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
             const a = document.createElement("a");
             a.href = URL.createObjectURL(blob);
             const stamp = new Date().toISOString().slice(0, 10);
-            a.download = `RigBuilder_Backup_${stamp}.rigbundle.json`;
+            a.download = `RigFoundry_Backup_${stamp}.rigbundle.json`;
             a.click();
             busyMsg = null;
             showToast("Exported portable .rigbundle.json backup", true);
@@ -5240,6 +5240,6 @@ export function openSyncModal(s: FullStateDto, onSynced?: () => void) {
         .catch(() => render());
     },
     true,
-    "rigbuilder.modalSize.sync",
+    "rigfoundry.modalSize.sync",
   );
 }

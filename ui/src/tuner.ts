@@ -1,7 +1,7 @@
 import { apiPost } from "./api/client";
 import type { TunerReading } from "./types";
 
-const MUTE_STORAGE_KEY = "rigbuilder.tunerMute";
+const MUTE_STORAGE_KEY = "rigfoundry.tunerMute";
 
 export class TunerOverlay {
   private el: HTMLElement | null = null;

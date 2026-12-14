@@ -13,7 +13,7 @@ fn db_to_lin(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
-/// Returns descriptors for all built-in RigBuilder Rust DSP blocks.
+/// Returns descriptors for all built-in RigFoundry Rust DSP blocks.
 pub fn builtin_catalog() -> Vec<PluginDescriptor> {
     vec![
         mk_desc("builtin:split", "Signal Splitter", PluginCategory::Utility),
@@ -36,7 +36,7 @@ fn mk_desc(uid: &str, name: &str, category: PluginCategory) -> PluginDescriptor 
     PluginDescriptor {
         uid: uid.into(),
         name: name.into(),
-        manufacturer: "RigBuilder".into(),
+        manufacturer: "RigFoundry".into(),
         format: PluginFormat::Builtin,
         category,
         path: "builtin".into(),
