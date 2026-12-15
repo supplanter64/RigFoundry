@@ -2,6 +2,14 @@
 
 A standalone **macOS & Linux** guitar multi-effects rig host built with a **Rust** real-time audio core, **Neural Amp Modeler (NAM)** & **IR** loaders, **AU / VST3 / LV2** plugin hosting, a **Tauri v2** desktop UI, and an embedded **LAN web server** for iPad/phone remote control and cross-platform rig sync.
 
+## Screenshots
+
+| Advanced Editor & NAM Signal Chain | Space Convolution Reverb (IR & EQ Visualizers) |
+| :---: | :---: |
+| ![RigFoundry Advanced Editor](docs/screenshots/editor-advanced.png) | ![RigFoundry Space Convolution Reverb](docs/screenshots/space-convolution.png) |
+| **Basic UI & Tape Echo** | **Stage Performance Mode (`/perform`)** |
+| ![RigFoundry Basic UI](docs/screenshots/editor-basic.png) | ![RigFoundry Performance Mode](docs/screenshots/performance-mode.png) |
+
 ## Highlights
 
 - **Real-Time Rust Audio Engine (`rig-dsp` + `rig-audio`)**
