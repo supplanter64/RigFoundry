@@ -114,6 +114,10 @@ EOF
 fi
 
 if [ "$NO_DEPLOY" -eq 1 ]; then
+  if [ -d "$ROOT_DIR/assets/starter" ]; then
+    rm -rf "$OUT_DIR/starter"
+    cp -R "$ROOT_DIR/assets/starter" "$OUT_DIR/starter"
+  fi
   echo "==> Built Linux x86_64 binaries in $OUT_DIR (skipping deploy)."
   file "$OUT_DIR/rig-server" "$OUT_DIR/rig-scan" 2>/dev/null || true
   ls -lh "$OUT_DIR"
@@ -121,9 +125,12 @@ if [ "$NO_DEPLOY" -eq 1 ]; then
 fi
 
 echo "==> 4/4 Deploying to $TARGET_HOST:~/$REMOTE_DIR ..."
-ssh "$TARGET_HOST" "mkdir -p ~/$REMOTE_DIR/ui/dist"
+ssh "$TARGET_HOST" "mkdir -p ~/$REMOTE_DIR/ui/dist ~/$REMOTE_DIR/starter"
 rsync -avz --progress "$OUT_DIR/" "$TARGET_HOST:~/$REMOTE_DIR/"
 rsync -avz --delete "$ROOT_DIR/ui/dist/" "$TARGET_HOST:~/$REMOTE_DIR/ui/dist/"
+if [ -d "$ROOT_DIR/assets/starter" ]; then
+  rsync -avz --delete "$ROOT_DIR/assets/starter/" "$TARGET_HOST:~/$REMOTE_DIR/starter/"
+fi
 
 echo "==> Installing systemd --user service (~/.config/systemd/user/rigfoundry-server.service)..."
 ssh "$TARGET_HOST" "bash -s" -- "$REMOTE_DIR" <<'REMOTE_SVC_EOF'

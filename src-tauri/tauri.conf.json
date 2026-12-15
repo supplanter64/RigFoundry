@@ -36,7 +36,8 @@
       "binaries/rig-scan"
     ],
     "resources": {
-      "../ui/dist": "ui"
+      "../ui/dist": "ui",
+      "../assets/starter": "starter"
     }
   }
 }

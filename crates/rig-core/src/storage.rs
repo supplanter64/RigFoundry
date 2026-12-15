@@ -628,8 +628,102 @@ impl Storage {
         Ok(fname)
     }
 
-    /// Seed starter rigs on first launch so the signal chain feels alive immediately.
+    /// Locate the bundled `starter/` directory containing default `.nam`, cab `.wav` IR,
+    /// and reverb convolution `.wav` assets across macOS `.app` bundles, Linux deployments,
+    /// and local dev checkouts.
+    pub fn discover_starter_assets_dir() -> Option<PathBuf> {
+        if let Ok(env_dir) = std::env::var("RIGFOUNDRY_STARTER_DIR") {
+            let p = PathBuf::from(env_dir);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                // macOS .app bundle: Contents/MacOS/<bin> -> Contents/Resources/starter
+                if let Some(contents_dir) = exe_dir.parent() {
+                    let mac_res = contents_dir.join("Resources").join("starter");
+                    if mac_res.is_dir() {
+                        return Some(mac_res);
+                    }
+                }
+                // Linux / standalone binary sibling: <app_dir>/starter
+                let sibling = exe_dir.join("starter");
+                if sibling.is_dir() {
+                    return Some(sibling);
+                }
+            }
+        }
+        // Workspace dev checkout fallback
+        let cwd_starter = PathBuf::from("assets").join("starter");
+        if cwd_starter.is_dir() {
+            return Some(cwd_starter);
+        }
+        let manifest_starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("starter");
+        if manifest_starter.is_dir() {
+            return Some(manifest_starter);
+        }
+        None
+    }
+
+    /// One-time copy of bundled starter `.nam`, `.wav` IR, and reverb convolution assets into
+    /// `<root>/{irs,nam,reverbs}` on first launch. Existing user files are never overwritten,
+    /// and a marker file ensures files intentionally deleted later are not recreated.
+    pub fn seed_starter_assets_from(&self, starter_dir: &Path) -> Result<usize> {
+        let marker = self.root.join(".starter_assets_seeded_v1");
+        if marker.exists() || !starter_dir.is_dir() {
+            return Ok(0);
+        }
+
+        fn copy_missing_tree(src: &Path, dst: &Path, copied: &mut usize) -> Result<()> {
+            if !src.is_dir() {
+                return Ok(());
+            }
+            fs::create_dir_all(dst)?;
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let src_path = entry.path();
+                let dst_path = dst.join(&name);
+                if src_path.is_dir() {
+                    copy_missing_tree(&src_path, &dst_path, copied)?;
+                } else if src_path.is_file() && !dst_path.exists() {
+                    fs::copy(&src_path, &dst_path).with_context(|| {
+                        format!(
+                            "Failed to copy starter asset {} -> {}",
+                            src_path.display(),
+                            dst_path.display()
+                        )
+                    })?;
+                    *copied += 1;
+                }
+            }
+            Ok(())
+        }
+
+        let mut copied = 0usize;
+        for sub in ["irs", "nam", "reverbs"] {
+            let src_sub = starter_dir.join(sub);
+            if src_sub.is_dir() {
+                copy_missing_tree(&src_sub, &self.root.join(sub), &mut copied)?;
+            }
+        }
+        let _ = fs::write(&marker, b"1\n");
+        Ok(copied)
+    }
+
+    /// Seed starter assets & starter rigs on first launch so the signal chain feels alive immediately.
     pub fn ensure_starter_data(&self) -> Result<Rig> {
+        if let Some(starter_dir) = Self::discover_starter_assets_dir() {
+            let _ = self.seed_starter_assets_from(&starter_dir);
+        }
         let existing = self.list_rigs()?;
         if let Some(first) = existing.into_iter().next() {
             return Ok(first);
@@ -941,5 +1035,39 @@ impl Storage {
         self.save_setlist(&setlist)?;
 
         Ok(rig1)
+    }
+}
+
+#[cfg(test)]
+mod starter_asset_tests {
+    use super::*;
+
+    #[test]
+    fn test_starter_assets_seed_once_without_overwriting() {
+        let tmp = std::env::temp_dir().join(format!("rigfoundry_starter_test_{}", Uuid::new_v4()));
+        let storage = Storage::new(tmp.clone()).unwrap();
+        let starter = Storage::discover_starter_assets_dir()
+            .expect("workspace assets/starter directory should be discoverable");
+
+        // Pre-place a custom file with the same name as a starter IR to verify no overwrite
+        let existing_ir = storage.irs_dir().join("GB25.wav");
+        fs::write(&existing_ir, b"CUSTOM_USER_IR").unwrap();
+
+        let copied = storage.seed_starter_assets_from(&starter).unwrap();
+        assert_eq!(copied, 5, "Expected 5 missing starter files copied (skipping pre-existing GB25.wav)");
+        assert_eq!(fs::read(&existing_ir).unwrap(), b"CUSTOM_USER_IR");
+        assert!(storage.nam_dir().join("63 AC30 GB.nam").is_file());
+        assert!(storage.nam_dir().join("63 AC30 NC.nam").is_file());
+        assert!(storage.nam_dir().join("65 Dlx.nam").is_file());
+        assert!(storage.nam_dir().join("MG OD.nam").is_file());
+        assert!(storage.reverbs_dir().join("Convolutions/Spacee.wav").is_file());
+
+        // Delete one seeded file and re-run: marker prevents re-creating user-deleted files
+        fs::remove_file(storage.nam_dir().join("MG OD.nam")).unwrap();
+        let copied_again = storage.seed_starter_assets_from(&starter).unwrap();
+        assert_eq!(copied_again, 0);
+        assert!(!storage.nam_dir().join("MG OD.nam").exists());
+
+        let _ = fs::remove_dir_all(tmp);
     }
 }
