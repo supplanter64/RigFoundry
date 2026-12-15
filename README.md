@@ -177,6 +177,11 @@ RigFoundry/
 - `1`–`6`: Trigger Footswitch / Scene pads (Performance Mode)
 - `Shift + Drag` on knobs: Fine parameter adjustment · `Double-click`: Reset to default
 
+## Credits & Contributors
+
+- **supplanter64** — Architect, Engineer, and UX Designer
+- **Gemini Code Assist** — Coding Assistant & Contributor
+
 ## License & Third-Party Notices
 
 - RigFoundry's original source code is licensed under the **MIT License** — see [LICENSE](LICENSE).
