@@ -1828,6 +1828,38 @@ fn test_midi_cc_tap_tempo_four_taps_and_single_shot_zero() {
 }
 
 #[test]
+fn test_starter_rigs_auto_select_default_di_loops() {
+    let dir = std::env::temp_dir().join(format!("rigfoundry-default-di-{}", Uuid::new_v4()));
+    let storage = Storage::new(dir.clone()).unwrap();
+    let engine = RigEngine::new(storage).unwrap();
+
+    // First starter rig ("63 AC30 Crunch") auto-selects Short Rhythm.wav on startup
+    let st1 = engine.full_state();
+    assert_eq!(st1.rig.name, "63 AC30 Crunch");
+    assert_eq!(st1.test_wav_name.as_deref(), Some("Short Rhythm"));
+
+    // Switching to "65 Deluxe Ambient" auto-selects Slow Ambient.wav
+    let ambient = st1
+        .rigs
+        .iter()
+        .find(|r| r.name == "65 Deluxe Ambient")
+        .expect("65 Deluxe Ambient starter rig")
+        .id
+        .clone();
+    engine.load_rig_by_id(&ambient).unwrap();
+    let st2 = engine.full_state();
+    assert_eq!(st2.rig.name, "65 Deluxe Ambient");
+    assert_eq!(st2.test_wav_name.as_deref(), Some("Slow Ambient"));
+
+    // Switching back to "63 AC30 Crunch" restores Short Rhythm.wav
+    engine.load_rig_by_id(&st1.rig.id).unwrap();
+    let st3 = engine.full_state();
+    assert_eq!(st3.test_wav_name.as_deref(), Some("Short Rhythm"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 #[ignore = "Inspects parameter metadata on installed host AU/VST3 plugins"]
 fn inspect_real_plugin_param_types() {
     let real_storage = Storage::new(Storage::default_root()).unwrap();

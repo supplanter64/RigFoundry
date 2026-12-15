@@ -757,6 +757,10 @@ pub struct Rig {
     /// When true, switching into this rig flushes all delay/reverb tails from the previous rig.
     #[serde(default)]
     pub clear_spillover: bool,
+    /// Optional default DI loop WAV associated with this rig (portable relative path like
+    /// `"di/Short Rhythm.wav"` or absolute path). Auto-selected when loading this rig if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_di_wav: Option<String>,
     /// Fixed 12-slot signal chain (None = empty slot).
     pub slots: Vec<Option<SlotBlock>>,
     #[serde(default)]
@@ -779,6 +783,7 @@ impl Rig {
             mix: MixConfig::default(),
             output: OutputConfig::default(),
             clear_spillover: false,
+            default_di_wav: None,
             slots: vec![None; DEFAULT_SLOTS],
             footswitches: FootswitchAssignment::default_bank(6),
             expression_pedals: Vec::new(),

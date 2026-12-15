@@ -419,7 +419,11 @@ impl Storage {
             return PathBuf::new();
         }
         let norm = trimmed.replace('\\', "/");
-        if norm.starts_with("nam/") || norm.starts_with("irs/") || norm.starts_with("reverbs/") {
+        if norm.starts_with("nam/")
+            || norm.starts_with("irs/")
+            || norm.starts_with("reverbs/")
+            || norm.starts_with("di/")
+        {
             let clean = Self::sanitize_rel_subpath(&norm);
             return self.root.join(clean);
         }
@@ -745,6 +749,7 @@ impl Storage {
         rig1.color = "#f59e0b".into();
         rig1.tempo_bpm = 112.0;
         rig1.routing = RoutingTopology::Straight;
+        rig1.default_di_wav = Some("di/Short Rhythm.wav".into());
         rig1.slots[0] = Some(SlotBlock {
             plugin_uid: "builtin:compressor".into(),
             name: "Optical Comp".into(),
@@ -753,7 +758,7 @@ impl Storage {
             category: PluginCategory::Dynamics,
             enabled: true,
             lane: 0,
-            strip: SlotStrip::default(),
+            strip: SlotStrip { level_db: -6.0, ..SlotStrip::default() },
             params: HashMap::from([(0, 0.35), (1, 0.4), (2, 0.5)]),
             pinned_params: vec![0, 1, 2],
             param_labels: HashMap::new(),
@@ -806,40 +811,20 @@ impl Storage {
                 (1, 0.50),
                 (2, 0.52),
                 (3, 0.52),
-                (4, 0.62),
+                (4, 0.58453125),
                 (5, 1.0),
             ]),
             pinned_params: vec![0, 1, 2, 3, 4],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
             state_b64: None,
-            file_path: Some("nam/63 AC30 NC.nam".into()),
+            file_path: Some("nam/63 AC30 GB.nam".into()),
             preset_name: None,
-            custom_name: Some("63 AC30 NC".into()),
+            custom_name: Some("63 AC30 GB".into()),
             custom_category: None,
             custom_color: None,
         });
-        rig1.slots[3] = Some(SlotBlock {
-            plugin_uid: "builtin:ir_cab".into(),
-            name: "IR Cab Loader".into(),
-            manufacturer: "RigFoundry".into(),
-            format: PluginFormat::Builtin,
-            category: PluginCategory::Cab,
-            enabled: true,
-            lane: 0,
-            strip: SlotStrip::default(),
-            params: HashMap::from([(0, 0.15), (1, 0.45), (2, 0.50)]),
-            pinned_params: vec![0, 1, 2],
-            param_labels: HashMap::new(),
-            param_overrides: HashMap::new(),
-            state_b64: None,
-            file_path: Some("irs/GB25.wav".into()),
-            preset_name: None,
-            custom_name: Some("GB25 Cab".into()),
-            custom_category: None,
-            custom_color: None,
-        });
-        rig1.slots[5] = Some(SlotBlock {
+        rig1.slots[4] = Some(SlotBlock {
             plugin_uid: "builtin:chorus".into(),
             name: "Dimension Chorus".into(),
             manufacturer: "RigFoundry".into(),
@@ -859,7 +844,7 @@ impl Storage {
             custom_category: None,
             custom_color: None,
         });
-        rig1.slots[6] = Some(SlotBlock {
+        rig1.slots[5] = Some(SlotBlock {
             plugin_uid: "builtin:delay".into(),
             name: "Tape Echo".into(),
             manufacturer: "RigFoundry".into(),
@@ -872,7 +857,7 @@ impl Storage {
                 (0, 0.24),
                 (1, 0.38),
                 (2, 0.55),
-                (3, 0.30),
+                (3, 0.2073698),
                 (4, 0.22),
                 (5, 0.0),
                 (6, 5.0 / 18.0),
@@ -889,7 +874,7 @@ impl Storage {
             custom_category: None,
             custom_color: None,
         });
-        rig1.slots[8] = Some(SlotBlock {
+        rig1.slots[7] = Some(SlotBlock {
             plugin_uid: "builtin:conv_reverb".into(),
             name: "Space Convolution".into(),
             manufacturer: "RigFoundry".into(),
@@ -936,9 +921,8 @@ impl Storage {
                     (0, SceneSlotState::On),
                     (1, SceneSlotState::Off),
                     (2, SceneSlotState::On),
-                    (3, SceneSlotState::On),
+                    (4, SceneSlotState::On),
                     (5, SceneSlotState::On),
-                    (6, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -951,9 +935,8 @@ impl Storage {
                     (0, SceneSlotState::On),
                     (1, SceneSlotState::On),
                     (2, SceneSlotState::On),
-                    (3, SceneSlotState::On),
+                    (4, SceneSlotState::Off),
                     (5, SceneSlotState::Off),
-                    (6, SceneSlotState::Off),
                 ]),
             },
             FootswitchAssignment {
@@ -966,9 +949,8 @@ impl Storage {
                     (0, SceneSlotState::On),
                     (1, SceneSlotState::On),
                     (2, SceneSlotState::On),
-                    (3, SceneSlotState::On),
-                    (5, SceneSlotState::Off),
-                    (6, SceneSlotState::On),
+                    (4, SceneSlotState::Off),
+                    (5, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -984,7 +966,7 @@ impl Storage {
                 label: "DELAY".into(),
                 color: "#3ddc97".into(),
                 mode: "stomp".into(),
-                target_slot: Some(6),
+                target_slot: Some(5),
                 scene_slots: HashMap::new(),
             },
             FootswitchAssignment {
@@ -992,7 +974,7 @@ impl Storage {
                 label: "CHORUS".into(),
                 color: "#3b82f6".into(),
                 mode: "stomp".into(),
-                target_slot: Some(5),
+                target_slot: Some(4),
                 scene_slots: HashMap::new(),
             },
         ];
@@ -1002,6 +984,7 @@ impl Storage {
         rig2.color = "#3b82f6".into();
         rig2.tempo_bpm = 74.0;
         rig2.routing = RoutingTopology::Straight;
+        rig2.default_di_wav = Some("di/Slow Ambient.wav".into());
         rig2.slots[0] = Some(SlotBlock {
             plugin_uid: "builtin:compressor".into(),
             name: "Optical Comp".into(),
@@ -1011,7 +994,7 @@ impl Storage {
             enabled: true,
             lane: 0,
             strip: SlotStrip::default(),
-            params: HashMap::from([(0, 0.5), (1, 0.5), (2, 0.55)]),
+            params: HashMap::from([(0, 0.5), (1, 0.5), (2, 0.41453126)]),
             pinned_params: vec![0, 1, 2],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
@@ -1032,11 +1015,11 @@ impl Storage {
             lane: 0,
             strip: SlotStrip::default(),
             params: HashMap::from([
-                (0, 0.38),
+                (0, 0.32041666),
                 (1, 0.50),
                 (2, 0.50),
                 (3, 0.52),
-                (4, 0.62),
+                (4, 0.654375),
                 (5, 1.0),
             ]),
             pinned_params: vec![0, 1, 2, 3, 4],
@@ -1058,7 +1041,7 @@ impl Storage {
             enabled: true,
             lane: 0,
             strip: SlotStrip { mix: 0.45, ..SlotStrip::default() },
-            params: HashMap::from([(0, 0.25), (1, 0.6)]),
+            params: HashMap::from([(0, 0.07421875), (1, 0.32317713)]),
             pinned_params: vec![0, 1],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
@@ -1075,7 +1058,7 @@ impl Storage {
             manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Delay,
-            enabled: true,
+            enabled: false,
             lane: 0,
             strip: SlotStrip { mix: 1.0, ..SlotStrip::default() },
             params: HashMap::from([
@@ -1192,8 +1175,9 @@ mod starter_asset_tests {
         let storage = Storage::new(tmp.clone()).unwrap();
         let first = storage.ensure_starter_data().unwrap();
         assert_eq!(first.name, "63 AC30 Crunch");
+        assert_eq!(first.default_di_wav.as_deref(), Some("di/Short Rhythm.wav"));
         assert!(
-            !first.slots[8].as_ref().expect("Spacee Reverb slot").enabled,
+            !first.slots[7].as_ref().expect("Spacee Reverb slot").enabled,
             "Spacee Reverb should be disabled by default in 63 AC30 Crunch"
         );
 
@@ -1202,6 +1186,14 @@ mod starter_asset_tests {
 
         let mut referenced_files: Vec<String> = Vec::new();
         for rig in &rigs {
+            if let Some(di) = &rig.default_di_wav {
+                assert!(
+                    storage.resolve_resource_path(di).is_file(),
+                    "Starter rig '{}' references missing default DI '{}'",
+                    rig.name,
+                    di
+                );
+            }
             for slot in rig.slots.iter().flatten() {
                 if let Some(fp) = &slot.file_path {
                     assert!(
@@ -1215,10 +1207,12 @@ mod starter_asset_tests {
             }
         }
         assert!(referenced_files.iter().any(|p| p == "nam/MG OD.nam"));
-        assert!(referenced_files.iter().any(|p| p == "nam/63 AC30 NC.nam"));
-        assert!(referenced_files.iter().any(|p| p == "irs/GB25.wav"));
+        assert!(referenced_files.iter().any(|p| p == "nam/63 AC30 GB.nam"));
         assert!(referenced_files.iter().any(|p| p == "reverbs/Convolutions/Spacee.wav"));
         assert!(referenced_files.iter().any(|p| p == "nam/65 Dlx.nam"));
+        let ambient = rigs.iter().find(|r| r.name == "65 Deluxe Ambient").unwrap();
+        assert_eq!(ambient.default_di_wav.as_deref(), Some("di/Slow Ambient.wav"));
+        assert!(!ambient.slots[4].as_ref().expect("Tape Echo slot").enabled);
 
         let _ = fs::remove_dir_all(tmp);
     }

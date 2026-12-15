@@ -184,6 +184,7 @@ export interface Rig {
   slots: (SlotBlock | null)[];
   footswitches: FootswitchAssignment[];
   expression_pedals?: ExpressionPedalAssignment[];
+  default_di_wav?: string | null;
   updated_at: string;
 }
 

@@ -463,10 +463,17 @@ impl RigEngine {
                 });
             drop(cfg_guard);
 
-            // Pre-load last used (or newest) recorded DI WAV loop if present
-            if let Some(p) = initial_wav {
-                if let Ok(clip) = CustomWavClip::load_from_wav(std::path::Path::new(&p)) {
-                    engine.audio.lock().handle.set_custom_wav(Some(Arc::new(clip)));
+            // If the active rig defines a default DI loop, prefer it on startup; otherwise pre-load
+            // last used (or newest) recorded DI WAV loop if present.
+            let startup_rig = engine.active_rig.lock().clone();
+            if startup_rig.default_di_wav.is_some() {
+                engine.apply_rig_default_di(&startup_rig);
+            }
+            if engine.audio.lock().handle.custom_wav().is_none() {
+                if let Some(p) = initial_wav {
+                    if let Ok(clip) = CustomWavClip::load_from_wav(std::path::Path::new(&p)) {
+                        engine.audio.lock().handle.set_custom_wav(Some(Arc::new(clip)));
+                    }
                 }
             }
         }
@@ -1757,6 +1764,7 @@ impl RigEngine {
             cfg.last_rig_id = Some(live_rig.id.clone());
             let _ = self.storage.save_config(&cfg);
         }
+        self.apply_rig_default_di(&live_rig);
         self.emit_state_changed();
         Ok(())
     }
@@ -4536,6 +4544,33 @@ impl RigEngine {
             }
         }
         self.emit_state_changed();
+    }
+
+    /// If `rig.default_di_wav` points to an existing WAV file, select & pre-load it for DI Loop
+    /// (keeps current play/stop state: if stopped it is ready to play; if playing it swaps cleanly).
+    fn apply_rig_default_di(&self, rig: &Rig) {
+        let Some(ref raw) = rig.default_di_wav else { return; };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let resolved = self.storage.resolve_resource_path(trimmed);
+        if !resolved.is_file() {
+            return;
+        }
+        let resolved_str = resolved.to_string_lossy().to_string();
+        let already_selected = self.config.lock().test_wav_path.as_deref() == Some(resolved_str.as_str());
+        if already_selected && self.audio.lock().handle.custom_wav().is_some() {
+            return;
+        }
+        if let Ok(clip) = CustomWavClip::load_from_wav(&resolved) {
+            {
+                let a = self.audio.lock();
+                a.handle.set_custom_wav(Some(Arc::new(clip)));
+                a.handle.set_test_style(TestGuitarStyle::CustomWav);
+            }
+            self.record_recent_di_wav(&resolved_str);
+        }
     }
 
     pub fn load_test_wav_file(&self, path: &str, auto_play: bool) -> Result<()> {
