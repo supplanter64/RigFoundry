@@ -28,7 +28,31 @@ A standalone **macOS & Linux** guitar multi-effects rig host built with a **Rust
   - **Performance Mode (`/perform`)** with giant rig readout, prev/next stepping (`←`/`→`), LED-bar Stomp/Scene pads, tap tempo button, full-screen Tuner (`T`), and scannable **LAN QR code** for iPad/phone control over Wi-Fi.
   - **Smart Desktop Startup**: When launching `rigfoundry-app` while a background `rig-server` (e.g. `systemd --user`) is already running, a startup dialog lets you **Connect to Existing Server** (zero audio interruption) or **Start New Server**.
 
-## Quick Start (macOS)
+## Install on macOS (Apple Silicon & Intel)
+
+Pre-built **Universal (`arm64` + `x86_64`)** macOS builds are published on [GitHub Releases](https://github.com/supplanter64/RigFoundry/releases/latest). On first launch, RigFoundry automatically seeds bundled starter `.nam` captures, a speaker cabinet IR (`.wav`), and a convolution reverb impulse (`.wav`) into `~/Library/Application Support/RigFoundry/` (never overwriting your own files) and wires them into two ready-to-play starter rigs.
+
+### Option A — Homebrew Cask (Recommended)
+
+```sh
+brew install --cask supplanter64/tap/rigfoundry
+```
+
+The Homebrew cask downloads the Universal DMG and clears macOS Gatekeeper quarantine automatically after installation.
+
+### Option B — Direct Universal DMG Download
+
+1. Download `RigFoundry_<version>_universal.dmg` from [GitHub Releases](https://github.com/supplanter64/RigFoundry/releases/latest).
+2. Open the DMG and drag **RigFoundry.app** into `/Applications` (or `~/Applications`).
+3. Because RigFoundry is ad-hoc signed rather than notarized with a paid Apple Developer subscription, run this once in Terminal before first launch so macOS Gatekeeper does not quarantine the app:
+
+```sh
+xattr -cr /Applications/RigFoundry.app
+```
+
+*(If you dragged it to `~/Applications`, run `xattr -cr ~/Applications/RigFoundry.app` instead.)*
+
+## Build from Source (macOS)
 
 ### Prerequisites
 - Rust toolchain (pinned via `rust-toolchain.toml`)
@@ -131,6 +155,7 @@ RigFoundry/
 ├── Cargo.toml                  # Rust workspace root
 ├── LICENSE                     # MIT License
 ├── rust-toolchain.toml         # Pinned Rust toolchain
+├── assets/starter/             # Bundled first-launch starter NAM captures, cab IRs & reverb IRs
 ├── scripts/deploy-linux.sh     # Docker cross-compile & SSH/rsync Linux deploy script
 ├── crates/
 │   ├── rig-core/               # Rig/Setlist/Scene/MIDI/UI-profile model, Undo/Redo, drafts, JSON storage

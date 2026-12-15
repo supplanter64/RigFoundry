@@ -1262,6 +1262,9 @@ impl RigEngine {
                                         meta.file_path = Some(fp.clone());
                                     }
                                 }
+                            } else if meta.file_path.is_some() {
+                                let _ = proc.set_file("");
+                                meta.file_path = None;
                             }
                             // Skip redundant param storm on AU/VST3 when state_b64 already restored everything!
                             if !state_restored
@@ -2056,11 +2059,20 @@ impl RigEngine {
         let sr = sr_u32 as f64;
         let max_bs = handle.buffer_size() as usize;
 
-        let (desc, shared, mut meta) = if let Some((mut pooled_meta, pooled_proc)) =
+        let pooled = if uid.starts_with("builtin:") {
+            None
+        } else {
             self.take_warm_plugin(uid, sr_u32, max_bs, None, None)
-        {
+        };
+        let (desc, shared, mut meta) = if let Some((mut pooled_meta, pooled_proc)) = pooled {
             if let Some(d) = self.plugin_host.catalog().into_iter().find(|p| p.uid == uid) {
-                pooled_proc.lock().reset();
+                {
+                    let mut p = pooled_proc.lock();
+                    if pooled_meta.file_path.is_some() {
+                        let _ = p.set_file("");
+                    }
+                    p.reset();
+                }
                 pooled_meta.file_path = None;
                 pooled_meta.state_hash = None;
                 (d, pooled_proc, pooled_meta)

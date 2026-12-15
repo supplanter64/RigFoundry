@@ -729,7 +729,7 @@ impl Storage {
             return Ok(first);
         }
 
-        let mut rig1 = Rig::new_empty("Classic Crunch Studio");
+        let mut rig1 = Rig::new_empty("63 AC30 Crunch");
         rig1.color = "#f59e0b".into();
         rig1.tempo_bpm = 112.0;
         rig1.routing = RoutingTopology::Straight;
@@ -754,36 +754,90 @@ impl Storage {
             custom_color: None,
         });
         rig1.slots[1] = Some(SlotBlock {
-            plugin_uid: "builtin:overdrive".into(),
-            name: "Tube Screamer".into(),
+            plugin_uid: "builtin:nam".into(),
+            name: "Tube Amp / NAM".into(),
             manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
-            category: PluginCategory::Distortion,
+            category: PluginCategory::Amp,
             enabled: true,
             lane: 0,
             strip: SlotStrip::default(),
-            params: HashMap::from([(0, 0.45), (1, 0.55), (2, 0.6)]),
-            pinned_params: vec![0, 1, 2],
+            params: HashMap::from([
+                (0, 0.40),
+                (1, 0.50),
+                (2, 0.50),
+                (3, 0.50),
+                (4, 0.75),
+                (5, 1.0),
+            ]),
+            pinned_params: vec![0, 1, 2, 3, 4],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
             state_b64: None,
-            file_path: None,
+            file_path: Some("nam/MG OD.nam".into()),
             preset_name: None,
-            custom_name: None,
-            custom_category: None,
+            custom_name: Some("MG OD".into()),
+            custom_category: Some(PluginCategory::Distortion),
             custom_color: None,
         });
         rig1.slots[2] = Some(SlotBlock {
-            plugin_uid: "builtin:eq3".into(),
-            name: "Tone Shaper EQ".into(),
+            plugin_uid: "builtin:nam".into(),
+            name: "Tube Amp / NAM".into(),
             manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
-            category: PluginCategory::Eq,
+            category: PluginCategory::Amp,
             enabled: true,
             lane: 0,
             strip: SlotStrip::default(),
-            params: HashMap::from([(0, 0.52), (1, 0.56), (2, 0.54)]),
+            params: HashMap::from([
+                (0, 0.40),
+                (1, 0.50),
+                (2, 0.52),
+                (3, 0.52),
+                (4, 0.62),
+                (5, 1.0),
+            ]),
+            pinned_params: vec![0, 1, 2, 3, 4],
+            param_labels: HashMap::new(),
+            param_overrides: HashMap::new(),
+            state_b64: None,
+            file_path: Some("nam/63 AC30 NC.nam".into()),
+            preset_name: None,
+            custom_name: Some("63 AC30 NC".into()),
+            custom_category: None,
+            custom_color: None,
+        });
+        rig1.slots[3] = Some(SlotBlock {
+            plugin_uid: "builtin:ir_cab".into(),
+            name: "IR Cab Loader".into(),
+            manufacturer: "RigFoundry".into(),
+            format: PluginFormat::Builtin,
+            category: PluginCategory::Cab,
+            enabled: true,
+            lane: 0,
+            strip: SlotStrip::default(),
+            params: HashMap::from([(0, 0.15), (1, 0.45), (2, 0.50)]),
             pinned_params: vec![0, 1, 2],
+            param_labels: HashMap::new(),
+            param_overrides: HashMap::new(),
+            state_b64: None,
+            file_path: Some("irs/GB25.wav".into()),
+            preset_name: None,
+            custom_name: Some("GB25 Cab".into()),
+            custom_category: None,
+            custom_color: None,
+        });
+        rig1.slots[5] = Some(SlotBlock {
+            plugin_uid: "builtin:chorus".into(),
+            name: "Dimension Chorus".into(),
+            manufacturer: "RigFoundry".into(),
+            format: PluginFormat::Builtin,
+            category: PluginCategory::Modulation,
+            enabled: false,
+            lane: 0,
+            strip: SlotStrip { mix: 0.45, ..SlotStrip::default() },
+            params: HashMap::from([(0, 0.30), (1, 0.50)]),
+            pinned_params: vec![0, 1],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
             state_b64: None,
@@ -793,7 +847,7 @@ impl Storage {
             custom_category: None,
             custom_color: None,
         });
-        rig1.slots[4] = Some(SlotBlock {
+        rig1.slots[6] = Some(SlotBlock {
             plugin_uid: "builtin:delay".into(),
             name: "Tape Echo".into(),
             manufacturer: "RigFoundry".into(),
@@ -806,11 +860,12 @@ impl Storage {
                 (0, 0.24),
                 (1, 0.38),
                 (2, 0.55),
-                (3, 0.32),
+                (3, 0.30),
                 (4, 0.22),
                 (5, 0.0),
                 (6, 5.0 / 18.0),
                 (7, 0.5),
+                (8, 1.0),
             ]),
             pinned_params: vec![0, 1, 2, 3, 4, 5, 6],
             param_labels: HashMap::new(),
@@ -823,42 +878,38 @@ impl Storage {
             custom_color: None,
         });
         rig1.slots[8] = Some(SlotBlock {
-            plugin_uid: "builtin:chorus".into(),
-            name: "Dimension Chorus".into(),
-            manufacturer: "RigFoundry".into(),
-            format: PluginFormat::Builtin,
-            category: PluginCategory::Modulation,
-            enabled: false,
-            lane: 0,
-            strip: SlotStrip { mix: 0.5, ..SlotStrip::default() },
-            params: HashMap::from([(0, 0.3), (1, 0.5)]),
-            pinned_params: vec![0, 1],
-            param_labels: HashMap::new(),
-            param_overrides: HashMap::new(),
-            state_b64: None,
-            file_path: None,
-            preset_name: None,
-            custom_name: None,
-            custom_category: None,
-            custom_color: None,
-        });
-        rig1.slots[10] = Some(SlotBlock {
-            plugin_uid: "builtin:reverb".into(),
-            name: "Studio Plate".into(),
+            plugin_uid: "builtin:conv_reverb".into(),
+            name: "Space Convolution".into(),
             manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Reverb,
             enabled: true,
             lane: 0,
-            strip: SlotStrip { mix: 0.25, ..SlotStrip::default() },
-            params: HashMap::from([(0, 0.55), (1, 0.45)]),
-            pinned_params: vec![0, 1],
+            strip: SlotStrip { mix: 1.0, ..SlotStrip::default() },
+            params: HashMap::from([
+                (0, 0.0),
+                (1, 0.28),
+                (2, 0.06),
+                (3, 1.0),
+                (4, 0.20),
+                (5, 0.55),
+                (6, 0.667),
+                (7, 0.0),
+                (8, 0.50),
+                (9, 12.0 / 18.0),
+                (10, 12.0 / 18.0),
+                (11, 0.0),
+                (12, 0.15),
+                (13, 0.38),
+                (14, 1.0),
+            ]),
+            pinned_params: vec![1, 2, 3, 4, 5, 11, 12],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
             state_b64: None,
-            file_path: None,
+            file_path: Some("reverbs/Convolutions/Spacee.wav".into()),
             preset_name: None,
-            custom_name: None,
+            custom_name: Some("Spacee Reverb".into()),
             custom_category: None,
             custom_color: None,
         });
@@ -872,9 +923,11 @@ impl Storage {
                 scene_slots: HashMap::from([
                     (0, SceneSlotState::On),
                     (1, SceneSlotState::Off),
-                    (4, SceneSlotState::On),
+                    (2, SceneSlotState::On),
+                    (3, SceneSlotState::On),
+                    (5, SceneSlotState::On),
+                    (6, SceneSlotState::On),
                     (8, SceneSlotState::On),
-                    (10, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -886,9 +939,11 @@ impl Storage {
                 scene_slots: HashMap::from([
                     (0, SceneSlotState::On),
                     (1, SceneSlotState::On),
-                    (4, SceneSlotState::Off),
-                    (8, SceneSlotState::Off),
-                    (10, SceneSlotState::On),
+                    (2, SceneSlotState::On),
+                    (3, SceneSlotState::On),
+                    (5, SceneSlotState::Off),
+                    (6, SceneSlotState::Off),
+                    (8, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -900,14 +955,16 @@ impl Storage {
                 scene_slots: HashMap::from([
                     (0, SceneSlotState::On),
                     (1, SceneSlotState::On),
-                    (4, SceneSlotState::On),
-                    (8, SceneSlotState::Off),
-                    (10, SceneSlotState::On),
+                    (2, SceneSlotState::On),
+                    (3, SceneSlotState::On),
+                    (5, SceneSlotState::Off),
+                    (6, SceneSlotState::On),
+                    (8, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
                 index: 3,
-                label: "DRIVE".into(),
+                label: "MG OD".into(),
                 color: "#f59e0b".into(),
                 mode: "stomp".into(),
                 target_slot: Some(1),
@@ -918,7 +975,7 @@ impl Storage {
                 label: "DELAY".into(),
                 color: "#3ddc97".into(),
                 mode: "stomp".into(),
-                target_slot: Some(4),
+                target_slot: Some(6),
                 scene_slots: HashMap::new(),
             },
             FootswitchAssignment {
@@ -926,13 +983,13 @@ impl Storage {
                 label: "CHORUS".into(),
                 color: "#3b82f6".into(),
                 mode: "stomp".into(),
-                target_slot: Some(8),
+                target_slot: Some(5),
                 scene_slots: HashMap::new(),
             },
         ];
         self.save_rig(&mut rig1)?;
 
-        let mut rig2 = Rig::new_empty("Ambient Clean Swell");
+        let mut rig2 = Rig::new_empty("65 Deluxe Ambient");
         rig2.color = "#3b82f6".into();
         rig2.tempo_bpm = 74.0;
         rig2.routing = RoutingTopology::Straight;
@@ -953,6 +1010,33 @@ impl Storage {
             file_path: None,
             preset_name: None,
             custom_name: None,
+            custom_category: None,
+            custom_color: None,
+        });
+        rig2.slots[1] = Some(SlotBlock {
+            plugin_uid: "builtin:nam".into(),
+            name: "Tube Amp / NAM".into(),
+            manufacturer: "RigFoundry".into(),
+            format: PluginFormat::Builtin,
+            category: PluginCategory::Amp,
+            enabled: true,
+            lane: 0,
+            strip: SlotStrip::default(),
+            params: HashMap::from([
+                (0, 0.38),
+                (1, 0.50),
+                (2, 0.50),
+                (3, 0.52),
+                (4, 0.62),
+                (5, 1.0),
+            ]),
+            pinned_params: vec![0, 1, 2, 3, 4],
+            param_labels: HashMap::new(),
+            param_overrides: HashMap::new(),
+            state_b64: None,
+            file_path: Some("nam/65 Dlx.nam".into()),
+            preset_name: None,
+            custom_name: Some("65 Deluxe".into()),
             custom_category: None,
             custom_color: None,
         });
@@ -994,6 +1078,7 @@ impl Storage {
                 (5, 1.0),
                 (6, 7.0 / 18.0), // 1/8 dotted synced to 74 BPM!
                 (7, 0.5),
+                (8, 1.0),
             ]),
             pinned_params: vec![0, 1, 2, 3, 4, 5, 6],
             param_labels: HashMap::new(),
@@ -1006,22 +1091,38 @@ impl Storage {
             custom_color: None,
         });
         rig2.slots[5] = Some(SlotBlock {
-            plugin_uid: "builtin:reverb".into(),
-            name: "Studio Plate".into(),
+            plugin_uid: "builtin:conv_reverb".into(),
+            name: "Space Convolution".into(),
             manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Reverb,
             enabled: true,
             lane: 0,
-            strip: SlotStrip { mix: 0.45, ..SlotStrip::default() },
-            params: HashMap::from([(0, 0.78), (1, 0.4)]),
-            pinned_params: vec![0, 1],
+            strip: SlotStrip { mix: 1.0, ..SlotStrip::default() },
+            params: HashMap::from([
+                (0, 1.0), // Another World fallback if file removed
+                (1, 0.44),
+                (2, 0.10),
+                (3, 1.0),
+                (4, 0.22),
+                (5, 0.58),
+                (6, 0.78),
+                (7, 0.0),
+                (8, 0.50),
+                (9, 12.0 / 18.0),
+                (10, 12.0 / 18.0),
+                (11, 0.22),
+                (12, 0.32),
+                (13, 0.36),
+                (14, 1.0),
+            ]),
+            pinned_params: vec![1, 2, 3, 4, 5, 11, 12],
             param_labels: HashMap::new(),
             param_overrides: HashMap::new(),
             state_b64: None,
-            file_path: None,
+            file_path: Some("reverbs/Convolutions/Spacee.wav".into()),
             preset_name: None,
-            custom_name: None,
+            custom_name: Some("Spacee Ambient".into()),
             custom_category: None,
             custom_color: None,
         });
@@ -1067,6 +1168,39 @@ mod starter_asset_tests {
         let copied_again = storage.seed_starter_assets_from(&starter).unwrap();
         assert_eq!(copied_again, 0);
         assert!(!storage.nam_dir().join("MG OD.nam").exists());
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_starter_rigs_wire_seeded_assets() {
+        let tmp = std::env::temp_dir().join(format!("rigfoundry_starter_rigs_{}", Uuid::new_v4()));
+        let storage = Storage::new(tmp.clone()).unwrap();
+        let first = storage.ensure_starter_data().unwrap();
+        assert_eq!(first.name, "63 AC30 Crunch");
+
+        let rigs = storage.list_rigs().unwrap();
+        assert_eq!(rigs.len(), 2);
+
+        let mut referenced_files: Vec<String> = Vec::new();
+        for rig in &rigs {
+            for slot in rig.slots.iter().flatten() {
+                if let Some(fp) = &slot.file_path {
+                    assert!(
+                        storage.resolve_resource_path(fp).is_file(),
+                        "Starter rig '{}' references missing seeded asset '{}'",
+                        rig.name,
+                        fp
+                    );
+                    referenced_files.push(fp.clone());
+                }
+            }
+        }
+        assert!(referenced_files.iter().any(|p| p == "nam/MG OD.nam"));
+        assert!(referenced_files.iter().any(|p| p == "nam/63 AC30 NC.nam"));
+        assert!(referenced_files.iter().any(|p| p == "irs/GB25.wav"));
+        assert!(referenced_files.iter().any(|p| p == "reverbs/Convolutions/Spacee.wav"));
+        assert!(referenced_files.iter().any(|p| p == "nam/65 Dlx.nam"));
 
         let _ = fs::remove_dir_all(tmp);
     }
