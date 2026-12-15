@@ -75,6 +75,7 @@ pub fn build_router(engine: Arc<RigEngine>, ui_dist_dir: Option<PathBuf>) -> Rou
         .route("/api/app/confirm-close", post(confirm_app_close))
         .route("/api/rigs/color", post(set_rig_color))
         .route("/api/rigs/spillover", post(set_rig_spillover))
+        .route("/api/rigs/default-di", post(set_rig_default_di))
         .route("/api/rigs/tempo", post(set_tempo))
         .route("/api/setlists/save", post(save_setlist))
         .route("/api/setlists/delete", post(delete_setlist))
@@ -646,6 +647,17 @@ struct SpilloverReq { clear_spillover: bool }
 async fn set_rig_spillover(State(eng): State<Arc<RigEngine>>, Json(req): Json<SpilloverReq>) -> ApiResult {
     eng.set_rig_clear_spillover(req.clear_spillover);
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DefaultDiReq {
+    #[serde(default)]
+    default_di_wav: Option<String>,
+}
+
+async fn set_rig_default_di(State(eng): State<Arc<RigEngine>>, Json(req): Json<DefaultDiReq>) -> ApiResult {
+    let stored = eng.set_rig_default_di(req.default_di_wav)?;
+    Ok(Json(json!({ "ok": true, "default_di_wav": stored })))
 }
 
 #[derive(Deserialize)]

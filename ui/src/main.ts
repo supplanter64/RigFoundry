@@ -1616,16 +1616,24 @@ function render() {
                   <select class="test-style-sel" id="lanTestStyle" title="Last 7 played DI guitar loops" style="max-width:165px">
                     ${(() => {
                       const recent = (s.recent_di_wavs || []).slice(0, 7);
+                      const rigDef = s.rig.default_di_wav || null;
+                      const isDef = (p: string | null | undefined) => {
+                        if (!rigDef || !p) return false;
+                        const a = rigDef.replace(/\\/g, "/");
+                        const b = p.replace(/\\/g, "/");
+                        return a === b || (a.startsWith("di/") && b.endsWith("/" + a));
+                      };
+                      const defActions = `${s.test_wav_path && !isDef(s.test_wav_path) ? `<option value="__set_default__">★ Set Current as Rig Default</option>` : ""}${rigDef ? `<option value="__clear_default__">✕ Clear Rig Default DI</option>` : ""}`;
                       if (recent.length === 0) {
-                        return `<option value="" selected>No DI loops yet…</option><option value="__browse__">Browse / Import .wav…</option>`;
+                        return `<option value="" selected>No DI loops yet…</option>${defActions}<option value="__browse__">Browse / Import .wav…</option>`;
                       }
                       const opts = recent
                         .map(
                           (d) =>
-                            `<option value="${escapeHtml(d.path)}" ${s.test_wav_path === d.path ? "selected" : ""}>${escapeHtml(d.name)}</option>`,
+                            `<option value="${escapeHtml(d.path)}" ${s.test_wav_path === d.path ? "selected" : ""}>${isDef(d.path) ? "★ " : ""}${escapeHtml(d.name)}</option>`,
                         )
                         .join("");
-                      return `${opts}<option value="__browse__">Browse / Manage DI Loops…</option>`;
+                      return `${opts}${defActions}<option value="__browse__">Browse / Manage DI Loops…</option>`;
                     })()}
                   </select>
                   <button type="button" class="btn" id="lanRenameDiBtn" title="Rename current DI loop" ${s.test_wav_path ? "" : "disabled"} style="padding:5px 7px;font-size:12px;border-left:1px solid var(--btn-line)">✎</button>
@@ -1883,16 +1891,24 @@ function render() {
             <select class="test-style-sel ${s.test_tone ? "playing" : ""}" id="quickTestStyle" aria-label="Recent DI guitar loops" style="max-width:210px">
               ${(() => {
                 const recent = (s.recent_di_wavs || []).slice(0, 7);
+                const rigDef = s.rig.default_di_wav || null;
+                const isDef = (p: string | null | undefined) => {
+                  if (!rigDef || !p) return false;
+                  const a = rigDef.replace(/\\/g, "/");
+                  const b = p.replace(/\\/g, "/");
+                  return a === b || (a.startsWith("di/") && b.endsWith("/" + a));
+                };
+                const defActions = `${s.test_wav_path && !isDef(s.test_wav_path) ? `<option value="__set_default__">★ Set Current as Rig Default</option>` : ""}${rigDef ? `<option value="__clear_default__">✕ Clear Rig Default DI</option>` : ""}`;
                 if (recent.length === 0) {
-                  return `<option value="" selected>No DI loops yet…</option><option value="__browse__">Browse / Import .wav…</option>`;
+                  return `<option value="" selected>No DI loops yet…</option>${defActions}<option value="__browse__">Browse / Import .wav…</option>`;
                 }
                 const opts = recent
                   .map(
                     (d) =>
-                      `<option value="${escapeHtml(d.path)}" ${s.test_wav_path === d.path ? "selected" : ""}>${escapeHtml(d.name)}</option>`,
+                      `<option value="${escapeHtml(d.path)}" ${s.test_wav_path === d.path ? "selected" : ""}>${isDef(d.path) ? "★ " : ""}${escapeHtml(d.name)}</option>`,
                   )
                   .join("");
-                return `${opts}<option value="__browse__">Browse / Manage DI Loops…</option>`;
+                return `${opts}${defActions}<option value="__browse__">Browse / Manage DI Loops…</option>`;
               })()}
             </select>
             <button type="button" class="btn" id="quickRenameDiBtn" title="Rename current DI loop" ${s.test_wav_path ? "" : "disabled"} style="padding:5px 8px;border-left:1px solid var(--btn-line)">✎</button>
@@ -3459,6 +3475,18 @@ function wireHeaderEvents(s: FullStateDto) {
   };
   const changeDiLoop = (e: Event) => {
     const val = (e.target as HTMLSelectElement).value;
+    if (val === "__set_default__") {
+      if (s.test_wav_path) {
+        apiPost("/api/rigs/default-di", { default_di_wav: s.test_wav_path });
+      }
+      render();
+      return;
+    }
+    if (val === "__clear_default__") {
+      apiPost("/api/rigs/default-di", { default_di_wav: null });
+      render();
+      return;
+    }
     if (!val || val === "__browse__") {
       openDiWavModal(s);
       render();

@@ -1981,6 +1981,67 @@ impl RigEngine {
         self.emit_state_changed();
     }
 
+    pub fn set_rig_default_di(&self, path: Option<String>) -> Result<Option<String>> {
+        let normalized = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let resolved = self.storage.resolve_resource_path(raw);
+                if !resolved.is_file() {
+                    return Err(anyhow!("DI loop file not found: {}", raw));
+                }
+                let stored = if let (Ok(di_canon), Ok(file_canon)) = (
+                    std::fs::canonicalize(self.storage.di_dir()),
+                    std::fs::canonicalize(&resolved),
+                ) {
+                    if let Ok(rel) = file_canon.strip_prefix(&di_canon) {
+                        format!("di/{}", rel.to_string_lossy().replace('\\', "/"))
+                    } else {
+                        resolved.to_string_lossy().to_string()
+                    }
+                } else if let Ok(rel) = resolved.strip_prefix(self.storage.di_dir()) {
+                    format!("di/{}", rel.to_string_lossy().replace('\\', "/"))
+                } else {
+                    resolved.to_string_lossy().to_string()
+                };
+                Some(stored)
+            }
+            None => None,
+        };
+
+        let (snap, rig_name) = {
+            let mut rig = self.active_rig.lock();
+            rig.default_di_wav = normalized.clone();
+            (rig.clone(), rig.name.clone())
+        };
+        let label = match &normalized {
+            Some(p) => {
+                let stem = std::path::Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("DI Loop");
+                format!("Default DI: {}", stem)
+            }
+            None => "Clear Default DI".into(),
+        };
+        self.record_rig_edit(&label, None, snap.clone());
+        if normalized.is_some() {
+            self.apply_rig_default_di(&snap);
+        }
+        self.emit_state_changed();
+        match &normalized {
+            Some(p) => {
+                let stem = std::path::Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("DI Loop");
+                self.emit_toast(format!("Default DI for '{}' set to {} (Save rig to persist)", rig_name, stem), true);
+            }
+            None => {
+                self.emit_toast(format!("Cleared default DI for '{}' (Save rig to persist)", rig_name), true);
+            }
+        }
+        Ok(normalized)
+    }
+
     pub fn delete_rig(&self, id: &str) -> Result<()> {
         self.storage.delete_rig(id)?;
         // Remove deleted rig from any setlists that referenced it

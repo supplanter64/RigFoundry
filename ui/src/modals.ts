@@ -3539,6 +3539,20 @@ export function openDiWavModal(state: FullStateDto) {
       let loading = true;
       let activePath = state.test_wav_path;
       let activeName = state.test_wav_name;
+      let rigDefaultDi = state.rig.default_di_wav || null;
+
+      const isRigDefault = (filePath: string) => {
+        if (!rigDefaultDi) return false;
+        const a = rigDefaultDi.replace(/\\/g, "/");
+        const b = filePath.replace(/\\/g, "/");
+        return a === b || (a.startsWith("di/") && b.endsWith("/" + a));
+      };
+      const defaultDiDisplayName = () => {
+        if (!rigDefaultDi) return "";
+        const norm = rigDefaultDi.replace(/\\/g, "/");
+        const base = norm.split("/").pop() || norm;
+        return base.replace(/\.wav$/i, "");
+      };
 
       const reloadFiles = () => {
         getDiFiles()
@@ -3570,6 +3584,10 @@ export function openDiWavModal(state: FullStateDto) {
                   Supports 16/24/32-bit PCM &amp; 32-bit float mono/stereo WAV at any sample rate. Loops seamlessly through your rig.
                 </div>
                 ${activeName ? `<div style="font-size:11px;color:var(--accent);margin-top:4px">Currently loaded: <b>${escapeHtml(activeName)}</b></div>` : ""}
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span>Default for <b>${escapeHtml(state.rig.name)}</b>: ${rigDefaultDi ? `<b style="color:var(--accent)">★ ${escapeHtml(defaultDiDisplayName())}</b>` : "None"}</span>
+                  ${rigDefaultDi ? `<button type="button" class="btn" id="diClearRigDefaultBtn" style="padding:2px 7px;font-size:10px">Clear</button>` : ""}
+                </div>
               </div>
               <label class="btn primary" style="cursor:pointer;flex:none">
                 Import .wav File…
@@ -3598,6 +3616,7 @@ export function openDiWavModal(state: FullStateDto) {
                                 <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">${escapeHtml(f.name)}</span>
                                 <span class="pill">${escapeHtml(f.folder)}</span>
                               </button>
+                              <button type="button" class="btn ${isRigDefault(f.path) ? "primary" : ""}" data-di-default="${escapeHtml(f.path)}" title="${isRigDefault(f.path) ? "Clear as default DI for this rig" : "Set as default DI for this rig"}" style="padding:4px 8px;font-size:12px;flex:none">${isRigDefault(f.path) ? "★" : "☆"}</button>
                               <button type="button" class="btn" data-di-rename="${escapeHtml(f.path)}" data-di-name="${escapeHtml(f.name)}" title="Rename DI loop" style="padding:4px 8px;font-size:12px;flex:none">✎</button>
                               ${
                                 f.deletable
@@ -3658,6 +3677,38 @@ export function openDiWavModal(state: FullStateDto) {
             try {
               await apiPost("/api/audio/test-tone", { wav_path: btn.dataset.diPath!, active: true });
               close();
+            } catch {
+              // toast shown by apiPost
+            }
+          });
+        });
+
+        body.querySelector("#diClearRigDefaultBtn")?.addEventListener("click", async () => {
+          try {
+            await apiPost("/api/rigs/default-di", { default_di_wav: null });
+            rigDefaultDi = null;
+            render();
+          } catch {
+            // toast shown by apiPost
+          }
+        });
+
+        body.querySelectorAll<HTMLButtonElement>("[data-di-default]").forEach((btn) => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const targetPath = btn.dataset.diDefault!;
+            const nextVal = isRigDefault(targetPath) ? null : targetPath;
+            try {
+              const res = await apiPost<{ ok: boolean; default_di_wav: string | null }>("/api/rigs/default-di", {
+                default_di_wav: nextVal,
+              });
+              rigDefaultDi = res.default_di_wav;
+              if (nextVal) {
+                activePath = targetPath;
+                const match = files.find((f) => f.path === targetPath);
+                if (match) activeName = match.name;
+              }
+              render();
             } catch {
               // toast shown by apiPost
             }

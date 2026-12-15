@@ -1856,6 +1856,17 @@ fn test_starter_rigs_auto_select_default_di_loops() {
     let st3 = engine.full_state();
     assert_eq!(st3.test_wav_name.as_deref(), Some("Short Rhythm"));
 
+    // User can bind another DI loop as the rig's default (normalized to portable di/...), save, and clear it
+    let finger_abs = dir.join("di").join("Finger Slop.wav").to_string_lossy().to_string();
+    let stored = engine.set_rig_default_di(Some(finger_abs)).unwrap();
+    assert_eq!(stored.as_deref(), Some("di/Finger Slop.wav"));
+    assert_eq!(engine.full_state().rig.default_di_wav.as_deref(), Some("di/Finger Slop.wav"));
+    assert_eq!(engine.full_state().test_wav_name.as_deref(), Some("Finger Slop"));
+
+    let cleared = engine.set_rig_default_di(None).unwrap();
+    assert_eq!(cleared, None);
+    assert_eq!(engine.full_state().rig.default_di_wav, None);
+
     let _ = std::fs::remove_dir_all(dir);
 }
 
