@@ -30,7 +30,7 @@ A standalone **macOS & Linux** guitar multi-effects rig host built with a **Rust
 
 ## Install on macOS (Apple Silicon & Intel)
 
-Pre-built **Universal (`arm64` + `x86_64`)** macOS builds are published on [GitHub Releases](https://github.com/supplanter64/RigFoundry/releases/latest). On first launch, RigFoundry automatically seeds bundled starter `.nam` captures, a speaker cabinet IR (`.wav`), and a convolution reverb impulse (`.wav`) into `~/Library/Application Support/RigFoundry/` (never overwriting your own files) and wires them into two ready-to-play starter rigs.
+Pre-built **Universal (`arm64` + `x86_64`)** macOS builds are published on [GitHub Releases](https://github.com/supplanter64/RigFoundry/releases/latest). On first launch, RigFoundry automatically seeds bundled starter `.nam` captures, a speaker cabinet IR (`.wav`), a convolution reverb impulse (`.wav`), and ready-to-play guitar DI loops (`di/*.wav`) into `~/Library/Application Support/RigFoundry/` (never overwriting your own files) and wires them into two starter rigs.
 
 ### Option A — Homebrew Cask (Recommended)
 
@@ -155,7 +155,7 @@ RigFoundry/
 ├── Cargo.toml                  # Rust workspace root
 ├── LICENSE                     # MIT License
 ├── rust-toolchain.toml         # Pinned Rust toolchain
-├── assets/starter/             # Bundled first-launch starter NAM captures, cab IRs & reverb IRs
+├── assets/starter/             # Bundled first-launch starter NAM captures, cab IRs, reverb IRs & DI loops
 ├── scripts/deploy-linux.sh     # Docker cross-compile & SSH/rsync Linux deploy script
 ├── crates/
 │   ├── rig-core/               # Rig/Setlist/Scene/MIDI/UI-profile model, Undo/Redo, drafts, JSON storage

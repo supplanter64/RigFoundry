@@ -670,12 +670,11 @@ impl Storage {
         None
     }
 
-    /// One-time copy of bundled starter `.nam`, `.wav` IR, and reverb convolution assets into
-    /// `<root>/{irs,nam,reverbs}` on first launch. Existing user files are never overwritten,
-    /// and a marker file ensures files intentionally deleted later are not recreated.
+    /// One-time copy of bundled starter `.nam`, `.wav` IR, reverb convolution, and DI loop assets
+    /// into `<root>/{irs,nam,reverbs,di}` on first launch. Existing user files are never overwritten,
+    /// and marker files ensure files intentionally deleted later are not recreated.
     pub fn seed_starter_assets_from(&self, starter_dir: &Path) -> Result<usize> {
-        let marker = self.root.join(".starter_assets_seeded_v1");
-        if marker.exists() || !starter_dir.is_dir() {
+        if !starter_dir.is_dir() {
             return Ok(0);
         }
 
@@ -709,13 +708,26 @@ impl Storage {
         }
 
         let mut copied = 0usize;
-        for sub in ["irs", "nam", "reverbs"] {
-            let src_sub = starter_dir.join(sub);
-            if src_sub.is_dir() {
-                copy_missing_tree(&src_sub, &self.root.join(sub), &mut copied)?;
+        let marker = self.root.join(".starter_assets_seeded_v1");
+        if !marker.exists() {
+            for sub in ["irs", "nam", "reverbs"] {
+                let src_sub = starter_dir.join(sub);
+                if src_sub.is_dir() {
+                    copy_missing_tree(&src_sub, &self.root.join(sub), &mut copied)?;
+                }
             }
+            let _ = fs::write(&marker, b"1\n");
         }
-        let _ = fs::write(&marker, b"1\n");
+
+        let di_marker = self.root.join(".starter_di_seeded_v1");
+        if !di_marker.exists() {
+            let src_di = starter_dir.join("di");
+            if src_di.is_dir() {
+                copy_missing_tree(&src_di, &self.root.join("di"), &mut copied)?;
+            }
+            let _ = fs::write(&di_marker, b"1\n");
+        }
+
         Ok(copied)
     }
 
@@ -883,7 +895,7 @@ impl Storage {
             manufacturer: "RigFoundry".into(),
             format: PluginFormat::Builtin,
             category: PluginCategory::Reverb,
-            enabled: true,
+            enabled: false,
             lane: 0,
             strip: SlotStrip { mix: 1.0, ..SlotStrip::default() },
             params: HashMap::from([
@@ -927,7 +939,6 @@ impl Storage {
                     (3, SceneSlotState::On),
                     (5, SceneSlotState::On),
                     (6, SceneSlotState::On),
-                    (8, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -943,7 +954,6 @@ impl Storage {
                     (3, SceneSlotState::On),
                     (5, SceneSlotState::Off),
                     (6, SceneSlotState::Off),
-                    (8, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -959,7 +969,6 @@ impl Storage {
                     (3, SceneSlotState::On),
                     (5, SceneSlotState::Off),
                     (6, SceneSlotState::On),
-                    (8, SceneSlotState::On),
                 ]),
             },
             FootswitchAssignment {
@@ -1155,19 +1164,24 @@ mod starter_asset_tests {
         fs::write(&existing_ir, b"CUSTOM_USER_IR").unwrap();
 
         let copied = storage.seed_starter_assets_from(&starter).unwrap();
-        assert_eq!(copied, 5, "Expected 5 missing starter files copied (skipping pre-existing GB25.wav)");
+        assert_eq!(copied, 8, "Expected 8 missing starter files copied (skipping pre-existing GB25.wav)");
         assert_eq!(fs::read(&existing_ir).unwrap(), b"CUSTOM_USER_IR");
         assert!(storage.nam_dir().join("63 AC30 GB.nam").is_file());
         assert!(storage.nam_dir().join("63 AC30 NC.nam").is_file());
         assert!(storage.nam_dir().join("65 Dlx.nam").is_file());
         assert!(storage.nam_dir().join("MG OD.nam").is_file());
         assert!(storage.reverbs_dir().join("Convolutions/Spacee.wav").is_file());
+        assert!(storage.di_dir().join("Finger Slop.wav").is_file());
+        assert!(storage.di_dir().join("Short Rhythm.wav").is_file());
+        assert!(storage.di_dir().join("Slow Ambient.wav").is_file());
 
-        // Delete one seeded file and re-run: marker prevents re-creating user-deleted files
+        // Delete seeded files and re-run: markers prevent re-creating user-deleted files
         fs::remove_file(storage.nam_dir().join("MG OD.nam")).unwrap();
+        fs::remove_file(storage.di_dir().join("Short Rhythm.wav")).unwrap();
         let copied_again = storage.seed_starter_assets_from(&starter).unwrap();
         assert_eq!(copied_again, 0);
         assert!(!storage.nam_dir().join("MG OD.nam").exists());
+        assert!(!storage.di_dir().join("Short Rhythm.wav").exists());
 
         let _ = fs::remove_dir_all(tmp);
     }
@@ -1178,6 +1192,10 @@ mod starter_asset_tests {
         let storage = Storage::new(tmp.clone()).unwrap();
         let first = storage.ensure_starter_data().unwrap();
         assert_eq!(first.name, "63 AC30 Crunch");
+        assert!(
+            !first.slots[8].as_ref().expect("Spacee Reverb slot").enabled,
+            "Spacee Reverb should be disabled by default in 63 AC30 Crunch"
+        );
 
         let rigs = storage.list_rigs().unwrap();
         assert_eq!(rigs.len(), 2);

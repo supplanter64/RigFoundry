@@ -433,7 +433,7 @@ impl RigEngine {
                         }
                     }
                 }
-                di_files.sort_by(|a, b| b.0.cmp(&a.0));
+                di_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 for (_, p) in di_files {
                     if !seeded.contains(&p) {
                         seeded.push(p);
@@ -443,6 +443,9 @@ impl RigEngine {
                     }
                 }
                 if !seeded.is_empty() {
+                    if cfg_guard.test_wav_path.is_none() {
+                        cfg_guard.test_wav_path = seeded.first().cloned();
+                    }
                     cfg_guard.recent_di_wavs = seeded;
                     let _ = engine.storage.save_config(&cfg_guard);
                 }
