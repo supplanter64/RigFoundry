@@ -2,6 +2,12 @@
 
 A standalone **macOS & Linux** guitar multi-effects rig host built with a **Rust** real-time audio core, **Neural Amp Modeler (NAM)** & **IR** loaders, **AU / VST3 / LV2** plugin hosting, a **Tauri v2** desktop UI, and an embedded **LAN web server** for iPad/phone remote control and cross-platform rig sync.
 
+## About This Project
+
+RigFoundry was built primarily for myself. After years of using hardware floor units and computer software for playing guitar, it represents my vision of what I want in my own standalone multi-effects guitar processor. It is a little complex, some things could certainly be laid out better, and it will continue to change as I test and use it at home and live.
+
+Issues and Pull Requests are currently closed—I may open up the Discussions area later, but I'm sorry I don't have the time to respond to issues or pull requests right now. I'm sharing RigFoundry under the MIT License primarily for anyone who wants to give it a try, learn more about building real-time audio code in Rust, or fork it (whether coding manually or vibe-coding with AI) to mold it into your own custom rig builder.
+
 ## Screenshots
 
 | Advanced Editor & NAM Signal Chain | Space Convolution Reverb (IR & EQ Visualizers) |
