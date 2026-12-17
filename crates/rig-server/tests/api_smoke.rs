@@ -72,6 +72,22 @@ fn test_engine_rig_lifecycle_and_scenes() {
     engine.set_global_eq_live(eq.clone(), true);
     assert!(rx.try_recv().is_ok(), "commit EQ update should broadcast StateChanged");
 
+    // Slot EQ & Mix Strip live updates apply immediately without spamming StateChanged; commit emits StateChanged
+    while rx.try_recv().is_ok() {}
+    let mut slot_strip = engine.full_state().rig.slots[0].as_ref().unwrap().strip.clone();
+    slot_strip.eq_enabled = true;
+    slot_strip.input_gain_db = 3.5;
+    slot_strip.mid_gain_db = 4.2;
+    engine.set_slot_strip_live(0, slot_strip.clone(), false).unwrap();
+    assert!(rx.try_recv().is_err(), "live slot strip update should not broadcast StateChanged");
+    let st_live_strip = engine.full_state();
+    let s0 = &st_live_strip.rig.slots[0].as_ref().unwrap().strip;
+    assert!(s0.eq_enabled);
+    assert!((s0.input_gain_db - 3.5).abs() < 1e-4);
+    assert!((s0.mid_gain_db - 4.2).abs() < 1e-4);
+    engine.set_slot_strip_live(0, slot_strip, true).unwrap();
+    assert!(rx.try_recv().is_ok(), "commit slot strip update should broadcast StateChanged");
+
     // Global EQ presets save & delete persist cleanly
     let preset = engine.save_global_eq_preset("FRFR Live".into(), eq).unwrap();
     assert!(engine.full_state().config.global_eq_presets.iter().any(|p| p.id == preset.id));

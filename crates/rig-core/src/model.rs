@@ -240,6 +240,9 @@ impl RoutingTopology {
 pub struct SlotStrip {
     /// Wet/dry mix (0.0 = 100% dry, 1.0 = 100% wet).
     pub mix: f32,
+    /// Pre-block input gain in dB (-18.0..+18.0).
+    #[serde(default)]
+    pub input_gain_db: f32,
     /// Output trim in dB (-24.0..+12.0).
     pub level_db: f32,
     /// Invert left phase.
@@ -264,6 +267,7 @@ impl Default for SlotStrip {
     fn default() -> Self {
         Self {
             mix: 1.0,
+            input_gain_db: 0.0,
             level_db: 0.0,
             phase_l: false,
             phase_r: false,

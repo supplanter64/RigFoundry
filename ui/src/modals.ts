@@ -24,6 +24,16 @@ import {
   type DiFileEntry,
 } from "./api/client";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_COLOR, CATEGORY_LABEL, categoryGlyphSvg } from "./icons";
+import {
+  bandwidthFreqs,
+  biquadMagDb,
+  computeBiquadCoeffs,
+  fmtEqDb,
+  fmtEqFreq,
+  freqToNoteName,
+  qFromBandwidthHandle,
+  snapEqFreq,
+} from "./eq_graph";
 import { escapeHtml, parseNumberToken } from "./knobs";
 import {
   slotDisplayName,
@@ -41,6 +51,7 @@ import {
   type PluginFormat,
   type SceneSlotState,
   type SlotBlock,
+  type SlotStrip,
   type UiMode,
   type UiProfilesConfig,
   type UiVisibilityConfig,
@@ -964,82 +975,6 @@ export function openAudioSettingsModal(initialState: FullStateDto) {
 }
 
 // ---- 3. Global 4-Band Parametric EQ Modal ----
-interface BiquadCoeffs {
-  b0: number;
-  b1: number;
-  b2: number;
-  a1: number;
-  a2: number;
-}
-
-function computeBiquadCoeffs(mode: string, sr: number, freqHz: number, qIn: number, gainDb: number): BiquadCoeffs {
-  const safeSr = Math.max(8000, sr);
-  const freq = Math.max(15, Math.min(safeSr * 0.45, freqHz));
-  const q = Math.max(0.2, Math.min(12.0, qIn));
-  const w0 = (2 * Math.PI * freq) / safeSr;
-  const cosW0 = Math.cos(w0);
-  const sinW0 = Math.sin(w0);
-  const alpha = sinW0 / (2 * q);
-  const aLin = Math.pow(10, gainDb / 40);
-
-  let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
-  if (mode === "low_shelf") {
-    const twoSqrtAAlpha = 2 * Math.sqrt(aLin) * alpha;
-    b0 = aLin * (aLin + 1 - (aLin - 1) * cosW0 + twoSqrtAAlpha);
-    b1 = 2 * aLin * (aLin - 1 - (aLin + 1) * cosW0);
-    b2 = aLin * (aLin + 1 - (aLin - 1) * cosW0 - twoSqrtAAlpha);
-    a0 = aLin + 1 + (aLin - 1) * cosW0 + twoSqrtAAlpha;
-    a1 = -2 * (aLin - 1 + (aLin + 1) * cosW0);
-    a2 = aLin + 1 + (aLin - 1) * cosW0 - twoSqrtAAlpha;
-  } else if (mode === "high_shelf") {
-    const twoSqrtAAlpha = 2 * Math.sqrt(aLin) * alpha;
-    b0 = aLin * (aLin + 1 + (aLin - 1) * cosW0 + twoSqrtAAlpha);
-    b1 = -2 * aLin * (aLin - 1 + (aLin + 1) * cosW0);
-    b2 = aLin * (aLin + 1 + (aLin - 1) * cosW0 - twoSqrtAAlpha);
-    a0 = aLin + 1 - (aLin - 1) * cosW0 + twoSqrtAAlpha;
-    a1 = 2 * (aLin - 1 - (aLin + 1) * cosW0);
-    a2 = aLin + 1 - (aLin - 1) * cosW0 - twoSqrtAAlpha;
-  } else if (mode === "low_cut") {
-    b0 = (1 + cosW0) * 0.5;
-    b1 = -(1 + cosW0);
-    b2 = (1 + cosW0) * 0.5;
-    a0 = 1 + alpha;
-    a1 = -2 * cosW0;
-    a2 = 1 - alpha;
-  } else if (mode === "high_cut") {
-    b0 = (1 - cosW0) * 0.5;
-    b1 = 1 - cosW0;
-    b2 = (1 - cosW0) * 0.5;
-    a0 = 1 + alpha;
-    a1 = -2 * cosW0;
-    a2 = 1 - alpha;
-  } else {
-    // peak
-    b0 = 1 + alpha * aLin;
-    b1 = -2 * cosW0;
-    b2 = 1 - alpha * aLin;
-    a0 = 1 + alpha / aLin;
-    a1 = -2 * cosW0;
-    a2 = 1 - alpha / aLin;
-  }
-  const invA0 = 1 / a0;
-  return { b0: b0 * invA0, b1: b1 * invA0, b2: b2 * invA0, a1: a1 * invA0, a2: a2 * invA0 };
-}
-
-function biquadMagDb(c: BiquadCoeffs, sr: number, freqHz: number): number {
-  const w = (2 * Math.PI * freqHz) / Math.max(8000, sr);
-  const cosW = Math.cos(w);
-  const sinW = Math.sin(w);
-  const cos2W = Math.cos(2 * w);
-  const sin2W = Math.sin(2 * w);
-  const numRe = c.b0 + c.b1 * cosW + c.b2 * cos2W;
-  const numIm = -c.b1 * sinW - c.b2 * sin2W;
-  const denRe = 1 + c.a1 * cosW + c.a2 * cos2W;
-  const denIm = -c.a1 * sinW - c.a2 * sin2W;
-  const magSq = (numRe * numRe + numIm * numIm) / Math.max(1e-12, denRe * denRe + denIm * denIm);
-  return 10 * Math.log10(Math.max(1e-12, magSq));
-}
-
 let globalEqModalOpen = false;
 let activeSpectrumSink: ((bins: number[] | undefined) => void) | null = null;
 
@@ -1140,9 +1075,20 @@ const BUILTIN_EQ_PRESETS: GlobalEqPreset[] = [
 
 export function openGlobalEqModal(state: FullStateDto) {
   const eq: GlobalEqConfig = JSON.parse(JSON.stringify(state.config.global_eq));
+  const initialSnapshot: GlobalEqConfig = JSON.parse(JSON.stringify(eq));
+  let compareOriginal = false;
+  let editedBeforeCompare: GlobalEqConfig | null = null;
   const sr = state.config.sample_rate || 48000;
 
   const BAND_COLORS = ["#38bdf8", "#f59e0b", "#a855f7", "#ec4899"];
+  const MODE_OPTIONS: [string, string, string][] = [
+    ["low_cut", "Low Cut", "LC"],
+    ["low_shelf", "Low Shelf", "LS"],
+    ["peak", "Peak", "PK"],
+    ["high_shelf", "High Shelf", "HS"],
+    ["high_cut", "High Cut", "HC"],
+  ];
+  const MODE_LABEL: Record<string, string> = Object.fromEntries(MODE_OPTIONS.map(([v, l]) => [v, l]));
   const FREQ_SLIDER_MIN = 20;
   const FREQ_SLIDER_MAX = 18000;
   const LN_MIN = Math.log(FREQ_SLIDER_MIN);
@@ -1150,33 +1096,28 @@ export function openGlobalEqModal(state: FullStateDto) {
 
   const freqToSlider = (f: number) =>
     Math.round(((Math.log(Math.max(FREQ_SLIDER_MIN, Math.min(FREQ_SLIDER_MAX, f))) - LN_MIN) / (LN_MAX - LN_MIN)) * 1000);
-  const snapFreq = (f: number) => {
-    const clamped = Math.max(FREQ_SLIDER_MIN, Math.min(FREQ_SLIDER_MAX, f));
-    if (clamped < 200) return Math.round(clamped);
-    if (clamped < 2000) return Math.round(clamped / 5) * 5;
-    return Math.round(clamped / 10) * 10;
-  };
+  const snapFreq = (f: number) => snapEqFreq(f, FREQ_SLIDER_MIN, FREQ_SLIDER_MAX);
   const sliderToFreq = (v: number) => snapFreq(Math.exp(LN_MIN + (Math.max(0, Math.min(1000, v)) / 1000) * (LN_MAX - LN_MIN)));
-  const fmtFreq = (f: number) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
-  const fmtDb = (db: number) => `${db > 0.05 ? "+" : ""}${db.toFixed(1)} dB`;
+  const fmtFreq = fmtEqFreq;
+  const fmtDb = fmtEqDb;
   const isCutMode = (mode: string) => mode === "low_cut" || mode === "high_cut";
 
-  // SVG plot geometry
-  const W = 680, H = 190;
-  const padL = 36, padR = 14, padT = 14, padB = 24;
+  // High-detail SVG plot geometry with selectable vertical dB zoom
+  const W = 760, H = 264;
+  const padL = 40, padR = 36, padT = 22, padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const fPlotMin = Math.log(20);
   const fPlotMax = Math.log(20000);
-  const dbRange = 18; // ±18 dB display range
+  let dbRange = 18; // selectable: 6, 12, 18, 24 dB
   const toX = (f: number) => padL + ((Math.log(Math.max(20, Math.min(20000, f))) - fPlotMin) / (fPlotMax - fPlotMin)) * plotW;
   const fromX = (x: number) => Math.exp(fPlotMin + Math.max(0, Math.min(1, (x - padL) / plotW)) * (fPlotMax - fPlotMin));
   const toY = (db: number) => padT + ((dbRange - Math.max(-dbRange, Math.min(dbRange, db))) / (2 * dbRange)) * plotH;
   const fromY = (y: number) => dbRange - Math.max(0, Math.min(1, (y - padT) / plotH)) * (2 * dbRange);
   const zeroY = toY(0);
 
-  // Precompute 160 log-spaced frequencies across 20 Hz .. 20 kHz
-  const CURVE_N = 160;
+  // Precompute 240 log-spaced frequencies across 20 Hz .. 20 kHz for razor-sharp curves
+  const CURVE_N = 240;
   const curveFreqs: number[] = [];
   const curveXs: number[] = [];
   for (let i = 0; i < CURVE_N; i++) {
@@ -1192,6 +1133,7 @@ export function openGlobalEqModal(state: FullStateDto) {
   let pendingCommit = false;
   let dirtyUncommitted = false;
   let wheelCommitTimer: number | null = null;
+  let keyHandler: ((ke: KeyboardEvent) => void) | null = null;
 
   const setEqOpenHighlight = (open: boolean) => {
     globalEqModalOpen = open;
@@ -1210,6 +1152,7 @@ export function openGlobalEqModal(state: FullStateDto) {
   };
 
   let rtaEnabled = true;
+  let rtaPeakHold: number[] = [];
   let userPresets: GlobalEqPreset[] = JSON.parse(JSON.stringify(state.config.global_eq_presets || []));
   let selectedPresetId = "";
 
@@ -1261,88 +1204,143 @@ export function openGlobalEqModal(state: FullStateDto) {
   openModalShell(
     "Global 4-Band Parametric EQ",
     (body) => {
-      const gridFreqs: [number, string][] = [
+      const majorFreqs: [number, string][] = [
+        [20, "20"],
         [30, "30"],
         [50, "50"],
         [100, "100"],
-        [250, "250"],
+        [200, "200"],
+        [300, "300"],
         [500, "500"],
         [1000, "1k"],
         [2000, "2k"],
+        [3000, "3k"],
         [5000, "5k"],
         [10000, "10k"],
+        [20000, "20k"],
       ];
-      const gridDbs = [12, 6, 0, -6, -12];
+      const minorFreqs = [40, 60, 70, 80, 90, 150, 250, 400, 600, 700, 800, 900, 1500, 2500, 4000, 6000, 7000, 8000, 9000, 15000];
+      const toneZones: [number, number, string][] = [
+        [20, 60, "SUB"],
+        [60, 180, "LOW"],
+        [180, 500, "WARMTH"],
+        [500, 1800, "MID"],
+        [1800, 5500, "PRESENCE"],
+        [5500, 20000, "AIR"],
+      ];
+      const rtaTicks = [-12, -24, -36, -48, -60, -72];
 
       body.innerHTML = `
         <div class="eq-topbar">
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" id="eqToggle"></button>
-            <button type="button" class="btn active-pill" id="eqRtaBtn" title="Toggle live post-EQ FFT spectrum analyzer">RTA: ON</button>
+            <button type="button" class="btn active-pill" id="eqRtaBtn" title="Toggle live post-EQ FFT spectrum analyzer &amp; peak hold">RTA: ON</button>
+            <button type="button" class="btn" id="eqCompareBtn" title="A/B compare your edits against the EQ when opened" style="padding:5px 9px;font-size:12px">A/B</button>
             <div class="eq-master-ctrl" title="Drag for realtime level (double-click to reset to 0.0 dB)">
-              <span class="label-xs">Master Gain</span>
-              <input type="range" id="eqMaster" min="-12" max="12" step="0.1" value="${eq.master_gain_db}" style="width:120px;accent-color:var(--accent)" />
-              <strong id="eqMasterVal" style="min-width:54px;font-variant-numeric:tabular-nums"></strong>
+              <span class="label-xs">Master</span>
+              <input type="range" id="eqMaster" min="-12" max="12" step="0.1" value="${eq.master_gain_db}" style="width:104px;accent-color:var(--accent)" />
+              <strong id="eqMasterVal" style="min-width:52px;font-variant-numeric:tabular-nums"></strong>
             </div>
           </div>
           <div class="eq-preset-bar">
-            <select class="select-field" id="eqPresetSel" title="Load a built-in or saved Global EQ preset" style="padding:5px 8px;font-size:12px;max-width:210px"></select>
-            <button type="button" class="btn" id="eqPresetSave" style="padding:5px 9px;font-size:12px">Save Preset…</button>
-            <button type="button" class="btn danger" id="eqPresetDel" style="padding:5px 9px;font-size:12px" disabled title="Delete selected custom preset">Delete</button>
-            <button type="button" class="btn" id="eqReset" style="padding:5px 9px;font-size:12px">Reset Flat</button>
+            <select class="select-field" id="eqPresetSel" title="Load a built-in or saved Global EQ preset" style="padding:5px 8px;font-size:12px;max-width:190px"></select>
+            <button type="button" class="btn" id="eqPresetSave" style="padding:5px 8px;font-size:12px">Save…</button>
+            <button type="button" class="btn danger" id="eqPresetDel" style="padding:5px 8px;font-size:12px" disabled title="Delete selected custom preset">Del</button>
+            <button type="button" class="btn" id="eqReset" style="padding:5px 8px;font-size:12px">Flat</button>
           </div>
         </div>
-        <div class="label-xs" style="opacity:.78;margin-top:-6px">Drag nodes: Freq / Gain · Scroll or Shift+Drag: Q · Click numbers to type · Dbl-click: Reset</div>
-        <svg class="eq-svg" id="eqSvg" viewBox="0 0 ${W} ${H}">
+        <div class="eq-graph-toolbar">
+          <div class="eq-scale-group" title="Vertical dB zoom range">
+            <span class="label-xs">Scale</span>
+            ${[6, 12, 18, 24]
+              .map(
+                (r) =>
+                  `<button type="button" class="btn eq-scale-btn ${r === dbRange ? "active-pill" : ""}" data-db-scale="${r}">±${r} dB</button>`,
+              )
+              .join("")}
+          </div>
+          <span class="eq-cursor-hud" id="eqCursorHud">Drag nodes · Drag diamond handles / scroll for Q · Right-click node: shape · Dbl-click plot: place</span>
+        </div>
+        <svg class="eq-svg eq-svg-tall" id="eqSvg" viewBox="0 0 ${W} ${H}">
           <defs>
             <clipPath id="eqPlotClip">
               <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" />
             </clipPath>
             <linearGradient id="eqRtaFill" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34" />
-              <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.12" />
+              <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.11" />
               <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01" />
             </linearGradient>
             <linearGradient id="eqFillOn" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#3ddc97" stop-opacity="0.28" />
-              <stop offset="100%" stop-color="#3ddc97" stop-opacity="0.03" />
+              <stop offset="0%" stop-color="#3ddc97" stop-opacity="0.26" />
+              <stop offset="100%" stop-color="#3ddc97" stop-opacity="0.02" />
             </linearGradient>
             <linearGradient id="eqFillOff" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#7c8594" stop-opacity="0.18" />
+              <stop offset="0%" stop-color="#7c8594" stop-opacity="0.16" />
               <stop offset="100%" stop-color="#7c8594" stop-opacity="0.02" />
             </linearGradient>
           </defs>
-          <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="#0c0e11" stroke="#1e232a" stroke-width="1" rx="4" />
-          ${gridFreqs
+          <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="#0a0c10" stroke="#1e232a" stroke-width="1" rx="4" />
+          ${toneZones
+            .map(([f1, f2, lbl]) => {
+              const cx = (toX(f1) + toX(f2)) * 0.5;
+              return `<text x="${cx.toFixed(1)}" y="${padT - 6}" fill="#5b6474" font-size="8.5" font-weight="700" letter-spacing="0.09em" text-anchor="middle">${lbl}</text>`;
+            })
+            .join("")}
+          ${minorFreqs
+            .map(
+              (f) =>
+                `<line x1="${toX(f).toFixed(1)}" y1="${padT}" x2="${toX(f).toFixed(1)}" y2="${padT + plotH}" stroke="#14181f" stroke-width="0.75" />`,
+            )
+            .join("")}
+          ${majorFreqs
             .map(
               ([f, lbl]) => `
-              <line x1="${toX(f).toFixed(1)}" y1="${padT}" x2="${toX(f).toFixed(1)}" y2="${padT + plotH}" stroke="#1c2027" stroke-width="1" />
-              <text x="${toX(f).toFixed(1)}" y="${H - 7}" fill="#6e7785" font-size="10" text-anchor="middle">${lbl}</text>`,
+              <line x1="${toX(f).toFixed(1)}" y1="${padT}" x2="${toX(f).toFixed(1)}" y2="${padT + plotH}" stroke="#1f2530" stroke-width="1" />
+              <text x="${toX(f).toFixed(1)}" y="${H - 8}" fill="#768090" font-size="9.5" text-anchor="middle">${lbl}</text>`,
             )
             .join("")}
-          ${gridDbs
-            .map(
-              (db) => `
-              <line x1="${padL}" y1="${toY(db).toFixed(1)}" x2="${padL + plotW}" y2="${toY(db).toFixed(1)}"
-                stroke="${db === 0 ? "#38414e" : "#1c2027"}" stroke-width="${db === 0 ? "1.2" : "1"}" ${db === 0 ? 'stroke-dasharray="4 4"' : ""} />
-              <text x="${padL - 6}" y="${(toY(db) + 3.5).toFixed(1)}" fill="#6e7785" font-size="10" text-anchor="end">${db > 0 ? `+${db}` : db}</text>`,
-            )
-            .join("")}
+          <g data-db-grid></g>
+          <g data-rta-axis>
+            ${rtaTicks
+              .map((db) => {
+                const norm = (db - -84) / (-6 - -84);
+                const y = padT + plotH - norm * plotH;
+                return `<text x="${padL + plotW + 5}" y="${(y + 3).toFixed(1)}" fill="#4c647a" font-size="8.5" text-anchor="start">${db}</text>`;
+              })
+              .join("")}
+          </g>
           <g clip-path="url(#eqPlotClip)">
             <path data-rta-fill fill="url(#eqRtaFill)" />
-            <path data-rta-line fill="none" stroke="#38bdf8" stroke-width="1.25" stroke-opacity="0.55" stroke-linejoin="round" />
+            <path data-rta-peak fill="none" stroke="#38bdf8" stroke-width="0.9" stroke-opacity="0.34" stroke-dasharray="2 2" />
+            <path data-rta-line fill="none" stroke="#38bdf8" stroke-width="1.25" stroke-opacity="0.58" stroke-linejoin="round" />
             ${eq.bands
               .map(
                 (_, i) =>
-                  `<path data-band-curve="${i}" fill="none" stroke="${BAND_COLORS[i]}" stroke-width="1.35" stroke-opacity="0.45" />`,
+                  `<path data-band-fill="${i}" fill="${BAND_COLORS[i]}" fill-opacity="0.11" style="display:none" />
+                   <path data-band-curve="${i}" fill="none" stroke="${BAND_COLORS[i]}" stroke-width="1.35" stroke-opacity="0.45" />`,
               )
               .join("")}
             <path data-total-fill fill="url(#eqFillOn)" />
             <path data-total-curve fill="none" stroke="#3ddc97" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" />
+            <line data-sel-stem y1="${padT}" y2="${padT + plotH}" stroke-width="1" stroke-opacity="0.32" stroke-dasharray="3 3" style="pointer-events:none" />
+            <line data-q-span stroke-width="1.3" stroke-opacity="0.65" stroke-dasharray="3 2" style="pointer-events:none" />
+            <line data-cross-x y1="${padT}" y2="${padT + plotH}" stroke="#94a3b8" stroke-width="0.8" stroke-opacity="0.28" stroke-dasharray="2 3" style="display:none;pointer-events:none" />
+            <line data-cross-y x1="${padL}" x2="${padL + plotW}" stroke="#94a3b8" stroke-width="0.8" stroke-opacity="0.28" stroke-dasharray="2 3" style="display:none;pointer-events:none" />
           </g>
           <g data-bypass-badge style="display:none;pointer-events:none">
             <rect x="${padL + plotW - 84}" y="${padT + 8}" width="76" height="20" rx="10" fill="#1d2128" stroke="#47505f" stroke-width="1" />
             <text x="${padL + plotW - 46}" y="${padT + 21.5}" fill="#9ca5b4" font-size="10" font-weight="700" text-anchor="middle" letter-spacing="0.06em">BYPASSED</text>
+          </g>
+          <g data-q-handles>
+            <g class="eq-q-handle" data-eq-q-side="left" style="cursor:ew-resize">
+              <circle r="10" fill="transparent" />
+              <rect x="-4" y="-4" width="8" height="8" transform="rotate(45)" fill="#0f1217" stroke="#38bdf8" stroke-width="1.7" />
+            </g>
+            <g class="eq-q-handle" data-eq-q-side="right" style="cursor:ew-resize">
+              <circle r="10" fill="transparent" />
+              <rect x="-4" y="-4" width="8" height="8" transform="rotate(45)" fill="#0f1217" stroke="#38bdf8" stroke-width="1.7" />
+            </g>
           </g>
           <g data-eq-nodes>
             ${eq.bands
@@ -1356,7 +1354,32 @@ export function openGlobalEqModal(state: FullStateDto) {
               )
               .join("")}
           </g>
+          <g data-eq-callout style="display:none;pointer-events:none">
+            <rect data-callout-bg rx="5" fill="#10141c" fill-opacity="0.95" stroke="#384354" stroke-width="1" />
+            <text data-callout-txt fill="#eef3fa" font-size="10.5" font-weight="600"></text>
+          </g>
         </svg>
+        <div class="eq-quick-bar" id="eqQuickBar">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+            <span class="label-xs">Band</span>
+            ${eq.bands
+              .map(
+                (_, i) =>
+                  `<button type="button" class="btn eq-band-pill" data-select-band="${i}" style="--band-clr:${BAND_COLORS[i]}">${i + 1}</button>`,
+              )
+              .join("")}
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap" id="eqQuickModes">
+            ${MODE_OPTIONS.map(
+              ([val, lbl]) =>
+                `<button type="button" class="btn eq-mode-pill" data-quick-mode="${val}">${lbl}</button>`,
+            ).join("")}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <button type="button" class="btn" id="eqQuickBypass" style="padding:3px 9px;font-size:11px">ON</button>
+            <button type="button" class="btn" id="eqQuickResetBand" style="padding:3px 9px;font-size:11px" title="Reset selected band gain and Q">Reset Band</button>
+          </div>
+        </div>
         <div class="eq-bands-grid">
           ${eq.bands
             .map(
@@ -1368,15 +1391,7 @@ export function openGlobalEqModal(state: FullStateDto) {
                     <button type="button" class="btn eq-band-toggle" data-band-toggle="${i}" title="Enable or bypass Band ${i + 1}"></button>
                   </div>
                   <select class="select-field" data-f="mode" style="padding:3px 6px;font-size:11px">
-                    ${[
-                      ["low_shelf", "Low Shelf"],
-                      ["peak", "Peak"],
-                      ["high_shelf", "High Shelf"],
-                      ["low_cut", "Low Cut"],
-                      ["high_cut", "High Cut"],
-                    ]
-                      .map(([val, lbl]) => `<option value="${val}" ${b.mode === val ? "selected" : ""}>${lbl}</option>`)
-                      .join("")}
+                    ${MODE_OPTIONS.map(([val, lbl]) => `<option value="${val}" ${b.mode === val ? "selected" : ""}>${lbl}</option>`).join("")}
                   </select>
                 </div>
                 <div class="eq-slider-row">
@@ -1400,39 +1415,94 @@ export function openGlobalEqModal(state: FullStateDto) {
       const svg = body.querySelector("#eqSvg") as SVGSVGElement;
       const toggleBtn = body.querySelector("#eqToggle") as HTMLButtonElement;
       const rtaBtn = body.querySelector("#eqRtaBtn") as HTMLButtonElement;
+      const compareBtn = body.querySelector("#eqCompareBtn") as HTMLButtonElement;
       const presetSel = body.querySelector("#eqPresetSel") as HTMLSelectElement;
       const presetSaveBtn = body.querySelector("#eqPresetSave") as HTMLButtonElement;
       const presetDelBtn = body.querySelector("#eqPresetDel") as HTMLButtonElement;
       const masterInp = body.querySelector("#eqMaster") as HTMLInputElement;
       const masterVal = body.querySelector("#eqMasterVal") as HTMLElement;
+      const cursorHud = body.querySelector("#eqCursorHud") as HTMLElement;
+      const dbGridG = svg.querySelector("[data-db-grid]") as SVGGElement;
+      const rtaAxisG = svg.querySelector("[data-rta-axis]") as SVGGElement;
       const rtaFillEl = svg.querySelector("[data-rta-fill]") as SVGPathElement;
+      const rtaPeakEl = svg.querySelector("[data-rta-peak]") as SVGPathElement;
       const rtaLineEl = svg.querySelector("[data-rta-line]") as SVGPathElement;
       const totalCurveEl = svg.querySelector("[data-total-curve]") as SVGPathElement;
       const totalFillEl = svg.querySelector("[data-total-fill]") as SVGPathElement;
       const bypassBadgeEl = svg.querySelector("[data-bypass-badge]") as SVGGElement;
+      const selStemEl = svg.querySelector("[data-sel-stem]") as SVGLineElement;
+      const qSpanEl = svg.querySelector("[data-q-span]") as SVGLineElement;
+      const qLeftEl = svg.querySelector('[data-eq-q-side="left"]') as SVGGElement;
+      const qRightEl = svg.querySelector('[data-eq-q-side="right"]') as SVGGElement;
+      const crossX = svg.querySelector("[data-cross-x]") as SVGLineElement;
+      const crossY = svg.querySelector("[data-cross-y]") as SVGLineElement;
+      const calloutG = svg.querySelector("[data-eq-callout]") as SVGGElement;
+      const calloutBg = calloutG.querySelector("[data-callout-bg]") as SVGRectElement;
+      const calloutTxt = calloutG.querySelector("[data-callout-txt]") as SVGTextElement;
       const bandCurveEls = eq.bands.map((_, i) => svg.querySelector(`[data-band-curve="${i}"]`) as SVGPathElement);
+      const bandFillEls = eq.bands.map((_, i) => svg.querySelector(`[data-band-fill="${i}"]`) as SVGPathElement);
       const nodeEls = eq.bands.map((_, i) => svg.querySelector(`[data-eq-node="${i}"]`) as SVGGElement);
       const cardEls = eq.bands.map((_, i) => body.querySelector(`[data-band="${i}"]`) as HTMLElement);
+      const scaleBtns = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-db-scale]"));
+      const bandPills = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-select-band]"));
+      const modePills = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-quick-mode]"));
+      const quickBypassBtn = body.querySelector("#eqQuickBypass") as HTMLButtonElement;
+      const quickResetBandBtn = body.querySelector("#eqQuickResetBand") as HTMLButtonElement;
+
+      const defaultHint = "Drag nodes · Drag diamond handles / scroll for Q · Right-click node: shape · Dbl-click plot: place · Arrows: nudge";
+      cursorHud.textContent = defaultHint;
+
+      const renderDbGrid = () => {
+        const step = dbRange <= 6 ? 2 : dbRange <= 12 ? 3 : 6;
+        const dbs: number[] = [];
+        for (let d = dbRange - step; d >= -(dbRange - step); d -= step) {
+          dbs.push(d);
+        }
+        dbGridG.innerHTML = dbs
+          .map(
+            (db) => `
+            <line x1="${padL}" y1="${toY(db).toFixed(1)}" x2="${padL + plotW}" y2="${toY(db).toFixed(1)}"
+              stroke="${db === 0 ? "#3c4654" : "#1a1f28"}" stroke-width="${db === 0 ? "1.25" : "0.95"}" ${db === 0 ? 'stroke-dasharray="4 4"' : ""} />
+            <text x="${padL - 6}" y="${(toY(db) + 3.5).toFixed(1)}" fill="${db === 0 ? "#9ca6b6" : "#6e7785"}" font-size="9.5" text-anchor="end">${db > 0 ? `+${db}` : db}</text>`,
+          )
+          .join("");
+      };
+      renderDbGrid();
 
       const bottomY = padT + plotH;
       const renderSpectrum = (bins: number[] | undefined) => {
+        rtaAxisG.style.display = rtaEnabled ? "" : "none";
         if (!rtaEnabled || !bins || bins.length < 2) {
           rtaFillEl.setAttribute("d", "");
           rtaLineEl.setAttribute("d", "");
+          rtaPeakEl.setAttribute("d", "");
+          rtaPeakHold = [];
           return;
         }
         const n = bins.length;
+        if (rtaPeakHold.length !== n) {
+          rtaPeakHold = bins.slice();
+        } else {
+          for (let i = 0; i < n; i++) {
+            rtaPeakHold[i] = Math.max(bins[i], rtaPeakHold[i] - 0.55);
+          }
+        }
         const dbFloor = -84;
         const dbCeil = -6;
         const pts: string[] = new Array(n);
+        const peakPts: string[] = new Array(n);
         for (let i = 0; i < n; i++) {
           const x = padL + (i / (n - 1)) * plotW;
           const norm = Math.max(0, Math.min(1, (bins[i] - dbFloor) / (dbCeil - dbFloor)));
           const y = bottomY - norm * plotH;
           pts[i] = `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
+          const pNorm = Math.max(0, Math.min(1, (rtaPeakHold[i] - dbFloor) / (dbCeil - dbFloor)));
+          const py = bottomY - pNorm * plotH;
+          peakPts[i] = `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${py.toFixed(1)}`;
         }
         const lineD = pts.join(" ");
         rtaLineEl.setAttribute("d", lineD);
+        rtaPeakEl.setAttribute("d", peakPts.join(" "));
         rtaFillEl.setAttribute(
           "d",
           `${lineD} L ${(padL + plotW).toFixed(1)} ${bottomY.toFixed(1)} L ${padL.toFixed(1)} ${bottomY.toFixed(1)} Z`,
@@ -1462,12 +1532,38 @@ export function openGlobalEqModal(state: FullStateDto) {
       };
       renderPresetSelect();
 
+      scaleBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          dbRange = parseInt(btn.dataset.dbScale || "18", 10);
+          scaleBtns.forEach((b) => b.classList.toggle("active-pill", b === btn));
+          renderDbGrid();
+          updateVisuals();
+        });
+      });
+
       rtaBtn.addEventListener("click", () => {
         rtaEnabled = !rtaEnabled;
         rtaBtn.textContent = rtaEnabled ? "RTA: ON" : "RTA: OFF";
         rtaBtn.classList.toggle("active-pill", rtaEnabled);
         apiPost("/api/audio/spectrum", { active: rtaEnabled }).catch(() => {});
         if (!rtaEnabled) renderSpectrum(undefined);
+      });
+
+      compareBtn.addEventListener("click", () => {
+        if (!compareOriginal) {
+          editedBeforeCompare = JSON.parse(JSON.stringify(eq));
+          eq.enabled = initialSnapshot.enabled;
+          eq.master_gain_db = initialSnapshot.master_gain_db;
+          for (let i = 0; i < 4; i++) eq.bands[i] = { ...initialSnapshot.bands[i] };
+          compareOriginal = true;
+        } else if (editedBeforeCompare) {
+          eq.enabled = editedBeforeCompare.enabled;
+          eq.master_gain_db = editedBeforeCompare.master_gain_db;
+          for (let i = 0; i < 4; i++) eq.bands[i] = { ...editedBeforeCompare.bands[i] };
+          compareOriginal = false;
+        }
+        updateVisuals();
+        pushCommit();
       });
 
       presetSel.addEventListener("change", () => {
@@ -1480,6 +1576,7 @@ export function openGlobalEqModal(state: FullStateDto) {
           renderPresetSelect();
           return;
         }
+        compareOriginal = false;
         eq.enabled = true;
         eq.master_gain_db = found.eq.master_gain_db;
         for (let i = 0; i < 4; i++) {
@@ -1525,10 +1622,34 @@ export function openGlobalEqModal(state: FullStateDto) {
           .catch(() => {});
       });
 
-      let activeBand: number | null = null;
+      let selectedBand = 1; // default focus Band 2 (mid)
+      let draggingBand: number | null = null;
+      let hoveredBand: number | null = null;
+      let draggingQ = false;
+
       const setTextIfNotEditing = (el: HTMLElement, text: string) => {
         if (el.dataset.editing === "1") return;
         el.textContent = text;
+      };
+
+      const showCallout = (anchorX: number, anchorY: number, text: string, strokeColor: string) => {
+        calloutTxt.textContent = text;
+        const textW = Math.max(105, text.length * 6.3 + 16);
+        const boxH = 22;
+        let bx = anchorX + 14;
+        if (bx + textW > padL + plotW - 4) bx = anchorX - textW - 14;
+        bx = Math.max(padL + 4, bx);
+        let by = anchorY - boxH - 10;
+        if (by < padT + 4) by = anchorY + 14;
+        by = Math.min(padT + plotH - boxH - 4, by);
+        calloutBg.setAttribute("x", bx.toFixed(1));
+        calloutBg.setAttribute("y", by.toFixed(1));
+        calloutBg.setAttribute("width", textW.toFixed(1));
+        calloutBg.setAttribute("height", String(boxH));
+        calloutBg.setAttribute("stroke", strokeColor);
+        calloutTxt.setAttribute("x", (bx + 8).toFixed(1));
+        calloutTxt.setAttribute("y", (by + 14.8).toFixed(1));
+        calloutG.style.display = "";
       };
 
       const wireEqInlineVal = (
@@ -1560,6 +1681,7 @@ export function openGlobalEqModal(state: FullStateDto) {
             const raw = inp.value;
             delete el.dataset.editing;
             if (commit && applyRaw(raw)) {
+              compareOriginal = false;
               updateVisuals();
               pushCommit();
             } else {
@@ -1585,6 +1707,8 @@ export function openGlobalEqModal(state: FullStateDto) {
         // Top bar
         toggleBtn.className = `btn ${eq.enabled ? "primary" : ""}`;
         toggleBtn.textContent = eq.enabled ? "Global EQ: ON" : "Global EQ: OFF";
+        compareBtn.className = `btn ${compareOriginal ? "warn-pill" : ""}`;
+        compareBtn.textContent = compareOriginal ? "A/B: Orig" : "A/B";
         masterInp.value = String(eq.master_gain_db);
         setTextIfNotEditing(masterVal, fmtDb(eq.master_gain_db));
 
@@ -1605,13 +1729,14 @@ export function openGlobalEqModal(state: FullStateDto) {
             if (c) {
               const db = biquadMagDb(c, sr, f);
               sumDb += db;
-              bandPaths[i].push(`${p === 0 ? "M" : "L"} ${xStr} ${toY(db).toFixed(1)}`);
+              bandPaths[i].push(`${p === 0 ? "M" : "L"} ${xStr} ${toY(db + eq.master_gain_db).toFixed(1)}`);
             }
           }
           const y = toY(sumDb);
           totalPath.push(`${p === 0 ? "M" : "L"} ${xStr} ${y.toFixed(1)}`);
         }
 
+        const masterZeroY = toY(eq.master_gain_db);
         const totalD = totalPath.join(" ");
         totalCurveEl.setAttribute("d", totalD);
         totalCurveEl.setAttribute("stroke", eq.enabled ? "#3ddc97" : "#7c8594");
@@ -1625,16 +1750,28 @@ export function openGlobalEqModal(state: FullStateDto) {
         for (let i = 0; i < 4; i++) {
           const b = eq.bands[i];
           const cut = isCutMode(b.mode);
-          const isActive = activeBand === i;
+          const isSelected = selectedBand === i;
+          const isActive = draggingBand === i || isSelected;
 
-          // Individual band response ghost curve
+          // Individual band response ghost curve + soft fill for selected band
           if (b.enabled) {
-            bandCurveEls[i].setAttribute("d", bandPaths[i].join(" "));
+            const bd = bandPaths[i].join(" ");
+            bandCurveEls[i].setAttribute("d", bd);
             bandCurveEls[i].style.display = "";
-            bandCurveEls[i].setAttribute("stroke-opacity", isActive ? "0.9" : eq.enabled ? "0.42" : "0.22");
-            bandCurveEls[i].setAttribute("stroke-width", isActive ? "2" : "1.25");
+            bandCurveEls[i].setAttribute("stroke-opacity", isActive ? "0.92" : eq.enabled ? "0.38" : "0.2");
+            bandCurveEls[i].setAttribute("stroke-width", isActive ? "2" : "1.2");
+            if (isSelected) {
+              bandFillEls[i].setAttribute(
+                "d",
+                `${bd} L ${curveXs[CURVE_N - 1].toFixed(1)} ${masterZeroY.toFixed(1)} L ${curveXs[0].toFixed(1)} ${masterZeroY.toFixed(1)} Z`,
+              );
+              bandFillEls[i].style.display = "";
+            } else {
+              bandFillEls[i].style.display = "none";
+            }
           } else {
             bandCurveEls[i].style.display = "none";
+            bandFillEls[i].style.display = "none";
           }
 
           // Graph node position
@@ -1642,7 +1779,7 @@ export function openGlobalEqModal(state: FullStateDto) {
           const nodeDb = (cut ? 0 : b.gain_db) + eq.master_gain_db;
           const ny = toY(nodeDb);
           nodeEls[i].setAttribute("transform", `translate(${nx.toFixed(1)}, ${ny.toFixed(1)})`);
-          nodeEls[i].style.opacity = b.enabled ? (eq.enabled ? "1" : "0.6") : "0.32";
+          nodeEls[i].style.opacity = b.enabled ? (eq.enabled ? "1" : "0.62") : "0.32";
           nodeEls[i].classList.toggle("active", isActive);
 
           // Card controls in place
@@ -1673,26 +1810,120 @@ export function openGlobalEqModal(state: FullStateDto) {
           if (document.activeElement !== qInp) qInp.value = String(b.q);
           setTextIfNotEditing(card.querySelector<HTMLElement>('[data-val="q"]')!, b.q.toFixed(2));
         }
+
+        // Update Selected-Band vertical stem, interactive Q bandwidth handles, and quick-edit bar
+        const sb = eq.bands[selectedBand];
+        const sbColor = BAND_COLORS[selectedBand];
+        const sbX = toX(sb.freq_hz);
+        const sbCut = isCutMode(sb.mode);
+        const sbGainDb = sbCut ? 0 : sb.gain_db;
+        const sbY = toY(sbGainDb + eq.master_gain_db);
+        selStemEl.setAttribute("x1", sbX.toFixed(1));
+        selStemEl.setAttribute("x2", sbX.toFixed(1));
+        selStemEl.setAttribute("stroke", sbColor);
+        selStemEl.style.display = sb.enabled ? "" : "none";
+
+        const [qLoF, qHiF] = bandwidthFreqs(sb.freq_hz, sb.q);
+        const qLoX = Math.max(padL + 6, Math.min(sbX - 13, toX(qLoF)));
+        const qHiX = Math.min(padL + plotW - 6, Math.max(sbX + 13, toX(qHiF)));
+        const qY = toY(sbGainDb * 0.5 + eq.master_gain_db);
+        qLeftEl.setAttribute("transform", `translate(${qLoX.toFixed(1)}, ${qY.toFixed(1)})`);
+        qRightEl.setAttribute("transform", `translate(${qHiX.toFixed(1)}, ${qY.toFixed(1)})`);
+        qLeftEl.querySelector("rect")!.setAttribute("stroke", sbColor);
+        qRightEl.querySelector("rect")!.setAttribute("stroke", sbColor);
+        qSpanEl.setAttribute("x1", qLoX.toFixed(1));
+        qSpanEl.setAttribute("x2", qHiX.toFixed(1));
+        qSpanEl.setAttribute("y1", qY.toFixed(1));
+        qSpanEl.setAttribute("y2", qY.toFixed(1));
+        qSpanEl.setAttribute("stroke", sbColor);
+        const showHandles = sb.enabled;
+        qLeftEl.style.display = showHandles ? "" : "none";
+        qRightEl.style.display = showHandles ? "" : "none";
+        qSpanEl.style.display = showHandles ? "" : "none";
+
+        // Selected band quick-edit bar sync
+        bandPills.forEach((pill, i) => {
+          pill.classList.toggle("active", i === selectedBand);
+          pill.style.opacity = eq.bands[i].enabled ? "1" : "0.45";
+        });
+        modePills.forEach((pill) => {
+          pill.classList.toggle("active-pill", pill.dataset.quickMode === sb.mode);
+        });
+        quickBypassBtn.textContent = sb.enabled ? `Band ${selectedBand + 1}: ON` : `Band ${selectedBand + 1}: OFF`;
+        quickBypassBtn.className = `btn ${sb.enabled ? "primary" : ""}`;
+
+        // Callout pill for actively dragged / hovered band
+        const callIdx = draggingBand !== null ? draggingBand : draggingQ ? selectedBand : hoveredBand;
+        if (callIdx !== null) {
+          const cb = eq.bands[callIdx];
+          const cx = toX(cb.freq_hz);
+          const cy = toY((isCutMode(cb.mode) ? 0 : cb.gain_db) + eq.master_gain_db);
+          const note = freqToNoteName(cb.freq_hz);
+          const modeLbl = MODE_LABEL[cb.mode] || "Peak";
+          const gainTxt = isCutMode(cb.mode) ? "" : ` · ${fmtDb(cb.gain_db)}`;
+          showCallout(
+            cx,
+            cy,
+            `B${callIdx + 1} ${modeLbl} · ${fmtFreq(cb.freq_hz)}${note ? ` (${note})` : ""}${gainTxt} · Q ${cb.q.toFixed(2)}`,
+            BAND_COLORS[callIdx],
+          );
+        } else {
+          calloutG.style.display = "none";
+        }
       };
+
+      // Quick-edit bar bindings
+      bandPills.forEach((pill, i) => {
+        pill.addEventListener("click", () => {
+          selectedBand = i;
+          updateVisuals();
+        });
+      });
+      modePills.forEach((pill) => {
+        pill.addEventListener("click", () => {
+          compareOriginal = false;
+          eq.bands[selectedBand].mode = pill.dataset.quickMode!;
+          if (!eq.bands[selectedBand].enabled) eq.bands[selectedBand].enabled = true;
+          updateVisuals();
+          pushCommit();
+        });
+      });
+      quickBypassBtn.addEventListener("click", () => {
+        compareOriginal = false;
+        eq.bands[selectedBand].enabled = !eq.bands[selectedBand].enabled;
+        updateVisuals();
+        pushCommit();
+      });
+      quickResetBandBtn.addEventListener("click", () => {
+        compareOriginal = false;
+        eq.bands[selectedBand].gain_db = 0;
+        eq.bands[selectedBand].q = eq.bands[selectedBand].mode === "peak" ? 1.0 : 0.7;
+        updateVisuals();
+        pushCommit();
+      });
 
       // Top bar bindings
       toggleBtn.addEventListener("click", () => {
+        compareOriginal = false;
         eq.enabled = !eq.enabled;
         updateVisuals();
         pushCommit();
       });
 
       masterInp.addEventListener("input", () => {
+        compareOriginal = false;
         eq.master_gain_db = Math.round(parseFloat(masterInp.value) * 10) / 10;
         updateVisuals();
         pushLive();
       });
       masterInp.addEventListener("change", () => {
+        compareOriginal = false;
         eq.master_gain_db = Math.round(parseFloat(masterInp.value) * 10) / 10;
         updateVisuals();
         pushCommit();
       });
       masterInp.addEventListener("dblclick", () => {
+        compareOriginal = false;
         eq.master_gain_db = 0;
         updateVisuals();
         pushCommit();
@@ -1709,6 +1940,7 @@ export function openGlobalEqModal(state: FullStateDto) {
       );
 
       body.querySelector("#eqReset")?.addEventListener("click", () => {
+        compareOriginal = false;
         eq.master_gain_db = 0;
         const defaults: [string, number, number][] = [
           ["low_shelf", 100, 0.7],
@@ -1729,7 +1961,16 @@ export function openGlobalEqModal(state: FullStateDto) {
 
       // Band card bindings (live `input` + persistent `change`)
       cardEls.forEach((card, idx) => {
+        card.addEventListener("pointerdown", () => {
+          if (selectedBand !== idx) {
+            selectedBand = idx;
+            updateVisuals();
+          }
+        });
+
         card.querySelector<HTMLButtonElement>("[data-band-toggle]")?.addEventListener("click", () => {
+          compareOriginal = false;
+          selectedBand = idx;
           eq.bands[idx].enabled = !eq.bands[idx].enabled;
           updateVisuals();
           pushCommit();
@@ -1737,6 +1978,8 @@ export function openGlobalEqModal(state: FullStateDto) {
 
         const modeSel = card.querySelector<HTMLSelectElement>('[data-f="mode"]')!;
         modeSel.addEventListener("change", () => {
+          compareOriginal = false;
+          selectedBand = idx;
           eq.bands[idx].mode = modeSel.value;
           updateVisuals();
           pushCommit();
@@ -1744,11 +1987,14 @@ export function openGlobalEqModal(state: FullStateDto) {
 
         const freqInp = card.querySelector<HTMLInputElement>('[data-f="freq_hz"]')!;
         freqInp.addEventListener("input", () => {
+          compareOriginal = false;
+          selectedBand = idx;
           eq.bands[idx].freq_hz = sliderToFreq(parseFloat(freqInp.value));
           updateVisuals();
           pushLive();
         });
         freqInp.addEventListener("change", () => {
+          compareOriginal = false;
           eq.bands[idx].freq_hz = sliderToFreq(parseFloat(freqInp.value));
           updateVisuals();
           pushCommit();
@@ -1756,17 +2002,21 @@ export function openGlobalEqModal(state: FullStateDto) {
 
         const gainInp = card.querySelector<HTMLInputElement>('[data-f="gain_db"]')!;
         gainInp.addEventListener("input", () => {
+          compareOriginal = false;
+          selectedBand = idx;
           eq.bands[idx].gain_db = Math.round(parseFloat(gainInp.value) * 10) / 10;
           updateVisuals();
           pushLive();
         });
         gainInp.addEventListener("change", () => {
+          compareOriginal = false;
           eq.bands[idx].gain_db = Math.round(parseFloat(gainInp.value) * 10) / 10;
           updateVisuals();
           pushCommit();
         });
         gainInp.addEventListener("dblclick", () => {
           if (isCutMode(eq.bands[idx].mode)) return;
+          compareOriginal = false;
           eq.bands[idx].gain_db = 0;
           updateVisuals();
           pushCommit();
@@ -1774,16 +2024,20 @@ export function openGlobalEqModal(state: FullStateDto) {
 
         const qInp = card.querySelector<HTMLInputElement>('[data-f="q"]')!;
         qInp.addEventListener("input", () => {
+          compareOriginal = false;
+          selectedBand = idx;
           eq.bands[idx].q = Math.round(parseFloat(qInp.value) * 20) / 20;
           updateVisuals();
           pushLive();
         });
         qInp.addEventListener("change", () => {
+          compareOriginal = false;
           eq.bands[idx].q = Math.round(parseFloat(qInp.value) * 20) / 20;
           updateVisuals();
           pushCommit();
         });
         qInp.addEventListener("dblclick", () => {
+          compareOriginal = false;
           eq.bands[idx].q = eq.bands[idx].mode === "peak" ? 1.0 : 0.7;
           updateVisuals();
           pushCommit();
@@ -1823,8 +2077,8 @@ export function openGlobalEqModal(state: FullStateDto) {
         );
       });
 
-      // Interactive SVG node drag + scroll-Q + double-click reset
-      const clientToSvg = (ev: PointerEvent) => {
+      // Interactive SVG node drag + Q handles + hover crosshair + right-click shape cycle + dblclick place
+      const clientToSvg = (ev: PointerEvent | MouseEvent) => {
         const ctm = svg.getScreenCTM();
         if (ctm) {
           const pt = svg.createSVGPoint();
@@ -1840,10 +2094,104 @@ export function openGlobalEqModal(state: FullStateDto) {
         };
       };
 
+      svg.addEventListener("pointermove", (ev) => {
+        const pt = clientToSvg(ev);
+        if (pt.x < padL || pt.x > padL + plotW || pt.y < padT || pt.y > padT + plotH) {
+          crossX.style.display = "none";
+          crossY.style.display = "none";
+          if (draggingBand === null && !draggingQ) cursorHud.textContent = defaultHint;
+          return;
+        }
+        crossX.setAttribute("x1", pt.x.toFixed(1));
+        crossX.setAttribute("x2", pt.x.toFixed(1));
+        crossX.style.display = "";
+        crossY.setAttribute("y1", pt.y.toFixed(1));
+        crossY.setAttribute("y2", pt.y.toFixed(1));
+        crossY.style.display = "";
+        const f = fromX(pt.x);
+        const db = fromY(pt.y);
+        const note = freqToNoteName(f);
+        cursorHud.textContent = `${fmtFreq(f)}${note ? ` · ${note}` : ""} · ${fmtDb(db)}`;
+      });
+      svg.addEventListener("pointerleave", () => {
+        crossX.style.display = "none";
+        crossY.style.display = "none";
+        if (draggingBand === null && !draggingQ) cursorHud.textContent = defaultHint;
+      });
+
+      // Double-click empty plot area to move selected band directly to that frequency & gain
+      svg.addEventListener("dblclick", (ev) => {
+        const target = ev.target as Element | null;
+        if (target?.closest("[data-eq-node]") || target?.closest("[data-eq-q-side]")) return;
+        const pt = clientToSvg(ev);
+        if (pt.x < padL || pt.x > padL + plotW || pt.y < padT || pt.y > padT + plotH) return;
+        compareOriginal = false;
+        const b = eq.bands[selectedBand];
+        b.enabled = true;
+        b.freq_hz = snapFreq(fromX(pt.x));
+        if (!isCutMode(b.mode)) {
+          b.gain_db = Math.round(Math.max(-15, Math.min(15, fromY(pt.y) - eq.master_gain_db)) * 10) / 10;
+        }
+        updateVisuals();
+        pushCommit();
+      });
+
+      // Interactive Q diamond side-handles for selected band
+      for (const [handleEl, side] of [[qLeftEl, "left"], [qRightEl, "right"]] as const) {
+        handleEl.addEventListener("pointerenter", () => { hoveredBand = selectedBand; updateVisuals(); });
+        handleEl.addEventListener("pointerleave", () => { if (hoveredBand === selectedBand) { hoveredBand = null; updateVisuals(); } });
+        handleEl.addEventListener("pointerdown", (downEv) => {
+          if (downEv.button !== 0) return;
+          downEv.preventDefault();
+          downEv.stopPropagation();
+          compareOriginal = false;
+          draggingQ = true;
+          updateVisuals();
+          const onMove = (ev: PointerEvent) => {
+            const pt = clientToSvg(ev);
+            eq.bands[selectedBand].q = qFromBandwidthHandle(eq.bands[selectedBand].freq_hz, fromX(pt.x), side, 0.3, 6.0);
+            updateVisuals();
+            pushLive();
+          };
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            draggingQ = false;
+            updateVisuals();
+            pushCommit();
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+      }
+
       nodeEls.forEach((nodeEl, idx) => {
+        nodeEl.addEventListener("pointerenter", () => { hoveredBand = idx; updateVisuals(); });
+        nodeEl.addEventListener("pointerleave", () => { if (hoveredBand === idx) { hoveredBand = null; updateVisuals(); } });
+
+        nodeEl.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          compareOriginal = false;
+          selectedBand = idx;
+          if (ev.shiftKey) {
+            eq.bands[idx].enabled = !eq.bands[idx].enabled;
+          } else {
+            const cur = MODE_OPTIONS.findIndex(([v]) => v === eq.bands[idx].mode);
+            eq.bands[idx].mode = MODE_OPTIONS[(cur + 1) % MODE_OPTIONS.length][0];
+            eq.bands[idx].enabled = true;
+          }
+          updateVisuals();
+          pushCommit();
+        });
+
         nodeEl.addEventListener("dblclick", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
+          compareOriginal = false;
+          selectedBand = idx;
           eq.bands[idx].gain_db = 0;
           eq.bands[idx].q = eq.bands[idx].mode === "peak" ? 1.0 : 0.7;
           updateVisuals();
@@ -1854,6 +2202,8 @@ export function openGlobalEqModal(state: FullStateDto) {
           "wheel",
           (ev) => {
             ev.preventDefault();
+            compareOriginal = false;
+            selectedBand = idx;
             const delta = ev.deltaY < 0 ? 0.15 : -0.15;
             eq.bands[idx].q = Math.round(Math.max(0.3, Math.min(6.0, eq.bands[idx].q + delta)) * 20) / 20;
             updateVisuals();
@@ -1867,13 +2217,18 @@ export function openGlobalEqModal(state: FullStateDto) {
           if (downEv.button !== 0) return;
           downEv.preventDefault();
           downEv.stopPropagation();
-          activeBand = idx;
+          compareOriginal = false;
+          selectedBand = idx;
+          draggingBand = idx;
           if (!eq.bands[idx].enabled) {
             eq.bands[idx].enabled = true;
           }
           nodeEl.style.cursor = "grabbing";
           const startY = downEv.clientY;
           const startQ = eq.bands[idx].q;
+          const startFreq = eq.bands[idx].freq_hz;
+          const startGain = eq.bands[idx].gain_db;
+          const startPt = clientToSvg(downEv);
           updateVisuals();
 
           const onMove = (ev: PointerEvent) => {
@@ -1881,6 +2236,16 @@ export function openGlobalEqModal(state: FullStateDto) {
             if (ev.shiftKey) {
               const dq = (startY - ev.clientY) * 0.025;
               eq.bands[idx].q = Math.round(Math.max(0.3, Math.min(6.0, startQ + dq)) * 20) / 20;
+            } else if (ev.altKey) {
+              // Ultra-fine precision drag with Alt/Option
+              const dx = (pt.x - startPt.x) * 0.22;
+              const dy = (pt.y - startPt.y) * 0.22;
+              const fineX = toX(startFreq) + dx;
+              eq.bands[idx].freq_hz = snapFreq(fromX(fineX));
+              if (!isCutMode(eq.bands[idx].mode)) {
+                const fineGain = startGain - (dy / plotH) * (2 * dbRange);
+                eq.bands[idx].gain_db = Math.round(Math.max(-15, Math.min(15, fineGain)) * 10) / 10;
+              }
             } else {
               eq.bands[idx].freq_hz = snapFreq(fromX(pt.x));
               if (!isCutMode(eq.bands[idx].mode)) {
@@ -1897,7 +2262,7 @@ export function openGlobalEqModal(state: FullStateDto) {
             window.removeEventListener("pointerup", onUp);
             window.removeEventListener("pointercancel", onUp);
             nodeEl.style.cursor = "grab";
-            activeBand = null;
+            draggingBand = null;
             updateVisuals();
             pushCommit();
           };
@@ -1908,14 +2273,1082 @@ export function openGlobalEqModal(state: FullStateDto) {
         });
       });
 
+      // Keyboard fine-nudging for the selected band (disabled while typing in inputs/selects)
+      keyHandler = (ke: KeyboardEvent) => {
+        const tag = (ke.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        const b = eq.bands[selectedBand];
+        let changed = false;
+        if (ke.key === "ArrowLeft" || ke.key === "ArrowRight") {
+          const factor = ke.shiftKey ? 1.08 : 1.02;
+          b.freq_hz = snapFreq(ke.key === "ArrowRight" ? b.freq_hz * factor : b.freq_hz / factor);
+          changed = true;
+        } else if ((ke.key === "ArrowUp" || ke.key === "ArrowDown") && !isCutMode(b.mode)) {
+          const step = ke.shiftKey ? 1.0 : 0.2;
+          b.gain_db = Math.round(Math.max(-15, Math.min(15, b.gain_db + (ke.key === "ArrowUp" ? step : -step))) * 10) / 10;
+          changed = true;
+        } else if (ke.key === "[" || ke.key === "]") {
+          const step = ke.shiftKey ? 0.3 : 0.1;
+          b.q = Math.round(Math.max(0.3, Math.min(6.0, b.q + (ke.key === "]" ? step : -step))) * 20) / 20;
+          changed = true;
+        } else if (ke.key === "b" || ke.key === "B") {
+          b.enabled = !b.enabled;
+          changed = true;
+        } else if (ke.key === "0" && !isCutMode(b.mode)) {
+          b.gain_db = 0;
+          changed = true;
+        } else if (ke.key >= "1" && ke.key <= "4") {
+          selectedBand = parseInt(ke.key, 10) - 1;
+          updateVisuals();
+          ke.preventDefault();
+          return;
+        }
+        if (changed) {
+          ke.preventDefault();
+          compareOriginal = false;
+          updateVisuals();
+          pushLive();
+          scheduleWheelCommit();
+        }
+      };
+      window.addEventListener("keydown", keyHandler);
+
       updateVisuals();
     },
     true,
     "rigfoundry.modalSize.globalEq",
     () => {
+      if (keyHandler) {
+        window.removeEventListener("keydown", keyHandler);
+        keyHandler = null;
+      }
       activeSpectrumSink = null;
       setEqOpenHighlight(false);
       apiPost("/api/audio/spectrum", { active: false }).catch(() => {});
+      if (dirtyUncommitted || wheelCommitTimer !== null) {
+        pushCommit();
+      }
+    },
+  );
+}
+
+// ---- 3b. Per-Slot EQ & Mix Modal Dialog ----
+export function openSlotEqModal(state: FullStateDto, slot: number, block: SlotBlock) {
+  const strip: SlotStrip = {
+    mix: block.strip.mix ?? 1.0,
+    input_gain_db: block.strip.input_gain_db ?? 0.0,
+    level_db: block.strip.level_db ?? 0.0,
+    phase_l: !!block.strip.phase_l,
+    phase_r: !!block.strip.phase_r,
+    eq_enabled: !!block.strip.eq_enabled,
+    low_cut_hz: block.strip.low_cut_hz ?? 20.0,
+    high_cut_hz: block.strip.high_cut_hz ?? 20000.0,
+    mid_freq_hz: block.strip.mid_freq_hz ?? 800.0,
+    mid_gain_db: block.strip.mid_gain_db ?? 0.0,
+    mid_q: block.strip.mid_q ?? 0.7,
+  };
+  const sr = state.config.sample_rate || 48000;
+  const dispName = slotDisplayName(block);
+
+  // Ordered, coalesced live + commit API pusher (never triggers DOM teardown while dragging)
+  let inFlight = false;
+  let pendingLive = false;
+  let pendingCommit = false;
+  let dirtyUncommitted = false;
+  let wheelCommitTimer: number | null = null;
+  let keyHandler: ((ke: KeyboardEvent) => void) | null = null;
+
+  const syncLocalBlock = () => {
+    block.strip = { ...strip };
+    if (state.rig.slots[slot]) {
+      state.rig.slots[slot]!.strip = { ...strip };
+    }
+  };
+
+  const flushPush = () => {
+    if (inFlight) return;
+    if (!pendingLive && !pendingCommit) return;
+    const commit = pendingCommit;
+    pendingLive = false;
+    pendingCommit = false;
+    inFlight = true;
+    if (commit) dirtyUncommitted = false;
+    const payload: SlotStrip = { ...strip };
+    apiPost(commit ? "/api/chain/slot/strip" : "/api/chain/slot/strip?live=1", { slot, strip: payload })
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+        if (pendingLive || pendingCommit) flushPush();
+      });
+  };
+
+  const pushLive = () => {
+    dirtyUncommitted = true;
+    syncLocalBlock();
+    pendingLive = true;
+    flushPush();
+  };
+
+  const pushCommit = () => {
+    if (wheelCommitTimer !== null) {
+      window.clearTimeout(wheelCommitTimer);
+      wheelCommitTimer = null;
+    }
+    syncLocalBlock();
+    pendingCommit = true;
+    flushPush();
+  };
+
+  const scheduleWheelCommit = () => {
+    if (wheelCommitTimer !== null) window.clearTimeout(wheelCommitTimer);
+    wheelCommitTimer = window.setTimeout(() => {
+      wheelCommitTimer = null;
+      pushCommit();
+    }, 250);
+  };
+
+  const W = 680;
+  const H = 264;
+  const padL = 38;
+  const padR = 14;
+  const padT = 16;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const fMin = Math.log(20);
+  const fMax = Math.log(20000);
+  const SCALES = [12, 18, 24] as const;
+  let scaleIdx = 2; // default 24 dB (±24 dB, showing +18..0..-18 cleanly)
+  const dbRange = () => SCALES[scaleIdx];
+
+  const toX = (f: number) => padL + ((Math.log(Math.max(20, Math.min(20000, f))) - fMin) / (fMax - fMin)) * plotW;
+  const fromX = (x: number) => Math.exp(fMin + Math.max(0, Math.min(1, (x - padL) / plotW)) * (fMax - fMin));
+  const toY = (db: number) => {
+    const r = dbRange();
+    return padT + ((r - Math.max(-r, Math.min(r, db))) / (2 * r)) * plotH;
+  };
+  const fromY = (y: number) => {
+    const r = dbRange();
+    return r - Math.max(0, Math.min(1, (y - padT) / plotH)) * (2 * r);
+  };
+
+  const CURVE_N = 220;
+  const curveFreqs: number[] = [];
+  const curveXs: number[] = [];
+  for (let i = 0; i < CURVE_N; i++) {
+    const t = i / (CURVE_N - 1);
+    curveFreqs.push(Math.exp(fMin + t * (fMax - fMin)));
+    curveXs.push(padL + t * plotW);
+  }
+
+  const majorFreqs: [number, string][] = [
+    [20, "20 Hz"],
+    [50, "50"],
+    [100, "100"],
+    [200, "200"],
+    [500, "500"],
+    [1000, "1k"],
+    [2000, "2k"],
+    [5000, "5k"],
+    [10000, "10k"],
+  ];
+  const minorFreqs = [30, 40, 60, 80, 150, 300, 400, 700, 1500, 3000, 4000, 7000, 15000];
+
+  type BandId = "lc" | "mid" | "hc";
+  let selectedBand: BandId = "mid";
+  let draggingNode: BandId | "q" | null = null;
+  let hoveredNode: BandId | "q" | null = null;
+
+  openModalShell(
+    `${dispName} — Slot EQ & Mix`,
+    (body) => {
+      body.innerHTML = `
+        <div class="seq-modal">
+          <div class="seq-io-row">
+            <div class="seq-slider-ctrl" title="Pre-block Input Gain (double-click slider to reset to 0.0 dB)">
+              <span class="seq-lbl">Input Gain</span>
+              <input type="range" class="seq-range" id="seqInGain" min="-18" max="18" step="0.1" value="${strip.input_gain_db ?? 0}" />
+              <strong class="seq-val" id="seqInGainVal"></strong>
+            </div>
+            <div class="seq-slider-ctrl" title="Post-block Output Gain (double-click slider to reset to 0.0 dB)">
+              <span class="seq-lbl">Output Gain</span>
+              <input type="range" class="seq-range" id="seqOutGain" min="-24" max="12" step="0.1" value="${strip.level_db}" />
+              <strong class="seq-val" id="seqOutGainVal"></strong>
+            </div>
+          </div>
+
+          <div class="seq-main">
+            <div class="seq-graph-col">
+              <svg class="seq-svg" id="seqSvg" viewBox="0 0 ${W} ${H}">
+                <defs>
+                  <clipPath id="seqPlotClip">
+                    <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" />
+                  </clipPath>
+                  <linearGradient id="seqFillOn" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#3ddc97" stop-opacity="0.24" />
+                    <stop offset="100%" stop-color="#3ddc97" stop-opacity="0.02" />
+                  </linearGradient>
+                  <linearGradient id="seqFillOff" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#9aa3b2" stop-opacity="0.12" />
+                    <stop offset="100%" stop-color="#9aa3b2" stop-opacity="0.01" />
+                  </linearGradient>
+                </defs>
+                <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="#0c0e13" stroke="#262b36" stroke-width="1" rx="3" />
+                ${minorFreqs
+                  .map(
+                    (f) =>
+                      `<line x1="${toX(f).toFixed(1)}" y1="${padT}" x2="${toX(f).toFixed(1)}" y2="${padT + plotH}" stroke="#151922" stroke-width="0.75" />`,
+                  )
+                  .join("")}
+                ${majorFreqs
+                  .map(
+                    ([f, lbl]) => `
+                    <line x1="${toX(f).toFixed(1)}" y1="${padT}" x2="${toX(f).toFixed(1)}" y2="${padT + plotH}" stroke="#202531" stroke-width="1" />
+                    <text x="${toX(f).toFixed(1)}" y="${H - 8}" fill="#7c8697" font-size="9.5" text-anchor="middle">${lbl}</text>`,
+                  )
+                  .join("")}
+                <g data-seq-db-grid></g>
+                <g clip-path="url(#seqPlotClip)">
+                  <path data-lc-curve fill="none" stroke="#38bdf8" stroke-width="1.2" stroke-opacity="0.48" />
+                  <path data-hc-curve fill="none" stroke="#ec4899" stroke-width="1.2" stroke-opacity="0.48" />
+                  <path data-mid-fill fill="#f59e0b" fill-opacity="0.11" />
+                  <path data-mid-curve fill="none" stroke="#f59e0b" stroke-width="1.3" stroke-opacity="0.55" />
+                  <path data-total-fill fill="url(#seqFillOn)" />
+                  <path data-total-curve fill="none" stroke="#3ddc97" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+                  <line data-sel-stem y1="${padT}" y2="${padT + plotH}" stroke-width="1" stroke-opacity="0.3" stroke-dasharray="3 3" style="pointer-events:none" />
+                  <line data-q-span stroke="#f59e0b" stroke-width="1.25" stroke-opacity="0.6" stroke-dasharray="3 2" style="pointer-events:none" />
+                  <line data-cross-x y1="${padT}" y2="${padT + plotH}" stroke="#94a3b8" stroke-width="0.8" stroke-opacity="0.28" stroke-dasharray="2 3" style="display:none;pointer-events:none" />
+                  <line data-cross-y x1="${padL}" x2="${padL + plotW}" stroke="#94a3b8" stroke-width="0.8" stroke-opacity="0.28" stroke-dasharray="2 3" style="display:none;pointer-events:none" />
+                </g>
+                <text data-seq-hud x="${padL + plotW - 6}" y="${padT + 13}" fill="#7f8b9c" font-size="9.5" font-weight="600" text-anchor="end" style="pointer-events:none"></text>
+                <g data-q-handles>
+                  <g class="eq-q-handle" data-seq-q-side="left" style="cursor:ew-resize">
+                    <circle r="10" fill="transparent" />
+                    <rect x="-3.8" y="-3.8" width="7.6" height="7.6" transform="rotate(45)" fill="#0f1217" stroke="#f59e0b" stroke-width="1.7" />
+                  </g>
+                  <g class="eq-q-handle" data-seq-q-side="right" style="cursor:ew-resize">
+                    <circle r="10" fill="transparent" />
+                    <rect x="-3.8" y="-3.8" width="7.6" height="7.6" transform="rotate(45)" fill="#0f1217" stroke="#f59e0b" stroke-width="1.7" />
+                  </g>
+                </g>
+                <g data-seq-nodes>
+                  <g class="eq-node" data-seq-node="lc" style="cursor:ew-resize">
+                    <circle class="eq-node-halo" r="14" fill="#38bdf8" fill-opacity="0.16" />
+                    <circle class="eq-node-dot" r="8" fill="#12161e" stroke="#38bdf8" stroke-width="2.2" />
+                    <text y="3.2" fill="#f3f5f8" font-size="8.5" font-weight="700" text-anchor="middle" style="pointer-events:none">LC</text>
+                  </g>
+                  <g class="eq-node" data-seq-node="mid" style="cursor:grab">
+                    <circle class="eq-node-halo" r="15" fill="#f59e0b" fill-opacity="0.18" />
+                    <circle class="eq-node-dot" r="8.5" fill="#12161e" stroke="#f59e0b" stroke-width="2.2" />
+                    <text y="3.2" fill="#f3f5f8" font-size="9.5" font-weight="700" text-anchor="middle" style="pointer-events:none">M</text>
+                  </g>
+                  <g class="eq-node" data-seq-node="hc" style="cursor:ew-resize">
+                    <circle class="eq-node-halo" r="14" fill="#ec4899" fill-opacity="0.16" />
+                    <circle class="eq-node-dot" r="8" fill="#12161e" stroke="#ec4899" stroke-width="2.2" />
+                    <text y="3.2" fill="#f3f5f8" font-size="8.5" font-weight="700" text-anchor="middle" style="pointer-events:none">HC</text>
+                  </g>
+                </g>
+                <g data-seq-callout style="display:none;pointer-events:none">
+                  <rect data-callout-bg rx="5" fill="#10141c" fill-opacity="0.95" stroke="#384354" stroke-width="1" />
+                  <text data-callout-txt fill="#eef3fa" font-size="10" font-weight="600"></text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="seq-sidebar">
+              <div class="seq-side-row">
+                <span class="seq-lbl">EQ</span>
+                <button type="button" class="seq-switch" id="seqEqSwitch" role="switch" aria-label="Toggle Slot EQ"></button>
+              </div>
+
+              <div class="seq-band-tabs" title="Select band to edit">
+                <button type="button" class="btn seq-band-tab" data-seq-tab="lc">Low Cut</button>
+                <button type="button" class="btn seq-band-tab" data-seq-tab="mid">Mid</button>
+                <button type="button" class="btn seq-band-tab" data-seq-tab="hc">High Cut</button>
+              </div>
+
+              <div class="seq-field-group">
+                <span class="seq-field-lbl">Frequency</span>
+                <div class="seq-num-box" id="seqFreqBox" title="Click to type frequency or drag left/right on graph"></div>
+              </div>
+
+              <div class="seq-field-group" id="seqGainGroup">
+                <span class="seq-field-lbl">Gain</span>
+                <div class="seq-num-box" id="seqGainBox" title="Click to type Mid gain in dB"></div>
+              </div>
+
+              <div class="seq-field-group" id="seqQGroup">
+                <span class="seq-field-lbl">Q</span>
+                <div class="seq-num-box" id="seqQBox" title="Click to type Mid Q (0.30 - 6.00)"></div>
+              </div>
+
+              <div class="seq-side-spacer"></div>
+
+              <button type="button" class="btn seq-reset-btn" id="seqResetBtn" title="Reset Low Cut, Mid Peak, High Cut, Input/Output Gain, Mix &amp; Phase">Reset</button>
+              <button type="button" class="btn seq-scale-btn" id="seqScaleBtn" title="Cycle vertical dB display scale (±12 / ±18 / ±24 dB)"></button>
+            </div>
+          </div>
+
+          <div class="seq-bottom-row">
+            <div class="seq-slider-ctrl seq-mix-ctrl" title="Wet/Dry Block Mix (double-click slider to reset to 100%)">
+              <span class="seq-lbl">Block Mix</span>
+              <input type="range" class="seq-range" id="seqMix" min="0" max="100" step="1" value="${Math.round(strip.mix * 100)}" />
+              <strong class="seq-val" id="seqMixVal"></strong>
+            </div>
+            <div class="seq-phase-wrap">
+              <span class="seq-lbl">Phase Φ</span>
+              <button type="button" class="seq-switch" id="seqPhaseSwitch" role="switch" aria-label="Invert stereo phase"></button>
+              <div class="seq-phase-lr" title="Independent Left / Right channel polarity invert">
+                <button type="button" class="btn seq-lr-btn" id="seqPhaseL">L</button>
+                <button type="button" class="btn seq-lr-btn" id="seqPhaseR">R</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const svg = body.querySelector("#seqSvg") as SVGSVGElement;
+      const dbGridG = svg.querySelector("[data-seq-db-grid]") as SVGGElement;
+      const lcCurveEl = svg.querySelector("[data-lc-curve]") as SVGPathElement;
+      const hcCurveEl = svg.querySelector("[data-hc-curve]") as SVGPathElement;
+      const midCurveEl = svg.querySelector("[data-mid-curve]") as SVGPathElement;
+      const midFillEl = svg.querySelector("[data-mid-fill]") as SVGPathElement;
+      const totalCurveEl = svg.querySelector("[data-total-curve]") as SVGPathElement;
+      const totalFillEl = svg.querySelector("[data-total-fill]") as SVGPathElement;
+      const selStemEl = svg.querySelector("[data-sel-stem]") as SVGLineElement;
+      const qSpanEl = svg.querySelector("[data-q-span]") as SVGLineElement;
+      const qLeftEl = svg.querySelector('[data-seq-q-side="left"]') as SVGGElement;
+      const qRightEl = svg.querySelector('[data-seq-q-side="right"]') as SVGGElement;
+      const crossX = svg.querySelector("[data-cross-x]") as SVGLineElement;
+      const crossY = svg.querySelector("[data-cross-y]") as SVGLineElement;
+      const hudTxt = svg.querySelector("[data-seq-hud]") as SVGTextElement;
+      const lcNode = svg.querySelector('[data-seq-node="lc"]') as SVGGElement;
+      const midNode = svg.querySelector('[data-seq-node="mid"]') as SVGGElement;
+      const hcNode = svg.querySelector('[data-seq-node="hc"]') as SVGGElement;
+      const calloutG = svg.querySelector("[data-seq-callout]") as SVGGElement;
+      const calloutBg = calloutG.querySelector("[data-callout-bg]") as SVGRectElement;
+      const calloutTxt = calloutG.querySelector("[data-callout-txt]") as SVGTextElement;
+
+      const inGainInp = body.querySelector("#seqInGain") as HTMLInputElement;
+      const inGainVal = body.querySelector("#seqInGainVal") as HTMLElement;
+      const outGainInp = body.querySelector("#seqOutGain") as HTMLInputElement;
+      const outGainVal = body.querySelector("#seqOutGainVal") as HTMLElement;
+      const mixInp = body.querySelector("#seqMix") as HTMLInputElement;
+      const mixVal = body.querySelector("#seqMixVal") as HTMLElement;
+      const eqSwitch = body.querySelector("#seqEqSwitch") as HTMLButtonElement;
+      const phaseSwitch = body.querySelector("#seqPhaseSwitch") as HTMLButtonElement;
+      const phaseLBtn = body.querySelector("#seqPhaseL") as HTMLButtonElement;
+      const phaseRBtn = body.querySelector("#seqPhaseR") as HTMLButtonElement;
+      const scaleBtn = body.querySelector("#seqScaleBtn") as HTMLButtonElement;
+      const resetBtn = body.querySelector("#seqResetBtn") as HTMLButtonElement;
+      const tabBtns = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-seq-tab]"));
+      const freqBox = body.querySelector("#seqFreqBox") as HTMLElement;
+      const gainGroup = body.querySelector("#seqGainGroup") as HTMLElement;
+      const gainBox = body.querySelector("#seqGainBox") as HTMLElement;
+      const qGroup = body.querySelector("#seqQGroup") as HTMLElement;
+      const qBox = body.querySelector("#seqQBox") as HTMLElement;
+
+      const setRangeFill = (inp: HTMLInputElement) => {
+        const min = parseFloat(inp.min);
+        const max = parseFloat(inp.max);
+        const val = parseFloat(inp.value);
+        const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+        inp.style.setProperty("--fill-pct", `${pct.toFixed(1)}%`);
+      };
+
+      const renderDbGrid = () => {
+        const r = dbRange();
+        const step = r <= 12 ? 3 : 6;
+        const dbs: number[] = [];
+        for (let d = r - step; d >= -(r - step); d -= step) {
+          dbs.push(d);
+        }
+        dbGridG.innerHTML = dbs
+          .map(
+            (db) => `
+            <line x1="${padL}" y1="${toY(db).toFixed(1)}" x2="${padL + plotW}" y2="${toY(db).toFixed(1)}"
+              stroke="${db === 0 ? "#3f4959" : "#1b202b"}" stroke-width="${db === 0 ? "1.2" : "0.9"}" />
+            <text x="${padL - 6}" y="${(toY(db) + 3.2).toFixed(1)}" fill="${db === 0 ? "#a9b3c4" : "#6f798a"}" font-size="9.5" text-anchor="end">${db === 0 ? "0 dB" : db > 0 ? `+${db}` : db}</text>`,
+          )
+          .join("");
+      };
+
+      const wireInlineBox = (
+        el: HTMLElement,
+        getEditText: () => string,
+        applyRaw: (raw: string) => boolean,
+      ) => {
+        el.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (el.dataset.editing === "1") return;
+          el.dataset.editing = "1";
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "seq-num-input";
+          inp.value = getEditText();
+          el.textContent = "";
+          el.appendChild(inp);
+          inp.focus();
+          inp.select();
+
+          let done = false;
+          const finish = (commit: boolean) => {
+            if (done) return;
+            done = true;
+            const raw = inp.value;
+            delete el.dataset.editing;
+            if (commit && applyRaw(raw)) {
+              updateVisuals();
+              pushCommit();
+            } else {
+              updateVisuals();
+            }
+          };
+          inp.addEventListener("keydown", (ke) => {
+            if (ke.key === "Enter") { ke.preventDefault(); finish(true); }
+            else if (ke.key === "Escape") { ke.preventDefault(); finish(false); }
+          });
+          inp.addEventListener("click", (ce) => ce.stopPropagation());
+          inp.addEventListener("blur", () => finish(true));
+        });
+      };
+
+      const setBoxText = (el: HTMLElement, text: string) => {
+        if (el.dataset.editing === "1") return;
+        el.textContent = text;
+      };
+
+      const showCallout = (anchorX: number, anchorY: number, text: string, strokeColor: string) => {
+        calloutTxt.textContent = text;
+        const textW = Math.max(96, text.length * 6.2 + 16);
+        const boxH = 22;
+        let bx = anchorX + 14;
+        if (bx + textW > padL + plotW - 4) bx = anchorX - textW - 14;
+        bx = Math.max(padL + 4, bx);
+        let by = anchorY - boxH - 10;
+        if (by < padT + 4) by = anchorY + 14;
+        by = Math.min(padT + plotH - boxH - 4, by);
+        calloutBg.setAttribute("x", bx.toFixed(1));
+        calloutBg.setAttribute("y", by.toFixed(1));
+        calloutBg.setAttribute("width", textW.toFixed(1));
+        calloutBg.setAttribute("height", String(boxH));
+        calloutBg.setAttribute("stroke", strokeColor);
+        calloutTxt.setAttribute("x", (bx + 8).toFixed(1));
+        calloutTxt.setAttribute("y", (by + 14.5).toFixed(1));
+        calloutG.style.display = "";
+      };
+
+      const updateVisuals = () => {
+        const zeroY = toY(0);
+        const hpActive = strip.low_cut_hz > 20.5;
+        const lpActive = strip.high_cut_hz < 19950;
+        const midActive = Math.abs(strip.mid_gain_db) > 0.05;
+
+        const hpC = computeBiquadCoeffs("low_cut", sr, strip.low_cut_hz, 0.707, 0);
+        const lpC = computeBiquadCoeffs("high_cut", sr, strip.high_cut_hz, 0.707, 0);
+        const midC = computeBiquadCoeffs("peak", sr, strip.mid_freq_hz, strip.mid_q, strip.mid_gain_db);
+
+        const lcPts: string[] = [];
+        const hcPts: string[] = [];
+        const midPts: string[] = [];
+        const totPts: string[] = [];
+
+        for (let i = 0; i < CURVE_N; i++) {
+          const f = curveFreqs[i];
+          const xs = curveXs[i].toFixed(1);
+          const lcDb = hpActive ? biquadMagDb(hpC, sr, f) : 0;
+          const hcDb = lpActive ? biquadMagDb(lpC, sr, f) : 0;
+          const midDb = midActive ? biquadMagDb(midC, sr, f) : 0;
+          const sumDb = lcDb + hcDb + midDb;
+          const cmd = i === 0 ? "M" : "L";
+          lcPts.push(`${cmd} ${xs} ${toY(lcDb).toFixed(1)}`);
+          hcPts.push(`${cmd} ${xs} ${toY(hcDb).toFixed(1)}`);
+          midPts.push(`${cmd} ${xs} ${toY(midDb).toFixed(1)}`);
+          totPts.push(`${cmd} ${xs} ${toY(sumDb).toFixed(1)}`);
+        }
+
+        lcCurveEl.setAttribute("d", hpActive ? lcPts.join(" ") : "");
+        hcCurveEl.setAttribute("d", lpActive ? hcPts.join(" ") : "");
+        const midD = midActive ? midPts.join(" ") : "";
+        midCurveEl.setAttribute("d", midD);
+        midFillEl.setAttribute(
+          "d",
+          midActive
+            ? `${midD} L ${curveXs[CURVE_N - 1].toFixed(1)} ${zeroY.toFixed(1)} L ${curveXs[0].toFixed(1)} ${zeroY.toFixed(1)} Z`
+            : "",
+        );
+        lcCurveEl.style.opacity = strip.eq_enabled ? (selectedBand === "lc" ? "0.9" : "0.42") : "0.2";
+        hcCurveEl.style.opacity = strip.eq_enabled ? (selectedBand === "hc" ? "0.9" : "0.42") : "0.2";
+        midCurveEl.style.opacity = strip.eq_enabled ? (selectedBand === "mid" ? "0.9" : "0.45") : "0.2";
+        midFillEl.style.display = strip.eq_enabled && midActive ? "" : "none";
+
+        const totalD = totPts.join(" ");
+        totalCurveEl.setAttribute("d", totalD);
+        totalCurveEl.setAttribute("stroke", strip.eq_enabled ? "#3ddc97" : "#8b93a2");
+        totalFillEl.setAttribute(
+          "d",
+          `${totalD} L ${curveXs[CURVE_N - 1].toFixed(1)} ${zeroY.toFixed(1)} L ${curveXs[0].toFixed(1)} ${zeroY.toFixed(1)} Z`,
+        );
+        totalFillEl.setAttribute("fill", strip.eq_enabled ? "url(#seqFillOn)" : "url(#seqFillOff)");
+
+        // Position 3 nodes
+        const lcX = toX(strip.low_cut_hz);
+        const lcY = toY(hpActive ? -3 : 0);
+        lcNode.setAttribute("transform", `translate(${lcX.toFixed(1)}, ${lcY.toFixed(1)})`);
+        lcNode.style.opacity = strip.eq_enabled ? "1" : "0.52";
+        lcNode.classList.toggle("active", selectedBand === "lc" || draggingNode === "lc");
+
+        const midX = toX(strip.mid_freq_hz);
+        const midY = toY(strip.mid_gain_db);
+        midNode.setAttribute("transform", `translate(${midX.toFixed(1)}, ${midY.toFixed(1)})`);
+        midNode.style.opacity = strip.eq_enabled ? "1" : "0.52";
+        midNode.classList.toggle("active", selectedBand === "mid" || draggingNode === "mid" || draggingNode === "q");
+
+        const hcX = toX(strip.high_cut_hz);
+        const hcY = toY(lpActive ? -3 : 0);
+        hcNode.setAttribute("transform", `translate(${hcX.toFixed(1)}, ${hcY.toFixed(1)})`);
+        hcNode.style.opacity = strip.eq_enabled ? "1" : "0.52";
+        hcNode.classList.toggle("active", selectedBand === "hc" || draggingNode === "hc");
+
+        // Selected band vertical guide stem
+        const selX = selectedBand === "lc" ? lcX : selectedBand === "hc" ? hcX : midX;
+        const selClr = selectedBand === "lc" ? "#38bdf8" : selectedBand === "hc" ? "#ec4899" : "#f59e0b";
+        selStemEl.setAttribute("x1", selX.toFixed(1));
+        selStemEl.setAttribute("x2", selX.toFixed(1));
+        selStemEl.setAttribute("stroke", selClr);
+
+        // Mid Q bandwidth handles (shown prominently when Mid is selected)
+        const [qLoF, qHiF] = bandwidthFreqs(strip.mid_freq_hz, strip.mid_q);
+        const qLoX = Math.max(padL + 6, Math.min(midX - 13, toX(qLoF)));
+        const qHiX = Math.min(padL + plotW - 6, Math.max(midX + 13, toX(qHiF)));
+        const qY = toY(strip.mid_gain_db * 0.5);
+        qLeftEl.setAttribute("transform", `translate(${qLoX.toFixed(1)}, ${qY.toFixed(1)})`);
+        qRightEl.setAttribute("transform", `translate(${qHiX.toFixed(1)}, ${qY.toFixed(1)})`);
+        qSpanEl.setAttribute("x1", qLoX.toFixed(1));
+        qSpanEl.setAttribute("x2", qHiX.toFixed(1));
+        qSpanEl.setAttribute("y1", qY.toFixed(1));
+        qSpanEl.setAttribute("y2", qY.toFixed(1));
+        const showQ = selectedBand === "mid";
+        qLeftEl.style.display = showQ ? "" : "none";
+        qRightEl.style.display = showQ ? "" : "none";
+        qSpanEl.style.display = showQ ? "" : "none";
+
+        // Sliders & Switches
+        const inGain = strip.input_gain_db ?? 0;
+        if (document.activeElement !== inGainInp) inGainInp.value = String(inGain);
+        setRangeFill(inGainInp);
+        setBoxText(inGainVal, fmtEqDb(inGain));
+
+        if (document.activeElement !== outGainInp) outGainInp.value = String(strip.level_db);
+        setRangeFill(outGainInp);
+        setBoxText(outGainVal, fmtEqDb(strip.level_db));
+
+        const mixPct = Math.round(strip.mix * 100);
+        if (document.activeElement !== mixInp) mixInp.value = String(mixPct);
+        setRangeFill(mixInp);
+        setBoxText(mixVal, `${mixPct} %`);
+
+        eqSwitch.classList.toggle("on", strip.eq_enabled);
+        eqSwitch.setAttribute("aria-checked", String(strip.eq_enabled));
+
+        const phaseBoth = strip.phase_l && strip.phase_r;
+        phaseSwitch.classList.toggle("on", phaseBoth);
+        phaseSwitch.setAttribute("aria-checked", String(phaseBoth));
+        phaseLBtn.classList.toggle("warn-pill", strip.phase_l);
+        phaseRBtn.classList.toggle("warn-pill", strip.phase_r);
+
+        // Sidebar tabs & numeric boxes
+        tabBtns.forEach((b) => b.classList.toggle("active-pill", b.dataset.seqTab === selectedBand));
+        const activeFreq = selectedBand === "lc" ? strip.low_cut_hz : selectedBand === "hc" ? strip.high_cut_hz : strip.mid_freq_hz;
+        setBoxText(freqBox, fmtEqFreq(activeFreq));
+
+        const isMid = selectedBand === "mid";
+        gainGroup.style.display = isMid ? "" : "none";
+        qGroup.style.display = isMid ? "" : "none";
+        if (isMid) {
+          setBoxText(gainBox, fmtEqDb(strip.mid_gain_db));
+          setBoxText(qBox, strip.mid_q.toFixed(2));
+        }
+
+        scaleBtn.textContent = `${dbRange()} dB`;
+
+        // Floating node callout
+        const focus = draggingNode || hoveredNode;
+        if (focus === "lc") {
+          const note = freqToNoteName(strip.low_cut_hz);
+          showCallout(lcX, lcY, `Low Cut · ${fmtEqFreq(strip.low_cut_hz)}${note ? ` (${note})` : ""}`, "#38bdf8");
+        } else if (focus === "hc") {
+          const note = freqToNoteName(strip.high_cut_hz);
+          showCallout(hcX, hcY, `High Cut · ${fmtEqFreq(strip.high_cut_hz)}${note ? ` (${note})` : ""}`, "#ec4899");
+        } else if (focus === "mid" || focus === "q") {
+          const note = freqToNoteName(strip.mid_freq_hz);
+          showCallout(
+            midX,
+            midY,
+            `Mid · ${fmtEqFreq(strip.mid_freq_hz)}${note ? ` (${note})` : ""} · ${fmtEqDb(strip.mid_gain_db)} · Q ${strip.mid_q.toFixed(2)}`,
+            "#f59e0b",
+          );
+        } else {
+          calloutG.style.display = "none";
+        }
+      };
+
+      const clientToSvg = (ev: PointerEvent | MouseEvent) => {
+        const ctm = svg.getScreenCTM();
+        if (ctm) {
+          const pt = svg.createSVGPoint();
+          pt.x = ev.clientX;
+          pt.y = ev.clientY;
+          const mapped = pt.matrixTransform(ctm.inverse());
+          return { x: mapped.x, y: mapped.y };
+        }
+        const rect = svg.getBoundingClientRect();
+        return {
+          x: ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W,
+          y: ((ev.clientY - rect.top) / Math.max(1, rect.height)) * H,
+        };
+      };
+
+      // Top & bottom sliders
+      inGainInp.addEventListener("input", () => {
+        strip.input_gain_db = Math.round(parseFloat(inGainInp.value) * 10) / 10;
+        updateVisuals();
+        pushLive();
+      });
+      inGainInp.addEventListener("change", () => {
+        strip.input_gain_db = Math.round(parseFloat(inGainInp.value) * 10) / 10;
+        updateVisuals();
+        pushCommit();
+      });
+      inGainInp.addEventListener("dblclick", () => {
+        strip.input_gain_db = 0;
+        updateVisuals();
+        pushCommit();
+      });
+      wireInlineBox(
+        inGainVal,
+        () => (strip.input_gain_db ?? 0).toFixed(1),
+        (raw) => {
+          const n = parseNumberToken(raw, false);
+          if (n === null) return false;
+          strip.input_gain_db = Math.round(Math.max(-18, Math.min(18, n)) * 10) / 10;
+          return true;
+        },
+      );
+
+      outGainInp.addEventListener("input", () => {
+        strip.level_db = Math.round(parseFloat(outGainInp.value) * 10) / 10;
+        updateVisuals();
+        pushLive();
+      });
+      outGainInp.addEventListener("change", () => {
+        strip.level_db = Math.round(parseFloat(outGainInp.value) * 10) / 10;
+        updateVisuals();
+        pushCommit();
+      });
+      outGainInp.addEventListener("dblclick", () => {
+        strip.level_db = 0;
+        updateVisuals();
+        pushCommit();
+      });
+      wireInlineBox(
+        outGainVal,
+        () => strip.level_db.toFixed(1),
+        (raw) => {
+          const n = parseNumberToken(raw, false);
+          if (n === null) return false;
+          strip.level_db = Math.round(Math.max(-24, Math.min(12, n)) * 10) / 10;
+          return true;
+        },
+      );
+
+      mixInp.addEventListener("input", () => {
+        strip.mix = Math.max(0, Math.min(1, parseFloat(mixInp.value) / 100));
+        updateVisuals();
+        pushLive();
+      });
+      mixInp.addEventListener("change", () => {
+        strip.mix = Math.max(0, Math.min(1, parseFloat(mixInp.value) / 100));
+        updateVisuals();
+        pushCommit();
+      });
+      mixInp.addEventListener("dblclick", () => {
+        strip.mix = 1.0;
+        updateVisuals();
+        pushCommit();
+      });
+      wireInlineBox(
+        mixVal,
+        () => String(Math.round(strip.mix * 100)),
+        (raw) => {
+          const n = parseNumberToken(raw, false);
+          if (n === null) return false;
+          strip.mix = Math.max(0, Math.min(100, n)) / 100;
+          return true;
+        },
+      );
+
+      // Switches & Sidebar buttons
+      eqSwitch.addEventListener("click", () => {
+        strip.eq_enabled = !strip.eq_enabled;
+        updateVisuals();
+        pushCommit();
+      });
+      phaseSwitch.addEventListener("click", () => {
+        const next = !(strip.phase_l && strip.phase_r);
+        strip.phase_l = next;
+        strip.phase_r = next;
+        updateVisuals();
+        pushCommit();
+      });
+      phaseLBtn.addEventListener("click", () => {
+        strip.phase_l = !strip.phase_l;
+        updateVisuals();
+        pushCommit();
+      });
+      phaseRBtn.addEventListener("click", () => {
+        strip.phase_r = !strip.phase_r;
+        updateVisuals();
+        pushCommit();
+      });
+      scaleBtn.addEventListener("click", () => {
+        scaleIdx = (scaleIdx + 1) % SCALES.length;
+        renderDbGrid();
+        updateVisuals();
+      });
+      resetBtn.addEventListener("click", () => {
+        strip.input_gain_db = 0;
+        strip.level_db = 0;
+        strip.mix = 1.0;
+        strip.phase_l = false;
+        strip.phase_r = false;
+        strip.low_cut_hz = 20;
+        strip.high_cut_hz = 20000;
+        strip.mid_freq_hz = 800;
+        strip.mid_gain_db = 0;
+        strip.mid_q = 0.7;
+        updateVisuals();
+        pushCommit();
+      });
+
+      tabBtns.forEach((b) => {
+        b.addEventListener("click", () => {
+          selectedBand = b.dataset.seqTab as BandId;
+          updateVisuals();
+        });
+      });
+
+      // Editable sidebar numeric boxes
+      wireInlineBox(
+        freqBox,
+        () => {
+          const f = selectedBand === "lc" ? strip.low_cut_hz : selectedBand === "hc" ? strip.high_cut_hz : strip.mid_freq_hz;
+          return String(Math.round(f));
+        },
+        (raw) => {
+          const n = parseNumberToken(raw, true);
+          if (n === null) return false;
+          strip.eq_enabled = true;
+          if (selectedBand === "lc") strip.low_cut_hz = Math.round(Math.max(20, Math.min(500, n)));
+          else if (selectedBand === "hc") strip.high_cut_hz = Math.round(Math.max(1500, Math.min(20000, n)));
+          else strip.mid_freq_hz = Math.round(Math.max(100, Math.min(8000, n)));
+          return true;
+        },
+      );
+      wireInlineBox(
+        gainBox,
+        () => strip.mid_gain_db.toFixed(1),
+        (raw) => {
+          const n = parseNumberToken(raw, false);
+          if (n === null) return false;
+          strip.eq_enabled = true;
+          strip.mid_gain_db = Math.round(Math.max(-12, Math.min(12, n)) * 10) / 10;
+          return true;
+        },
+      );
+      wireInlineBox(
+        qBox,
+        () => strip.mid_q.toFixed(2),
+        (raw) => {
+          const n = parseNumberToken(raw, false);
+          if (n === null) return false;
+          strip.eq_enabled = true;
+          strip.mid_q = Math.round(Math.max(0.3, Math.min(6.0, n)) * 100) / 100;
+          return true;
+        },
+      );
+
+      // SVG hover crosshair + HUD
+      svg.addEventListener("pointermove", (ev) => {
+        const pt = clientToSvg(ev);
+        if (pt.x < padL || pt.x > padL + plotW || pt.y < padT || pt.y > padT + plotH) {
+          crossX.style.display = "none";
+          crossY.style.display = "none";
+          if (!draggingNode) hudTxt.textContent = "";
+          return;
+        }
+        crossX.setAttribute("x1", pt.x.toFixed(1));
+        crossX.setAttribute("x2", pt.x.toFixed(1));
+        crossX.style.display = "";
+        crossY.setAttribute("y1", pt.y.toFixed(1));
+        crossY.setAttribute("y2", pt.y.toFixed(1));
+        crossY.style.display = "";
+        const f = fromX(pt.x);
+        const db = fromY(pt.y);
+        const note = freqToNoteName(f);
+        hudTxt.textContent = `${fmtEqFreq(f)}${note ? ` · ${note}` : ""} · ${fmtEqDb(db)}`;
+      });
+      svg.addEventListener("pointerleave", () => {
+        crossX.style.display = "none";
+        crossY.style.display = "none";
+        if (!draggingNode) hudTxt.textContent = "";
+      });
+
+      // Double-click empty plot to place selected band directly there
+      svg.addEventListener("dblclick", (ev) => {
+        const target = ev.target as Element | null;
+        if (target?.closest("[data-seq-node]") || target?.closest("[data-seq-q-side]")) return;
+        const pt = clientToSvg(ev);
+        if (pt.x < padL || pt.x > padL + plotW || pt.y < padT || pt.y > padT + plotH) return;
+        strip.eq_enabled = true;
+        const f = fromX(pt.x);
+        if (selectedBand === "lc") strip.low_cut_hz = snapEqFreq(f, 20, 500);
+        else if (selectedBand === "hc") strip.high_cut_hz = snapEqFreq(f, 1500, 20000);
+        else {
+          strip.mid_freq_hz = snapEqFreq(f, 100, 8000);
+          strip.mid_gain_db = Math.round(Math.max(-12, Math.min(12, fromY(pt.y))) * 10) / 10;
+        }
+        updateVisuals();
+        pushCommit();
+      });
+
+      // Node hover bindings
+      const bindHover = (el: SVGGElement, kind: BandId | "q") => {
+        el.addEventListener("pointerenter", () => { hoveredNode = kind; updateVisuals(); });
+        el.addEventListener("pointerleave", () => { if (hoveredNode === kind) { hoveredNode = null; updateVisuals(); } });
+      };
+      bindHover(lcNode, "lc");
+      bindHover(midNode, "mid");
+      bindHover(hcNode, "hc");
+      bindHover(qLeftEl, "q");
+      bindHover(qRightEl, "q");
+
+      // Low Cut drag & dblclick reset
+      lcNode.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectedBand = "lc";
+        strip.low_cut_hz = 20;
+        updateVisuals();
+        pushCommit();
+      });
+      lcNode.addEventListener("pointerdown", (downEv) => {
+        if (downEv.button !== 0) return;
+        downEv.preventDefault();
+        downEv.stopPropagation();
+        selectedBand = "lc";
+        draggingNode = "lc";
+        strip.eq_enabled = true;
+        updateVisuals();
+        const onMove = (ev: PointerEvent) => {
+          const pt = clientToSvg(ev);
+          strip.low_cut_hz = snapEqFreq(fromX(pt.x), 20, 500);
+          updateVisuals();
+          pushLive();
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          draggingNode = null;
+          updateVisuals();
+          pushCommit();
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+
+      // High Cut drag & dblclick reset
+      hcNode.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectedBand = "hc";
+        strip.high_cut_hz = 20000;
+        updateVisuals();
+        pushCommit();
+      });
+      hcNode.addEventListener("pointerdown", (downEv) => {
+        if (downEv.button !== 0) return;
+        downEv.preventDefault();
+        downEv.stopPropagation();
+        selectedBand = "hc";
+        draggingNode = "hc";
+        strip.eq_enabled = true;
+        updateVisuals();
+        const onMove = (ev: PointerEvent) => {
+          const pt = clientToSvg(ev);
+          strip.high_cut_hz = snapEqFreq(fromX(pt.x), 1500, 20000);
+          updateVisuals();
+          pushLive();
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          draggingNode = null;
+          updateVisuals();
+          pushCommit();
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+
+      // Mid Bell drag (X=Freq, Y=Gain, Shift=Q, Alt=fine), wheel=Q, dblclick reset
+      midNode.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectedBand = "mid";
+        strip.mid_gain_db = 0;
+        strip.mid_q = 0.7;
+        updateVisuals();
+        pushCommit();
+      });
+      midNode.addEventListener(
+        "wheel",
+        (ev) => {
+          ev.preventDefault();
+          selectedBand = "mid";
+          strip.eq_enabled = true;
+          const delta = ev.deltaY < 0 ? 0.15 : -0.15;
+          strip.mid_q = Math.round(Math.max(0.3, Math.min(6.0, strip.mid_q + delta)) * 20) / 20;
+          updateVisuals();
+          pushLive();
+          scheduleWheelCommit();
+        },
+        { passive: false },
+      );
+      midNode.addEventListener("pointerdown", (downEv) => {
+        if (downEv.button !== 0) return;
+        downEv.preventDefault();
+        downEv.stopPropagation();
+        selectedBand = "mid";
+        draggingNode = "mid";
+        strip.eq_enabled = true;
+        midNode.style.cursor = "grabbing";
+        const startY = downEv.clientY;
+        const startQ = strip.mid_q;
+        const startFreq = strip.mid_freq_hz;
+        const startGain = strip.mid_gain_db;
+        const startPt = clientToSvg(downEv);
+        updateVisuals();
+        const onMove = (ev: PointerEvent) => {
+          const pt = clientToSvg(ev);
+          if (ev.shiftKey) {
+            const dq = (startY - ev.clientY) * 0.025;
+            strip.mid_q = Math.round(Math.max(0.3, Math.min(6.0, startQ + dq)) * 20) / 20;
+          } else if (ev.altKey) {
+            const dx = (pt.x - startPt.x) * 0.22;
+            const dy = (pt.y - startPt.y) * 0.22;
+            strip.mid_freq_hz = snapEqFreq(fromX(toX(startFreq) + dx), 100, 8000);
+            const fineGain = startGain - (dy / plotH) * (2 * dbRange());
+            strip.mid_gain_db = Math.round(Math.max(-12, Math.min(12, fineGain)) * 10) / 10;
+          } else {
+            strip.mid_freq_hz = snapEqFreq(fromX(pt.x), 100, 8000);
+            strip.mid_gain_db = Math.round(Math.max(-12, Math.min(12, fromY(pt.y))) * 10) / 10;
+          }
+          updateVisuals();
+          pushLive();
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          midNode.style.cursor = "grab";
+          draggingNode = null;
+          updateVisuals();
+          pushCommit();
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+
+      // Mid Q diamond side-handles drag
+      for (const [handleEl, side] of [[qLeftEl, "left"], [qRightEl, "right"]] as const) {
+        handleEl.addEventListener("pointerdown", (downEv) => {
+          if (downEv.button !== 0) return;
+          downEv.preventDefault();
+          downEv.stopPropagation();
+          selectedBand = "mid";
+          draggingNode = "q";
+          strip.eq_enabled = true;
+          updateVisuals();
+          const onMove = (ev: PointerEvent) => {
+            const pt = clientToSvg(ev);
+            strip.mid_q = qFromBandwidthHandle(strip.mid_freq_hz, fromX(pt.x), side, 0.3, 6.0);
+            updateVisuals();
+            pushLive();
+          };
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            draggingNode = null;
+            updateVisuals();
+            pushCommit();
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+      }
+
+      // Keyboard nudging inside Slot EQ modal
+      keyHandler = (ke: KeyboardEvent) => {
+        const tag = (ke.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        let changed = false;
+        if (ke.key === "ArrowLeft" || ke.key === "ArrowRight") {
+          const factor = ke.shiftKey ? 1.08 : 1.02;
+          const dir = ke.key === "ArrowRight" ? factor : 1 / factor;
+          strip.eq_enabled = true;
+          if (selectedBand === "lc") strip.low_cut_hz = snapEqFreq(strip.low_cut_hz * dir, 20, 500);
+          else if (selectedBand === "hc") strip.high_cut_hz = snapEqFreq(strip.high_cut_hz * dir, 1500, 20000);
+          else strip.mid_freq_hz = snapEqFreq(strip.mid_freq_hz * dir, 100, 8000);
+          changed = true;
+        } else if ((ke.key === "ArrowUp" || ke.key === "ArrowDown") && selectedBand === "mid") {
+          const step = ke.shiftKey ? 1.0 : 0.2;
+          strip.eq_enabled = true;
+          strip.mid_gain_db = Math.round(Math.max(-12, Math.min(12, strip.mid_gain_db + (ke.key === "ArrowUp" ? step : -step))) * 10) / 10;
+          changed = true;
+        } else if ((ke.key === "[" || ke.key === "]") && selectedBand === "mid") {
+          const step = ke.shiftKey ? 0.3 : 0.1;
+          strip.eq_enabled = true;
+          strip.mid_q = Math.round(Math.max(0.3, Math.min(6.0, strip.mid_q + (ke.key === "]" ? step : -step))) * 20) / 20;
+          changed = true;
+        }
+        if (changed) {
+          ke.preventDefault();
+          updateVisuals();
+          pushLive();
+          scheduleWheelCommit();
+        }
+      };
+      window.addEventListener("keydown", keyHandler);
+
+      renderDbGrid();
+      updateVisuals();
+    },
+    true,
+    "rigfoundry.modalSize.slotEq",
+    () => {
+      if (keyHandler) {
+        window.removeEventListener("keydown", keyHandler);
+        keyHandler = null;
+      }
       if (dirtyUncommitted || wheelCommitTimer !== null) {
         pushCommit();
       }
@@ -4415,8 +5848,8 @@ const UI_VISIBILITY_ITEMS: { key: keyof UiVisibilityConfig; label: string; desc:
   },
   {
     key: "show_slot_strip",
-    label: "Slot EQ & Mix Strip",
-    desc: "Show per-slot Wet/Dry Mix, Level, Phase, and 3-band EQ strip below plugin parameters",
+    label: "Slot EQ… Button",
+    desc: "Show the Slot EQ… button (EQ graph, Input/Output Gain, Block Mix & Phase modal) in plugin parameters",
   },
 ];
 
@@ -4424,6 +5857,8 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
   let activeMode: UiMode = getActiveUiMode(s.config);
   let editingProfile: UiMode = activeMode;
   const profiles: UiProfilesConfig = resolveUiProfiles(s.config);
+  const initialSnapshot = JSON.stringify({ ui_mode: activeMode, ui_profiles: profiles });
+  let escHandler: ((ke: KeyboardEvent) => void) | null = null;
 
   openModalShell(
     "UI Mode & Layout Profiles",
@@ -4436,7 +5871,7 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
             <div class="ui-prof-head">
               <div>
                 <div class="label-xs" style="margin-bottom:4px">Active Interface Mode</div>
-                <div style="font-size:12px;color:var(--muted)">Switch anytime with zero changes to your rigs or audio routing.</div>
+                <div style="font-size:12px;color:var(--muted)">Changes apply automatically when you close this dialog.</div>
               </div>
               <div class="seg" id="uiModeSeg">
                 <button type="button" data-mode="simple" class="${activeMode === "simple" ? "active" : ""}">Basic UI</button>
@@ -4466,11 +5901,6 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
                   </label>
                 `,
               ).join("")}
-            </div>
-
-            <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:4px;border-top:1px solid var(--line)">
-              <button type="button" class="btn" data-cancel>Cancel</button>
-              <button type="button" class="btn primary" id="uiSaveBtn">Save &amp; Apply</button>
             </div>
           </div>
         `;
@@ -4504,22 +5934,38 @@ export function openUiLayoutModal(s: FullStateDto, onSaved?: () => void) {
           });
         });
 
-        body.querySelector("[data-cancel]")?.addEventListener("click", close);
-        body.querySelector("#uiSaveBtn")?.addEventListener("click", async () => {
-          await apiPost("/api/config/ui", { ui_mode: activeMode, ui_profiles: profiles });
-          showToast(
-            `Switched to ${activeMode === "simple" ? "Basic" : "Advanced"} UI layout`,
-            true,
-          );
-          close();
-          onSaved?.();
-        });
-
         restoreScroll();
       };
+
+      escHandler = (ke: KeyboardEvent) => {
+        if (ke.key === "Escape") {
+          ke.preventDefault();
+          close();
+        }
+      };
+      window.addEventListener("keydown", escHandler);
+
       render();
     },
     false,
+    undefined,
+    () => {
+      if (escHandler) {
+        window.removeEventListener("keydown", escHandler);
+        escHandler = null;
+      }
+      const nextPayload = { ui_mode: activeMode, ui_profiles: profiles };
+      if (JSON.stringify(nextPayload) !== initialSnapshot) {
+        s.config.ui_mode = activeMode;
+        s.config.ui_profiles = JSON.parse(JSON.stringify(profiles));
+        apiPost("/api/config/ui", nextPayload)
+          .then(() => {
+            showToast(`Applied ${activeMode === "simple" ? "Basic" : "Advanced"} UI layout`, true);
+            onSaved?.();
+          })
+          .catch(() => {});
+      }
+    },
   );
 }
 

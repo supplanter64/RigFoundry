@@ -2,7 +2,7 @@ import { apiPost, connectWs, getIrFiles, getState, renameDiFile, restartAudioEng
 import { isSlotInsideSplit, renderSignalChain, type ChainSelection } from "./chain";
 import { blockAccentColor, blockGlyphSvg, CATEGORY_LABEL } from "./icons";
 import { createChoiceControl, createKnobControl, createToggleControl, escapeHtml, isAnyControlDragging, isRichDisplayString, onAllDragsEnded, parseLinear, parsePan, parsePercent, type KnobElement } from "./knobs";
-import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openRenameSlotModal, openSetlistManagerModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
+import { getActiveUiMode, getActiveUiVisibility, isGlobalEqOpen, openAssignModal, openAudioSettingsModal, openBlockPresetsModal, openCaptureBrowserModal, openConfirmModal, openDiWavModal, openGlobalEqModal, openKnobMapModal, openPluginPicker, openPromptModal, openRenameRigModal, openRenameSlotModal, openSetlistManagerModal, openSlotEqModal, openSyncModal, openUiLayoutModal, openUnsavedChangesModal, updateGlobalEqSpectrum } from "./modals";
 import { TunerOverlay } from "./tuner";
 import { slotDisplayCategory, slotDisplayName, type FullStateDto, type IrPreviewInfo, type SlotBlock, type TelemetryFrame, type UiMode, type UiVisibilityConfig } from "./types";
 
@@ -1070,13 +1070,6 @@ function sendParamThrottled(slot: number, param_index: number, value: number) {
   }
   sendParamNow(slot, param_index, value);
 }
-
-const sendStripThrottled = makeThrottle((slot: number, strip: SlotBlock["strip"]) => {
-  if (state?.rig.slots[slot]) {
-    state.rig.slots[slot]!.strip = { ...strip };
-  }
-  apiPost("/api/chain/slot/strip", { slot, strip }).catch(() => {});
-}, 25);
 
 const sendIoThrottled = makeThrottle((endpoint: string, payload: unknown) => {
   apiPost(endpoint, payload).catch(() => {});
@@ -2654,6 +2647,21 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       <span class="section-title">Parameters (${allParams.length})</span>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         ${
+          vis.show_slot_strip
+            ? (() => {
+                const st = block.strip;
+                const activeStrip =
+                  st.eq_enabled ||
+                  Math.abs(st.input_gain_db ?? 0) > 0.05 ||
+                  Math.abs(st.level_db) > 0.05 ||
+                  st.mix < 0.995 ||
+                  st.phase_l ||
+                  st.phase_r;
+                return `<button type="button" class="btn ${activeStrip ? "active-pill" : ""}" id="slotEqModalBtn" style="padding:4px 9px;font-size:11px" title="Open Slot EQ, Input/Output Gain, Mix &amp; Phase editor">Slot EQ…</button>`;
+              })()
+            : ""
+        }
+        ${
           vis.show_map_knobs && allParams.length > 0
             ? (() => {
                 const customCount = Object.keys(customLabels).length;
@@ -2679,22 +2687,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     </div>
 
     <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="paramGrid"></div>
-
-    ${
-      vis.show_slot_strip
-        ? `<div class="strip-divider">
-      <div class="section-bar" style="margin-top:0">
-        <span class="section-title">Slot EQ &amp; Mix Strip</span>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn ${block.strip.eq_enabled ? "primary" : ""}" id="stripEqBtn" style="padding:4px 10px;font-size:12px">EQ: ${block.strip.eq_enabled ? "On" : "Off"}</button>
-          <button type="button" class="btn ${block.strip.phase_l ? "warn-pill" : ""}" id="stripPhL" style="padding:4px 10px;font-size:12px">Phase L: ${block.strip.phase_l ? "Inv" : "Norm"}</button>
-          <button type="button" class="btn ${block.strip.phase_r ? "warn-pill" : ""}" id="stripPhR" style="padding:4px 10px;font-size:12px">Phase R: ${block.strip.phase_r ? "Inv" : "Norm"}</button>
-        </div>
-      </div>
-      <div class="param-grid ${mode === "sliders" ? "sliders-mode" : ""}" id="stripGrid"></div>
-    </div>`
-        : ""
-    }
   `;
 
   // Populate plugin parameters
@@ -2865,75 +2857,10 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     }
   }
 
-  // Populate Slot EQ & Mix Strip knobs (when visible in active UI profile)
-  const strip = { ...block.strip };
-  const stripGrid = el.querySelector<HTMLElement>("#stripGrid");
-  const pushStrip = () => sendStripThrottled(slot, strip);
-  if (stripGrid) {
-    stripGrid.appendChild(createKnobControl({
-      label: "Mix",
-      norm: strip.mix,
-      defaultNorm: 1.0,
-      formatValue: (n) => `${Math.round(n * 100)} %`,
-      parseValue: parsePercent,
-      mode,
-      onChange: (n) => { strip.mix = n; pushStrip(); },
-    }));
-    stripGrid.appendChild(createKnobControl({
-      label: "Level",
-      norm: (strip.level_db + 24) / 36,
-      defaultNorm: 24 / 36,
-      formatValue: (n) => `${(-24 + n * 36).toFixed(1)} dB`,
-      parseValue: parseLinear(-24, 12),
-      mode,
-      onChange: (n) => { strip.level_db = -24 + n * 36; pushStrip(); },
-    }));
-    stripGrid.appendChild(createKnobControl({
-      label: "Low Cut",
-      norm: (strip.low_cut_hz - 20) / 480,
-      defaultNorm: 0,
-      formatValue: (n) => `${Math.round(20 + n * 480)} Hz`,
-      parseValue: parseLinear(20, 500, true),
-      mode,
-      onChange: (n) => { strip.low_cut_hz = 20 + n * 480; pushStrip(); },
-    }));
-    stripGrid.appendChild(createKnobControl({
-      label: "High Cut",
-      norm: (strip.high_cut_hz - 1500) / 18500,
-      defaultNorm: 1,
-      formatValue: (n) => `${Math.round(1500 + n * 18500)} Hz`,
-      parseValue: parseLinear(1500, 20000, true),
-      mode,
-      onChange: (n) => { strip.high_cut_hz = 1500 + n * 18500; pushStrip(); },
-    }));
-    stripGrid.appendChild(createKnobControl({
-      label: "Mid Freq",
-      norm: (strip.mid_freq_hz - 100) / 7900,
-      defaultNorm: 700 / 7900,
-      formatValue: (n) => `${Math.round(100 + n * 7900)} Hz`,
-      parseValue: parseLinear(100, 8000, true),
-      mode,
-      onChange: (n) => { strip.mid_freq_hz = 100 + n * 7900; pushStrip(); },
-    }));
-    stripGrid.appendChild(createKnobControl({
-      label: "Mid Gain",
-      norm: (strip.mid_gain_db + 12) / 24,
-      defaultNorm: 0.5,
-      formatValue: (n) => `${(-12 + n * 24).toFixed(1)} dB`,
-      parseValue: parseLinear(-12, 12),
-      mode,
-      onChange: (n) => { strip.mid_gain_db = -12 + n * 24; pushStrip(); },
-    }));
-    stripGrid.appendChild(createKnobControl({
-      label: "Mid Q",
-      norm: (strip.mid_q - 0.3) / 5.7,
-      defaultNorm: 0.4 / 5.7,
-      formatValue: (n) => (0.3 + n * 5.7).toFixed(2),
-      parseValue: parseLinear(0.3, 6.0),
-      mode,
-      onChange: (n) => { strip.mid_q = 0.3 + n * 5.7; pushStrip(); },
-    }));
-  }
+  // Open dedicated Slot EQ & Mix modal dialog
+  el.querySelector("#slotEqModalBtn")?.addEventListener("click", () => {
+    openSlotEqModal(s, slot, block);
+  });
 
   // Wire block editor buttons
   el.querySelectorAll<HTMLButtonElement>("#laneSeg button").forEach((b) => {
@@ -2991,11 +2918,13 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
       showToast("Play your guitar or a DI loop while clicking Unity Match", false);
       return;
     }
+    const strip = { ...block.strip };
     const delta = sm.in_rms_db - sm.out_rms_db;
     const rawNext = strip.level_db + delta;
     const clamped = Math.max(-24, Math.min(12, Math.round(rawNext * 10) / 10));
     const wasClamped = rawNext > 12.05 || rawNext < -24.05;
     strip.level_db = clamped;
+    block.strip = strip;
     apiPost("/api/chain/slot/strip", { slot, strip }).then(() => {
       const sign = clamped >= 0 ? "+" : "";
       const dSign = delta >= 0 ? "+" : "";
@@ -3062,19 +2991,6 @@ function renderBlockEditor(el: HTMLElement, s: FullStateDto) {
     apiPost("/api/chain/slot/param-labels", { slot, param_labels: {} }).then(() =>
       showToast("Reset custom knob names (Undo to restore)", true),
     );
-  });
-
-  el.querySelector("#stripEqBtn")?.addEventListener("click", () => {
-    strip.eq_enabled = !strip.eq_enabled;
-    apiPost("/api/chain/slot/strip", { slot, strip });
-  });
-  el.querySelector("#stripPhL")?.addEventListener("click", () => {
-    strip.phase_l = !strip.phase_l;
-    apiPost("/api/chain/slot/strip", { slot, strip });
-  });
-  el.querySelector("#stripPhR")?.addEventListener("click", () => {
-    strip.phase_r = !strip.phase_r;
-    apiPost("/api/chain/slot/strip", { slot, strip });
   });
 
   const capKind: CaptureKind =

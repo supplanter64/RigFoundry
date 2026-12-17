@@ -3363,6 +3363,10 @@ impl RigEngine {
     }
 
     pub fn set_slot_strip(&self, slot: usize, strip: SlotStrip) -> Result<()> {
+        self.set_slot_strip_live(slot, strip, true)
+    }
+
+    pub fn set_slot_strip_live(&self, slot: usize, strip: SlotStrip, commit: bool) -> Result<()> {
         if slot >= MAX_SLOTS {
             return Err(anyhow!("Slot out of range"));
         }
@@ -3374,15 +3378,17 @@ impl RigEngine {
         if let Some(b) = rig.slots[slot].as_mut() {
             b.strip = strip;
         }
-        let snap = rig.clone();
+        let snap = if commit { Some(rig.clone()) } else { None };
         drop(rig);
 
-        self.record_rig_edit(
-            format!("Slot {} Mix/EQ", slot + 1),
-            Some(format!("strip:{}", slot)),
-            snap,
-        );
-        self.emit_state_changed();
+        if let Some(snap) = snap {
+            self.record_rig_edit(
+                format!("Slot {} Mix/EQ", slot + 1),
+                Some(format!("strip:{}", slot)),
+                snap,
+            );
+            self.emit_state_changed();
+        }
         Ok(())
     }
 

@@ -15,6 +15,8 @@ Issues and Pull Requests are currently closed—I may open up the Discussions ar
 | ![RigFoundry Advanced Editor](docs/screenshots/editor-advanced.png) | ![RigFoundry Space Convolution Reverb](docs/screenshots/space-convolution.png) |
 | **Basic UI & Tape Echo** | **Stage Performance Mode (`/perform`)** |
 | ![RigFoundry Basic UI](docs/screenshots/editor-basic.png) | ![RigFoundry Performance Mode](docs/screenshots/performance-mode.png) |
+| **Global 4-Band Parametric EQ (RTA & Q Handles)** | **Per-Slot EQ, Input/Output Gain & Block Mix** |
+| ![RigFoundry Global EQ](docs/screenshots/global-eq.png) | ![RigFoundry Slot EQ](docs/screenshots/slot-eq.png) |
 
 ## Highlights
 

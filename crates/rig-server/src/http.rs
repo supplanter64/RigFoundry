@@ -871,8 +871,13 @@ async fn set_slot_param(State(eng): State<Arc<RigEngine>>, Json(req): Json<Param
 #[derive(Deserialize)]
 struct StripReq { slot: usize, strip: SlotStrip }
 
-async fn set_slot_strip(State(eng): State<Arc<RigEngine>>, Json(req): Json<StripReq>) -> ApiResult {
-    eng.set_slot_strip(req.slot, req.strip)?;
+async fn set_slot_strip(
+    State(eng): State<Arc<RigEngine>>,
+    axum::extract::Query(q): axum::extract::Query<LiveQuery>,
+    Json(req): Json<StripReq>,
+) -> ApiResult {
+    let is_live = matches!(q.live.as_deref(), Some("1") | Some("true"));
+    eng.set_slot_strip_live(req.slot, req.strip, !is_live)?;
     Ok(Json(json!({ "ok": true })))
 }
 

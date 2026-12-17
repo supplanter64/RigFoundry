@@ -55,6 +55,7 @@ export interface PluginPresetInfo {
 
 export interface SlotStrip {
   mix: number;
+  input_gain_db?: number;
   level_db: number;
   phase_l: boolean;
   phase_r: boolean;

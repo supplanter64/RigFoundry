@@ -635,6 +635,8 @@ pub struct DspGraph {
     b_r: Vec<f32>,
     wet_l: Vec<f32>,
     wet_r: Vec<f32>,
+    slot_in_l: Vec<f32>,
+    slot_in_r: Vec<f32>,
     // Gate envelope
     gate_env: f32,
     gate_gain: f32,
@@ -688,6 +690,8 @@ impl DspGraph {
             b_r: vec![0.0; cap],
             wet_l: vec![0.0; cap],
             wet_r: vec![0.0; cap],
+            slot_in_l: vec![0.0; cap],
+            slot_in_r: vec![0.0; cap],
             gate_env: 0.0,
             gate_gain: 1.0,
             tuner_active: false,
@@ -866,11 +870,26 @@ impl DspGraph {
         let mut processed = false;
         let target_raw = if s.enabled { 1.0_f32 } else { 0.0_f32 };
 
+        let in_gain = if s.strip.input_gain_db.abs() > 1e-3 {
+            10.0_f32.powf(s.strip.input_gain_db.clamp(-18.0, 18.0) / 20.0)
+        } else {
+            1.0
+        };
+        let use_in_buf = (in_gain - 1.0).abs() > 1e-5;
+        if use_in_buf {
+            for i in 0..n {
+                self.slot_in_l[i] = buf_l[i] * in_gain;
+                self.slot_in_r[i] = buf_r[i] * in_gain;
+            }
+        }
+        let proc_in_l: &[f32] = if use_in_buf { &self.slot_in_l[..n] } else { &buf_l[..n] };
+        let proc_in_r: &[f32] = if use_in_buf { &self.slot_in_r[..n] } else { &buf_r[..n] };
+
         if let Some(mut guard) = proc_arc.try_lock() {
             trails_active = guard.supports_trails();
             if trails_active {
                 guard.set_bypassed(!s.enabled);
-                guard.process(&buf_l[..n], &buf_r[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+                guard.process(proc_in_l, proc_in_r, &mut self.wet_l[..n], &mut self.wet_r[..n]);
                 processed = true;
             } else {
                 guard.set_bypassed(false);
@@ -878,7 +897,7 @@ impl DspGraph {
                     s.bypass_mix = 0.0;
                     return;
                 }
-                guard.process(&buf_l[..n], &buf_r[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+                guard.process(proc_in_l, proc_in_r, &mut self.wet_l[..n], &mut self.wet_r[..n]);
                 processed = true;
             }
         } else if target_raw == 0.0 && s.bypass_mix < 1e-4 {
@@ -905,6 +924,9 @@ impl DspGraph {
         let pol_l = if s.strip.phase_l { -1.0_f32 } else { 1.0_f32 };
         let pol_r = if s.strip.phase_r { -1.0_f32 } else { 1.0_f32 };
         let eq_on = s.strip.eq_enabled;
+        let hp_on = eq_on && s.strip.low_cut_hz > 20.5;
+        let lp_on = eq_on && s.strip.high_cut_hz < 19950.0;
+        let mid_on = eq_on && s.strip.mid_gain_db.abs() > 0.02;
 
         for i in 0..n {
             if s.bypass_mix < target {
@@ -915,9 +937,17 @@ impl DspGraph {
 
             let mut wl = self.wet_l[i];
             let mut wr = self.wet_r[i];
-            if eq_on {
-                wl = s.mid_l.process(s.lp_l.process(s.hp_l.process(wl)));
-                wr = s.mid_r.process(s.lp_r.process(s.hp_r.process(wr)));
+            if hp_on {
+                wl = s.hp_l.process(wl);
+                wr = s.hp_r.process(wr);
+            }
+            if lp_on {
+                wl = s.lp_l.process(wl);
+                wr = s.lp_r.process(wr);
+            }
+            if mid_on {
+                wl = s.mid_l.process(wl);
+                wr = s.mid_r.process(wr);
             }
             wl = (wl * pol_l) * trim;
             wr = (wr * pol_r) * trim;
