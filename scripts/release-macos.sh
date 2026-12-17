@@ -183,6 +183,8 @@ if [[ "$NO_INSTALL" -eq 0 ]]; then
   rm -rf "$HOME/Applications/RigFoundry.app"
   cp -R "$APP" "$HOME/Applications/RigFoundry.app"
   codesign --force --deep --sign - "$HOME/Applications/RigFoundry.app"
+  touch "$HOME/Applications/RigFoundry.app"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$HOME/Applications/RigFoundry.app" >/dev/null 2>&1 || true
   open "$HOME/Applications/RigFoundry.app"
 else
   echo "==> [6/6] Skipping local app install (--no-install)"

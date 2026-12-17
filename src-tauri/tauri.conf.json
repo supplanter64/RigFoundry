@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "RigFoundry",
-  "version": "0.2.0-beta.11",
+  "version": "0.2.0-beta.12",
   "identifier": "com.rigfoundry.desktop",
   "build": {
     "beforeDevCommand": "npm --prefix ui run dev",

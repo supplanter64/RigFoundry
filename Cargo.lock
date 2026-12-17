@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "rig-audio"
-version = "0.2.0-beta.11"
+version = "0.2.0-beta.12"
 dependencies = [
  "alsa",
  "anyhow",
@@ -3212,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "rig-core"
-version = "0.2.0-beta.11"
+version = "0.2.0-beta.12"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "rig-dsp"
-version = "0.2.0-beta.11"
+version = "0.2.0-beta.12"
 dependencies = [
  "anyhow",
  "hound",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "rig-plugins"
-version = "0.2.0-beta.11"
+version = "0.2.0-beta.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3256,7 +3256,7 @@ dependencies = [
 
 [[package]]
 name = "rig-server"
-version = "0.2.0-beta.11"
+version = "0.2.0-beta.12"
 dependencies = [
  "anyhow",
  "axum",
@@ -3284,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "rigfoundry-app"
-version = "0.2.0-beta.11"
+version = "0.2.0-beta.12"
 dependencies = [
  "anyhow",
  "rig-core",

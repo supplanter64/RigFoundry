@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Full-bleed edge-to-edge dark obsidian canvas: no border, no frame, no outer margin -->
+  <rect x="0" y="0" width="512" height="512" fill="#0e1013" />
+
+  <!-- Blacksmith Anvil — bright red outline -->
+  <path
+    fill="#0e1013"
+    stroke="#ff2b2b"
+    stroke-width="13"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    d="M 74 344
+       L 426 344
+       L 426 372
+       L 378 378
+       C 360 383, 352 398, 356 415
+       L 394 440
+       L 394 456
+       L 158 456
+       L 158 440
+       L 196 415
+       C 202 400, 194 385, 176 380
+       L 138 376
+       C 104 372, 80 359, 74 344 Z"
+  />
+
+  <!-- Breaking Spark Arcs — layered behind guitar silhouette so they emerge cleanly from the impact -->
+  <g fill="none" stroke="#ffd400" stroke-linecap="round">
+    <!-- LEFT ARC 1 (higher parabolic arc curving cleanly outside left bout) -->
+    <path d="M 212 337 Q 170 318 136 286" stroke-width="7.2" />
+    <path d="M 118 270 Q 102 257 88 250" stroke-width="5.8" />
+    <path d="M 72 244 Q 63 242 56 243" stroke-width="4.6" />
+    <circle cx="40" cy="248" r="3.1" fill="#ffd400" stroke="none" />
+
+    <!-- LEFT ARC 2 (lower, wider parabolic arc skimming above anvil horn) -->
+    <path d="M 206 340 Q 168 327 132 318" stroke-width="6.4" />
+    <path d="M 112 315 Q 98 314 86 316" stroke-width="5.0" />
+    <circle cx="66" cy="322" r="3.0" fill="#ffd400" stroke="none" />
+
+    <!-- RIGHT ARC 1 (higher parabolic arc sweeping cleanly outside right bout) -->
+    <path d="M 242 337 Q 288 314 328 282" stroke-width="7.2" />
+    <path d="M 348 268 Q 368 256 386 252" stroke-width="5.8" />
+    <path d="M 406 251 Q 416 252 426 256" stroke-width="4.6" />
+    <circle cx="444" cy="266" r="3.1" fill="#ffd400" stroke="none" />
+
+    <!-- RIGHT ARC 2 (lower, wider parabolic arc above anvil heel) -->
+    <path d="M 248 340 Q 292 327 336 318" stroke-width="6.4" />
+    <path d="M 358 316 Q 376 316 392 319" stroke-width="5.0" />
+    <circle cx="414" cy="326" r="3.0" fill="#ffd400" stroke="none" />
+  </g>
+
+  <!-- Authentic Single-Cutaway Electric Guitar — pure white outline, completely empty inside -->
+  <g transform="translate(278, 208) rotate(38) scale(1.10)">
+    <!-- 3+3 Tuning Keys -->
+    <g stroke="#ffffff" stroke-width="5.8" stroke-linecap="round">
+      <line x1="-15" y1="-144" x2="-24" y2="-144" />
+      <line x1="-16" y1="-158" x2="-25" y2="-158" />
+      <line x1="-17" y1="-172" x2="-26" y2="-172" />
+      <line x1="15" y1="-144" x2="24" y2="-144" />
+      <line x1="16" y1="-158" x2="25" y2="-158" />
+      <line x1="17" y1="-172" x2="26" y2="-172" />
+    </g>
+
+    <!-- Single-Cutaway Body + Tapered Neck + 3+3 Open-Book Headstock (empty inside) -->
+    <path
+      fill="#0e1013"
+      stroke="#ffffff"
+      stroke-width="10.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      d="M -10 -12
+         L -8 -132
+         L -16 -140
+         L -18 -180
+         Q -9 -188, 0 -182
+         Q 9 -188, 18 -180
+         L 16 -140
+         L 8 -132
+         L 10 -6
+         C 12 6, 24 8, 28 -2
+         C 31 -9, 39 -8, 42 2
+         C 45 14, 36 26, 36 39
+         C 36 52, 58 63, 58 88
+         C 58 117, 34 136, 0 136
+         C -34 136, -58 117, -58 88
+         C -58 63, -36 52, -36 39
+         C -36 26, -47 16, -46 0
+         C -45 -18, -24 -24, -10 -12 Z"
+    />
+  </g>
+
+  <!-- Crisp Impact Flash Point right where guitar strikes anvil -->
+  <g transform="translate(226, 341)">
+    <!-- 4-point sharp yellow flash star -->
+    <path
+      fill="#ffd400"
+      d="M 0 -19 Q 2 -5 18 0 Q 2 5 0 16 Q -2 5 -18 0 Q -2 -5 0 -19 Z"
+    />
+    <!-- Bright hot white core -->
+    <circle cx="0" cy="0" r="5.2" fill="#ffffff" />
+  </g>
+</svg>
