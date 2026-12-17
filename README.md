@@ -22,7 +22,7 @@ Issues and Pull Requests are currently closed—I may open up the Discussions ar
 
 - **Real-Time Rust Audio Engine (`rig-dsp` + `rig-audio`)**
   - Lock-free 12-slot signal chain supporting **Straight** and placeable **Signal Splitter / Signal Mixer** parallel paths (with drag-and-drop insertion between blocks and touch/right-click `+Before` / `+After`).
-  - Zero allocations on the audio callback thread, `x86_64` `FTZ | DAZ` denormal protection, 5 ms click-free bypass & rig crossfades, input noise gate, per-slot Mix/Level/Phase/3-Band EQ strip, Unity Match, 4-band Global Parametric EQ, stereo L/R gain-staging meters (with toggleable meters-off mode), and soft-clip output guard.
+  - Zero allocations on the audio callback thread, `x86_64` `FTZ | DAZ` denormal protection, 5 ms click-free bypass & rig crossfades, input noise gate, dedicated per-slot EQ / Input & Output Gain / Block Mix / Phase modal, Unity Match, 4-band Global Parametric EQ with RTA & Q handles, stereo L/R gain-staging meters (with toggleable meters-off mode), and soft-clip output guard.
   - **Direct ALSA full-duplex backend on Linux** (`SCHED_FIFO`, `mlockall MCL_ONFAULT`, WirePlumber `ReserveDevice1` handoff, atomic xrun recovery — ~5.3 ms round-trip at `2×128 @ 48 kHz`) alongside CoreAudio/PipeWire via `cpal`.
   - **13 Built-In Rust DSP Blocks**:
     - **Tube Amp / NAM** (`.nam` neural amp/pedal capture player)
